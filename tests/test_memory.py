@@ -145,6 +145,32 @@ def test_hindsight_file_store_returns_fallback(tmp_path: Path) -> None:
     assert no_fallback.file_store() is None
 
 
+def test_hindsight_append_transcript_independent_of_file_fallback(tmp_path: Path) -> None:
+    """The transcript mirror is harness state even when file recall fallback is off."""
+    backend = HindsightMemoryBackend(
+        base_url="http://127.0.0.1:1",
+        bank="test",
+        chat_id="chat-1",
+        sessions_root=tmp_path,
+        spool_path=tmp_path / "spool.jsonl",
+        fallback_to_file=False,
+    )
+
+    backend.append_transcript("foreign user", "foreign assistant", external=True)
+
+    assert backend.file_store() is None
+    entries = backend.load_transcript()
+    assert entries == [
+        {"role": "user", "content": "foreign user", "external": True},
+        {"role": "assistant", "content": "foreign assistant", "external": True},
+    ]
+    spooled = [json.loads(line) for line in (tmp_path / "spool.jsonl").read_text().splitlines()]
+    assert len(spooled) == 1
+    assert "foreign user" in spooled[0]["content"]
+    assert "foreign assistant" in spooled[0]["content"]
+    assert "external" in spooled[0]["tags"]
+
+
 def test_hindsight_spool_when_unhealthy(tmp_path: Path) -> None:
     backend = HindsightMemoryBackend(
         base_url="http://127.0.0.1:65535",

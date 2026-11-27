@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import threading
 
+from diploid_agent.memory_backends import HindsightMemoryBackend
 from diploid_agent.models import SessionRecord
 from diploid_agent.turn.reconcile import ExternalTurn, TurnReconcile
 
@@ -164,6 +167,46 @@ def test_reconcile_no_replay_returns_none() -> None:
     runtime = _FakeRuntime(_FakeBackend(), [])
     recon = TurnReconcile(_FakeController(runtime))
     assert recon.reconcile_after_resume("peer:devin", "s", _record()) is None
+
+
+def test_reconcile_hindsight_backend_appends_external_turn(tmp_path, caplog) -> None:
+    """Hindsight-backed chats use the same transcript mirror without AttributeError."""
+    backend = HindsightMemoryBackend(
+        base_url="http://127.0.0.1:1",
+        bank="test",
+        chat_id="peer:devin",
+        sessions_root=tmp_path,
+        spool_path=tmp_path / "spool.jsonl",
+    )
+    backend._transcript_store.append_transcript("t1", "a1")
+    updates = [
+        _update("user_message_chunk", "t1"),
+        _update("agent_message_chunk", "a1"),
+        _update("user_message_chunk", "foreign"),
+        _update("agent_message_chunk", "freply"),
+    ]
+    runtime = _FakeRuntime(backend, updates)
+    recon = TurnReconcile(_FakeController(runtime))
+
+    with caplog.at_level(logging.ERROR):
+        report = recon.reconcile_after_resume("peer:devin", "liberating-sulfur", _record())
+
+    assert report is not None and report.count == 1
+    assert "append_transcript" not in caplog.text
+    transcript = tmp_path / "peer:devin" / "chat_transcript.jsonl"
+    entries = [json.loads(line) for line in transcript.read_text().splitlines()]
+    assert entries[-2:] == [
+        {"role": "user", "content": "foreign", "external": True},
+        {"role": "assistant", "content": "freply", "external": True},
+    ]
+
+    spooled = [json.loads(line) for line in (tmp_path / "spool.jsonl").read_text().splitlines()]
+    assert len(spooled) == 1
+    assert "foreign" in spooled[0]["content"]
+    assert "freply" in spooled[0]["content"]
+    assert "turn" in spooled[0]["tags"]
+    assert "external" in spooled[0]["tags"]
+    assert spooled[0]["metadata"]["external"] == "True"
 
 
 class _FakeLifecycle:

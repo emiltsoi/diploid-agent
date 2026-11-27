@@ -384,11 +384,12 @@ class HindsightMemoryBackend(MemoryBackend):
         self._health_lock = threading.Lock()
         self._health_checked_at = 0.0
         self._health_ok = False
-        self._fallback = (
-            FileMemoryBackend(sessions_root, chat_id, max_chat_memory_chars)
-            if fallback_to_file
-            else None
-        )
+        # The chat transcript is harness-owned durable state independent of the
+        # recall fallback. Keep a file-backed transcript mirror even when the
+        # operator disables file-memory recall fallback; ``file_store()`` still
+        # exposes the fallback only, preserving that configuration contract.
+        self._transcript_store = FileMemoryBackend(sessions_root, chat_id, max_chat_memory_chars)
+        self._fallback = self._transcript_store if fallback_to_file else None
 
     def _auth_headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -424,6 +425,41 @@ class HindsightMemoryBackend(MemoryBackend):
 
     def file_store(self) -> FileMemoryBackend | None:
         return self._fallback
+
+    def load_transcript(self) -> list[dict[str, Any]]:
+        """Load the local transcript mirror used for restart reconciliation."""
+        return self._transcript_store.load_transcript()
+
+    def append_transcript(
+        self,
+        user_message: str,
+        assistant_reply: str,
+        *,
+        external: bool = False,
+    ) -> None:
+        """Append a turn to the local mirror and queue it for Hindsight recall.
+
+        Normal diploid turns are retained through ``MemoryManager.record_turn``;
+        this direct transcript interface is needed when restart reconciliation
+        adopts a turn driven outside diploid. The local JSONL mirror is the
+        transcript of record, while the retained pair keeps the adopted turn
+        visible to healthy Hindsight recall as well as file fallback recall.
+        """
+        self._transcript_store.append_transcript(user_message, assistant_reply, external=external)
+        tags = ["turn", f"chat:{self.chat_id}"]
+        if external:
+            tags.append("external")
+        item = MemoryItem(
+            content=f"User: {user_message}\n\nAssistant: {assistant_reply}",
+            context="external_turn" if external else "transcript",
+            metadata={
+                "role": "external_pair" if external else "transcript_pair",
+                "chat_id": self.chat_id,
+                "external": external,
+            },
+            tags=tags,
+        )
+        self.retain([item])
 
     def _flush_spool(self) -> None:
         if not self._spool_path.exists():
