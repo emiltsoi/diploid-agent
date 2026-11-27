@@ -1,0 +1,56 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.devin/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# User-specific configuration and runtime state.
+config/secrets.env
+config/secrets-*.env
+config/*.token
+config/*.yaml
+systemd/*.service
+sessions/
+sessions-*/
+sessions.jsonl
+dispatch_store.jsonl
+wake_queue.jsonl
+wake_queue.jsonl.lock
+runtime-overrides.yaml
+/plans/
+/plans.jsonl
+plans-*/
+plans-*.jsonl
+plans-*.jsonl.lock
+plugin-incidents.jsonl
+
+# Probe output artifacts.
+probes/*.log
+probes/*.json
+probes/*.txt
+
+# Machine-specific operational artifacts stay local-only.
+/launchd/*.plist
+/probes/mac_gates.py
+/probes/persona_*
+/probes/substrate_*
+
+# Misc.
+*.log
+.env
+.coverage
+
+# uv lockfile (generated from pyproject.toml).
+uv.lock
+
+# Plan review drafts — session-specific review notes, not committed.
+PLAN-REVIEW-*.md
+
+# Local agent notes and planning docs — these are persona/operator specific.
+/AGENTS.md
+docs/superpowers/plans/
+/.sdd/
