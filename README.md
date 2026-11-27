@@ -419,6 +419,13 @@ ln -sf ../../probes/privacy-pre-push .git/hooks/pre-push
 
 CI reruns the privacy scan over the checkout, pushed/PR commit range, GitHub ref
 metadata, and pull-request title/body metadata (including PR edit events).
+
+The privacy gate files are canonical in this repository for the public Diploid
+repositories: `probes/privacy_scan.py`, `probes/privacy-pre-push`,
+`probes/privacy-ci-scan`, and `tests/test_privacy_scan.py`. Update them here
+first. Consuming repositories vendor byte-identical copies and pin the canonical
+commit in their synchronization manifest rather than editing the copies locally.
+
 Lint-clean is not format-clean: on 2026-10-17 a pushed stack was `ruff check`-
 green and suite-green locally and still failed CI on the format step until a
 `ruff format` sweep landed (`ec03d23`).
