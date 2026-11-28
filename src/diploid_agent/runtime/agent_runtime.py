@@ -441,6 +441,7 @@ class AgentRuntime(RuntimeAPI):
                 lifecycle_log=self.lifecycle_log,
             ),
         )
+        self.timer_service.maintenance_fn = self._continuation_runner.reconcile_dead_letters
         self._lifecycle = RuntimeLifecycle(
             state=self._state,
             config=config,

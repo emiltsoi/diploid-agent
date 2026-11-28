@@ -128,3 +128,30 @@ def test_timer_service_wakes_due_event(tmp_path: Path) -> None:
         runtime.shutdown()
 
     assert runtime.wake_queue.get(enqueued.id) is None
+
+
+def test_timer_tick_invokes_bounded_maintenance_backstop(tmp_path: Path) -> None:
+    bus = EventBus()
+    calls: list[str] = []
+    config = TimerConfig(enabled=True, interval_seconds=0.05, lease_seconds=60.0)
+    service = TimerService(
+        WakeQueue(tmp_path / "wake.jsonl"),
+        bus,
+        config,
+        maintenance_fn=lambda: calls.append("tick"),
+    )
+
+    service._tick()
+
+    assert calls == ["tick"]
+
+
+def test_runtime_wires_continuation_dead_letter_maintenance(tmp_path: Path) -> None:
+    runtime = AgentRuntime(_make_config(tmp_path))
+    try:
+        assert (
+            runtime.timer_service.maintenance_fn
+            == runtime._continuation_runner.reconcile_dead_letters
+        )
+    finally:
+        runtime.shutdown(drain_timeout=0.1)

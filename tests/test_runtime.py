@@ -529,6 +529,55 @@ def test_restart_continue_wake_uses_reason_specific_runner_not_generic_wake(tmp_
         runtime.shutdown(drain_timeout=0.1)
 
 
+def test_restart_continue_quarantine_invokes_inline_dead_letter(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    config.harness.timer.max_retries = 0
+    runtime = AgentRuntime(config)
+    event = WakeEvent(
+        id="restart_continue-inline-dead-letter",
+        chat_id="chat-1",
+        reason=restart_mod.RESTART_CONTINUE_REASON,
+        priority=1,
+        scheduled_at=10.0,
+        created_at=10.0,
+        ready=True,
+        leased_until=time.time() + 300,
+        payload={
+            "service": "agent.service",
+            "intent": {"probes": ["service_active"]},
+            "restart_nonce": "inline-dead-letter",
+            "expiry": time.time() + 600,
+            "witness": "agent-intent",
+        },
+    )
+    runtime.wake_queue.enqueue_if_absent(event)
+
+    def fail_runner(row):
+        raise RuntimeError("runner exploded")
+
+    runtime._continuation_runner.run = fail_runner  # type: ignore[method-assign]
+    try:
+        runtime._lifecycle._handle_timer_fired(
+            Event(
+                type="timer.fired",
+                payload={
+                    "event_id": event.id,
+                    "chat_id": event.chat_id,
+                    "reason": event.reason,
+                    "silent": True,
+                },
+            )
+        )
+        assert runtime.wake_queue.get(event.id) is None
+        terminal = runtime.continuation_journal.terminal_outcome(event.id)
+        assert terminal is not None
+        assert terminal["outcome"] == "dead_lettered"
+        assert terminal["evidence"]["no_refire"] is True
+        assert terminal["evidence"]["incident"]["id"].endswith(event.id)
+    finally:
+        runtime.shutdown(drain_timeout=0.1)
+
+
 def test_graceful_restart_drains_active_turn_without_lock(tmp_path: Path, monkeypatch) -> None:
     """An in-flight turn defers the systemd-run; the drain must not hold _lock."""
     runtime = AgentRuntime(_make_config(tmp_path))

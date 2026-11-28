@@ -286,12 +286,22 @@ class RuntimeLifecycle:
             self._wake_queue.complete(event_id)
         except Exception as exc:
             logger.exception("Wake failed for %s", event_id)
-            self._wake_queue.fail(
+            failed = self._wake_queue.fail(
                 event_id,
                 retry_after=retry_after,
                 max_retries=self._config.harness.timer.max_retries,
                 last_error=str(exc),
             )
+            if (
+                failed is not None
+                and failed.reason == RESTART_CONTINUE_REASON
+                and self._continuation_runner is not None
+                and self._wake_queue.get(event_id) is None
+            ):
+                try:
+                    self._continuation_runner.dead_letter(failed, last_error=str(exc))
+                except Exception:
+                    logger.exception("Continuation dead-letter ownership failed for %s", event_id)
 
     def _handle_task_completed(self, event: Event) -> None:
         payload = event.payload

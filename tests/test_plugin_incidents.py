@@ -41,3 +41,17 @@ def test_incident_store_fsyncs_evidence_writes(tmp_path: Path, monkeypatch) -> N
         plugin="p1", phase="restart_continuation", error="witness", action="no_continuation"
     )
     assert fsynced
+
+
+def test_record_if_absent_is_deterministic(tmp_path: Path) -> None:
+    store = PluginIncidentStore(tmp_path / "incidents.jsonl")
+    first, created = store.record_if_absent(
+        "logical-1", plugin="self_management", phase="restart_continuation", error="boom"
+    )
+    second, created_second = store.record_if_absent(
+        "logical-1", plugin="self_management", phase="restart_continuation", error="boom again"
+    )
+    assert created is True
+    assert created_second is False
+    assert first.id == second.id == "logical-1"
+    assert len(store.recent()) == 1

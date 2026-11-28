@@ -203,6 +203,85 @@ class ContinuationRunner:
         self._deliver_report(row, text)
         self._wake_queue.complete(row.id)
 
+    def dead_letter(self, row: WakeEvent, *, last_error: str | None = None) -> bool:
+        """Own one quarantined continuation inline: escalation, then terminal evidence.
+
+        Returns True when this call created the terminal ``dead_lettered`` row.
+        Existing terminal evidence wins and never produces another logical
+        escalation. The deterministic incident id is keyed by wake id, so a
+        crash/retry seam may duplicate transport delivery but not the logical
+        incident. The row is already quarantined/removed by the wake queue; this
+        method never re-arms or re-fires it.
+        """
+        existing = self._journal.terminal_outcome(row.id)
+        if existing is not None:
+            return False
+        service = row.payload.get("service")
+        incident_id = f"restart-continuation-dead-letter-{row.id}"
+        incident_created = False
+        if self._incidents is not None and hasattr(self._incidents, "record_if_absent"):
+            _incident, incident_created = self._incidents.record_if_absent(
+                incident_id,
+                plugin="self_management",
+                phase="restart_continuation",
+                error=f"{service}: continuation dead-lettered for {row.id}: {last_error or 'unknown'}",
+                action="dead_lettered",
+                chat_id=row.chat_id,
+            )
+        text = (
+            f"[restart-continuation escalation] {service}: dead_lettered\n"
+            f"- wake: {row.id}\n"
+            f"- attempts: {row.attempts}\n"
+            f"- error: {(last_error or 'unknown')[:160]}\n"
+            "- no automatic re-fire will be attempted"
+        )
+        delivery = self._deliver_report(row, text)
+        evidence = {
+            "service": service,
+            "witness": row.payload.get("witness"),
+            "attempts": row.attempts,
+            "last_error": last_error,
+            "incident": {"id": incident_id, "created": incident_created},
+            "delivery": delivery,
+            "no_refire": True,
+        }
+        _terminal, created = self._journal.append_terminal(
+            row.id,
+            "dead_lettered",
+            chat_id=row.chat_id,
+            restart_nonce=row.payload.get("restart_nonce"),
+            evidence=evidence,
+            now=self._now(),
+        )
+        return created
+
+    def reconcile_dead_letters(self, *, limit: int = 20) -> dict[str, int]:
+        """Bounded backstop for quarantined continuation rows missing evidence."""
+        counts = {"scanned": 0, "reconciled": 0, "already_terminal": 0, "errors": 0}
+        rows = [
+            row
+            for row in self._wake_queue.quarantined()
+            if row.get("reason") == RESTART_CONTINUE_REASON
+        ]
+        for data in rows[-limit:]:
+            counts["scanned"] += 1
+            wake_id = str(data.get("id") or "")
+            if not wake_id:
+                continue
+            if self._journal.terminal_outcome(wake_id) is not None:
+                counts["already_terminal"] += 1
+                continue
+            try:
+                event = WakeEvent.from_dict(data)
+                if self.dead_letter(event, last_error=data.get("last_error")):
+                    counts["reconciled"] += 1
+            except Exception:
+                counts["errors"] += 1
+                logger.warning(
+                    "Failed to reconcile continuation dead letter %s", wake_id, exc_info=True
+                )
+        return counts
+
     def _execute_intent_probes(self, row: WakeEvent) -> dict[str, dict[str, Any]]:
         intent = row.payload.get("intent")
         probe_names = intent.get("probes") if isinstance(intent, dict) else None

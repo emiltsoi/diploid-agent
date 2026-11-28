@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from diploid_agent.config import TimerConfig
@@ -26,12 +27,14 @@ class TimerService:
         wake_queue: WakeQueue,
         event_bus: EventBus,
         config: TimerConfig,
+        maintenance_fn: Callable[[], object] | None = None,
     ) -> None:
         self._wake_queue = wake_queue
         self._event_bus = event_bus
         self._config = config
         self._thread: threading.Thread | None = None
         self._running = False
+        self.maintenance_fn = maintenance_fn
 
     def start(self) -> None:
         if self._running:
@@ -63,6 +66,8 @@ class TimerService:
     def _tick(self) -> None:
         if not self._config.enabled:
             return
+        if self.maintenance_fn is not None:
+            self.maintenance_fn()
         now = time.time()
         for event in self._wake_queue.pop_due(
             now=now,

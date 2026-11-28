@@ -23,6 +23,14 @@ class _Incidents:
     def record(self, **kwargs) -> None:
         self.records.append(kwargs)
 
+    def record_if_absent(self, incident_id: str, **kwargs):
+        for row in self.records:
+            if row.get("id") == incident_id:
+                return row, False
+        row = {"id": incident_id, **kwargs}
+        self.records.append(row)
+        return row, True
+
 
 class _Outbox:
     def __init__(self, order: list[str] | None = None) -> None:
@@ -431,3 +439,60 @@ def test_child_factory_failure_escalates(tmp_path: Path, monkeypatch) -> None:
     assert terminal["evidence"]["child_report"]["accepted"] is False
     assert "child formatting failed" in terminal["evidence"]["child_report"]["detail"]
     assert "child_report: FAILED" in outbox.delivered[0][1]
+
+
+def test_dead_letter_creates_terminal_escalation_once_and_never_refires(tmp_path: Path) -> None:
+    runner, queue, journal, outbox, incidents = _runner(tmp_path)
+    row = _row()
+    queue.enqueue_if_absent(row)
+    dead = queue.fail(row.id, retry_after=1.0, max_retries=0, last_error="boom", now=100.0)
+    assert dead is not None and queue.get(row.id) is None
+
+    assert runner.dead_letter(dead, last_error="boom") is True
+    terminal = journal.terminal_outcome(row.id)
+    assert terminal is not None
+    assert terminal["outcome"] == "dead_lettered"
+    assert terminal["evidence"]["no_refire"] is True
+    assert terminal["evidence"]["incident"]["created"] is True
+    assert "dead_lettered" in outbox.delivered[0][1]
+    assert queue.pop_due(now=500.0) == []
+
+    assert runner.dead_letter(dead, last_error="boom") is False
+    dead_incidents = [r for r in incidents.records if r.get("action") == "dead_lettered"]
+    assert len(dead_incidents) == 1
+    assert dead_incidents[0]["id"] == f"restart-continuation-dead-letter-{row.id}"
+
+
+def test_dead_letter_existing_terminal_suppresses_second_escalation(tmp_path: Path) -> None:
+    runner, _queue, journal, outbox, incidents = _runner(tmp_path)
+    row = _row()
+    journal.append_terminal(
+        row.id,
+        "cleared",
+        chat_id=row.chat_id,
+        restart_nonce="nonce-test",
+        evidence={"original": True},
+        now=90.0,
+    )
+
+    assert runner.dead_letter(row, last_error="late failure") is False
+    assert outbox.delivered == []
+    assert not [r for r in incidents.records if r.get("action") == "dead_lettered"]
+
+
+def test_dead_letter_reconciler_backstops_missing_terminal_once(tmp_path: Path) -> None:
+    runner, queue, journal, outbox, incidents = _runner(tmp_path)
+    row = _row()
+    queue.enqueue_if_absent(row)
+    queue.fail(row.id, retry_after=1.0, max_retries=0, last_error="silent crash", now=100.0)
+
+    first = runner.reconcile_dead_letters()
+    assert first["reconciled"] == 1
+    assert journal.terminal_outcome(row.id)["outcome"] == "dead_lettered"
+
+    second = runner.reconcile_dead_letters()
+    assert second["reconciled"] == 0
+    assert second["already_terminal"] == 1
+    dead_incidents = [r for r in incidents.records if r.get("action") == "dead_lettered"]
+    assert len(dead_incidents) == 1
+    assert len(outbox.delivered) == 1
