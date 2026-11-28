@@ -433,6 +433,13 @@ class AgentRuntime(RuntimeAPI):
             runtime_api=self,
             incidents=self._incidents,
             service_active_fn=self._restart._service_unit_active,
+            child_engine_factory=lambda: build_engine(
+                config.engine,
+                api_key=config.secrets.windsurf_api_key if config.secrets else None,
+                service_name=None,
+                on_service_restart=None,
+                lifecycle_log=self.lifecycle_log,
+            ),
         )
         self._lifecycle = RuntimeLifecycle(
             state=self._state,

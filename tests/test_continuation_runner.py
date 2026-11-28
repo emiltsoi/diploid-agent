@@ -58,8 +58,54 @@ class _Response:
         return {"status": "ok", "components": {}}
 
 
+class _ChildResult:
+    def __init__(self, reply: str) -> None:
+        self.reply = reply
+        self.model = "fake-child"
+        self.session_id = "child-session"
+        self.stop_reason = "end_turn"
+        self.timed_out = False
+        self.cancelled = False
+        self.partial = False
+
+
+class _ChildEngine:
+    def __init__(self, reply: str | None = None) -> None:
+        self.requests = []
+        self.closed = False
+        self._reply = reply
+
+    def prompt(self, request):
+        self.requests.append(request)
+        if self._reply is not None:
+            return _ChildResult(self._reply)
+        outcome = (
+            "escalated"
+            if "service is not active" in request.prompt or "missing or malformed" in request.prompt
+            else "cleared"
+        )
+        heading = (
+            "[restart-continuation escalation]"
+            if outcome == "escalated"
+            else "[restart-continuation]"
+        )
+        probes = []
+        for name in ("health_endpoint", "service_active", "mcp_tools_loaded", "intent"):
+            if f'"{name}"' in request.prompt:
+                probes.append(f"- {name}: " + ("FAILED" if outcome == "escalated" else "ok"))
+        return _ChildResult("\n".join([f"{heading} test-pilot.service: {outcome}", *probes]))
+
+    def close(self) -> None:
+        self.closed = True
+
+
 def _config():
-    return SimpleNamespace(harness=SimpleNamespace(listen_host="127.0.0.1", listen_port=4003))
+    return SimpleNamespace(
+        harness=SimpleNamespace(
+            listen_host="127.0.0.1", listen_port=4003, sessions_root=Path("sessions")
+        ),
+        engine=SimpleNamespace(model="fake-model"),
+    )
 
 
 def _row(
@@ -95,6 +141,7 @@ def _runner(
     *,
     outbox: _Outbox | None = None,
     service_active: tuple[bool, dict[str, Any]] = (True, {"state": "active"}),
+    child_engine: _ChildEngine | None = None,
 ) -> tuple[ContinuationRunner, WakeQueue, ContinuationJournal, _Outbox, _Incidents]:
     queue = WakeQueue(tmp_path / "wake.jsonl")
     journal = ContinuationJournal(tmp_path / "continuation.jsonl")
@@ -108,6 +155,7 @@ def _runner(
         runtime_api=_Runtime(),
         incidents=incidents,
         service_active_fn=lambda service: service_active,
+        child_engine_factory=lambda: child_engine or _ChildEngine(),
         now_fn=lambda: 100.0,
     )
     return runner, queue, journal, outbox, incidents
@@ -324,3 +372,62 @@ def test_acquired_chat_instance_lock_is_released_after_runner(tmp_path: Path, mo
     assert manager.acquired == [row.chat_id]
     assert manager.released == [row.chat_id]
     assert journal.terminal_outcome(row.id) is not None
+
+
+def test_child_formats_with_explicit_empty_mcp_surface(tmp_path: Path, monkeypatch) -> None:
+    child = _ChildEngine()
+    runner, _queue, journal, outbox, _incidents = _runner(tmp_path, child_engine=child)
+    monkeypatch.setattr("httpx.get", lambda *a, **k: _Response())
+    row = _row()
+    runner.run(row)
+
+    assert len(child.requests) == 1
+    assert child.requests[0].mcp_servers == []
+    assert child.closed is True
+    terminal = journal.terminal_outcome(row.id)
+    assert terminal["outcome"] == "cleared"
+    evidence = terminal["evidence"]["child_report"]
+    assert evidence["accepted"] is True
+    assert evidence["mcp_servers"] == []
+    assert "health_endpoint" in outbox.delivered[0][1]
+
+
+def test_missing_child_report_output_escalates_and_falls_back(tmp_path: Path, monkeypatch) -> None:
+    child = _ChildEngine(reply="")
+    runner, _queue, journal, outbox, _incidents = _runner(tmp_path, child_engine=child)
+    monkeypatch.setattr("httpx.get", lambda *a, **k: _Response())
+    row = _row()
+    runner.run(row)
+
+    terminal = journal.terminal_outcome(row.id)
+    assert terminal["outcome"] == "escalated"
+    assert terminal["evidence"]["child_report"]["accepted"] is False
+    assert "child report missing" in terminal["evidence"]["child_report"]["detail"]
+    assert "child_report: FAILED" in outbox.delivered[0][1]
+
+
+def test_malformed_child_report_output_escalates(tmp_path: Path, monkeypatch) -> None:
+    child = _ChildEngine(reply="everything is fine")
+    runner, _queue, journal, outbox, _incidents = _runner(tmp_path, child_engine=child)
+    monkeypatch.setattr("httpx.get", lambda *a, **k: _Response())
+    row = _row()
+    runner.run(row)
+
+    terminal = journal.terminal_outcome(row.id)
+    assert terminal["outcome"] == "escalated"
+    assert terminal["evidence"]["child_report"]["accepted"] is False
+    assert "heading malformed" in terminal["evidence"]["child_report"]["detail"]
+    assert "[restart-continuation escalation]" in outbox.delivered[0][1]
+
+
+def test_child_factory_failure_escalates(tmp_path: Path, monkeypatch) -> None:
+    runner, _queue, journal, outbox, _incidents = _runner(tmp_path)
+    runner._child_engine_factory = lambda: (_ for _ in ()).throw(RuntimeError("no child engine"))
+    monkeypatch.setattr("httpx.get", lambda *a, **k: _Response())
+    runner.run(_row())
+
+    terminal = journal.terminal_outcome(_row().id)
+    assert terminal["outcome"] == "escalated"
+    assert terminal["evidence"]["child_report"]["accepted"] is False
+    assert "child formatting failed" in terminal["evidence"]["child_report"]["detail"]
+    assert "child_report: FAILED" in outbox.delivered[0][1]

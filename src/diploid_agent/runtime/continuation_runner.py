@@ -9,12 +9,15 @@ not part of outcome selection.
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from collections.abc import Callable
 from typing import Any
 
+from diploid_agent._compat import safe_dir_name
 from diploid_agent.config import Config
+from diploid_agent.engine import TurnRequest
 from diploid_agent.models import ChatResult, WakeEvent
 from diploid_agent.runtime.continuation_journal import ContinuationJournal
 from diploid_agent.runtime.continuation_probes import CONTINUATION_PROBE_NAMES
@@ -43,6 +46,7 @@ class ContinuationRunner:
         runtime_api: Any,
         incidents: Any,
         service_active_fn: Callable[[str], tuple[bool, dict[str, Any]]],
+        child_engine_factory: Callable[[], Any],
         now_fn: Callable[[], float] = time.time,
     ) -> None:
         self._config = config
@@ -52,6 +56,7 @@ class ContinuationRunner:
         self._runtime_api = runtime_api
         self._incidents = incidents
         self._service_active_fn = service_active_fn
+        self._child_engine_factory = child_engine_factory
         self._now = now_fn
 
     def run(self, row: WakeEvent) -> None:
@@ -92,14 +97,23 @@ class ContinuationRunner:
 
         started = time.monotonic()
         probes = self._execute_intent_probes(row)
-        outcome = "cleared" if all(result["ok"] for result in probes.values()) else "escalated"
-        report_text = self._render_report(row, outcome, probes)
+        probe_outcome = (
+            "cleared" if all(result["ok"] for result in probes.values()) else "escalated"
+        )
+        report_text, child_evidence = self._format_report_with_child(
+            row, probe_outcome, probes, lease_remaining
+        )
+        outcome = probe_outcome if child_evidence["accepted"] else "escalated"
+        if not child_evidence["accepted"]:
+            report_text = self._render_report(row, outcome, probes)
+            report_text += "\n- child_report: FAILED — " + child_evidence["detail"][:160]
         delivery = self._deliver_report(row, report_text)
         evidence = {
             "service": row.payload.get("service"),
             "witness": row.payload.get("witness"),
             "intent": row.payload.get("intent"),
             "probes": probes,
+            "child_report": child_evidence,
             "probe_duration_ms": round((time.monotonic() - started) * 1000, 3),
             "report": {
                 "shape": CONTINUATION_REPORT_SHAPE,
@@ -320,6 +334,119 @@ class ContinuationRunner:
                 "semantics": "harness-rendered MCP surface",
             },
         )
+
+    def _format_report_with_child(
+        self,
+        row: WakeEvent,
+        outcome: str,
+        probes: dict[str, dict[str, Any]],
+        lease_remaining: float | None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Format the bounded report in a fresh constrained child session.
+
+        The child receives only machine-readable probe evidence. Its MCP surface
+        is the explicitly enumerated empty list; it therefore has no restart,
+        wake, memory, or mesh authority. Its output is validated mechanically and
+        can never change the outcome except that malformed output forces
+        escalation, as required by the design.
+        """
+        fallback = self._render_report(row, outcome, probes)
+        probe_json = json.dumps({"outcome": outcome, "probes": probes}, sort_keys=True)
+        if len(probe_json) > 5000:
+            probe_json = probe_json[:4997] + "..."
+        heading = (
+            "[restart-continuation escalation]"
+            if outcome == "escalated"
+            else "[restart-continuation]"
+        )
+        prompt = (
+            "Format one restart-continuation operator report. Return only the report text.\n"
+            "Rules: maximum 1200 characters; first line must be exactly the requested heading "
+            "plus service and outcome; include every probe name and whether it passed; do not "
+            "use tools; do not restart anything; do not create wakes; do not add advice beyond "
+            "the evidence.\n"
+            f"Required heading: {heading} {row.payload.get('service')}: {outcome}\n"
+            f"Machine-readable evidence: {probe_json}"
+        )
+        cwd = self._config.harness.sessions_root / "_restart_continuation" / safe_dir_name(row.id)
+        lease_budget = lease_remaining if lease_remaining is not None else 300.0
+        soft_timeout = min(60.0, max(5.0, lease_budget - 10.0))
+        evidence: dict[str, Any] = {
+            "mode": "constrained-child",
+            "mcp_servers": [],
+            "cwd": str(cwd),
+            "soft_timeout": soft_timeout,
+            "accepted": False,
+        }
+        engine = None
+        try:
+            engine = self._child_engine_factory()
+            result = engine.prompt(
+                TurnRequest(
+                    prompt=prompt,
+                    cwd=cwd,
+                    model=self._config.engine.model,
+                    mcp_servers=[],
+                    soft_timeout=soft_timeout,
+                    timeout=soft_timeout + 15.0,
+                    chat_id=row.chat_id,
+                    background=True,
+                )
+            )
+            text = result.reply.strip()
+            evidence.update(
+                {
+                    "model": result.model,
+                    "session_id": result.session_id,
+                    "stop_reason": result.stop_reason,
+                    "timed_out": result.timed_out,
+                    "cancelled": result.cancelled,
+                    "chars": len(text),
+                }
+            )
+            valid, detail = self._validate_child_report(
+                text, row, outcome, probes, result.timed_out or result.cancelled or result.partial
+            )
+            evidence["accepted"] = valid
+            evidence["detail"] = detail
+            return (text, evidence) if valid else (fallback, evidence)
+        except Exception as exc:  # noqa: BLE001 — child failure is escalation evidence
+            evidence["detail"] = f"child formatting failed: {exc}"
+            return fallback, evidence
+        finally:
+            close = getattr(engine, "close", None) if engine is not None else None
+            if close is not None:
+                try:
+                    close()
+                except Exception:
+                    logger.warning("Failed to close continuation child engine", exc_info=True)
+
+    def _validate_child_report(
+        self,
+        text: str,
+        row: WakeEvent,
+        outcome: str,
+        probes: dict[str, dict[str, Any]],
+        incomplete: bool,
+    ) -> tuple[bool, str]:
+        if incomplete:
+            return False, "child report incomplete"
+        if not text:
+            return False, "child report missing"
+        if len(text) > 1200:
+            return False, "child report exceeds bounded length"
+        heading = (
+            "[restart-continuation escalation]"
+            if outcome == "escalated"
+            else "[restart-continuation]"
+        )
+        first = text.splitlines()[0] if text.splitlines() else ""
+        if not first.startswith(f"{heading} {row.payload.get('service')}: {outcome}"):
+            return False, "child report heading malformed"
+        missing = [name for name in probes if name not in text]
+        if missing:
+            return False, "child report omits probe(s): " + ", ".join(missing)
+        return True, "accepted"
 
     def _render_report(
         self,
