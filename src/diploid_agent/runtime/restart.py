@@ -592,6 +592,120 @@ class RuntimeRestart:
                         logger.warning("Failed to record obsolete-evidence incident")
         return True, None, wake_id
 
+    def reconcile_continuation_boot(self, now: float | None = None) -> dict[str, int]:
+        """Reconcile dormant restart-continuation rows once at service boot.
+
+        Unexpired dormant intents are armed; expired intents are journaled
+        ``expired`` before removal. If a crash or concurrency seam left duplicate
+        dormant intents for the same chat+service, newest wins and older rows are
+        journaled ``obsolete`` before removal. The scan is idempotent: already
+        armed rows are untouched and terminal journal writes are first-write-wins.
+        """
+        if now is None:
+            now = time.time()
+        counts = {"armed": 0, "expired": 0, "obsolete": 0}
+        if self._wake_queue is None or self._continuation_journal is None:
+            return counts
+        try:
+            rows = [
+                event
+                for event in self._wake_queue.pending()
+                if event.reason == RESTART_CONTINUE_REASON and not event.ready
+            ]
+        except Exception:
+            logger.warning("Failed to scan dormant restart continuations", exc_info=True)
+            self._record_continuation_refusal(
+                "restart_continue",
+                None,
+                "boot",
+                "boot reconciliation scan failed",
+                action="evidence_failed",
+            )
+            return counts
+
+        live: list[WakeEvent] = []
+        for row in rows:
+            expiry = row.payload.get("expiry")
+            if isinstance(expiry, (int, float)) and expiry <= now:
+                service = str(row.payload.get("service") or "")
+                try:
+                    self._continuation_journal.append_terminal(
+                        row.id,
+                        "expired",
+                        chat_id=row.chat_id,
+                        restart_nonce=row.payload.get("restart_nonce"),
+                        evidence={
+                            "service": service,
+                            "expiry": expiry,
+                            "witness": row.payload.get("witness"),
+                            "reconciled_at": now,
+                        },
+                        now=now,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to journal expired continuation %s", row.id, exc_info=exc
+                    )
+                    self._record_continuation_refusal(
+                        service,
+                        row.chat_id,
+                        "boot",
+                        f"expired evidence write failed for {row.id}",
+                        action="evidence_failed",
+                    )
+                    continue
+                if self._wake_queue.cancel_dormant(row.id, reason=RESTART_CONTINUE_REASON):
+                    counts["expired"] += 1
+                continue
+            live.append(row)
+
+        newest: dict[tuple[str, str], WakeEvent] = {}
+        for row in live:
+            key = (row.chat_id, str(row.payload.get("service") or ""))
+            current = newest.get(key)
+            if current is None or (row.created_at, row.id) > (current.created_at, current.id):
+                newest[key] = row
+
+        for row in live:
+            key = (row.chat_id, str(row.payload.get("service") or ""))
+            winner = newest[key]
+            if row.id == winner.id:
+                continue
+            try:
+                self._continuation_journal.append_terminal(
+                    row.id,
+                    "obsolete",
+                    chat_id=row.chat_id,
+                    restart_nonce=row.payload.get("restart_nonce"),
+                    evidence={
+                        "service": key[1],
+                        "superseded_by": winner.id,
+                        "witness": row.payload.get("witness"),
+                        "reconciled_at": now,
+                    },
+                    now=now,
+                )
+            except Exception as exc:
+                logger.warning("Failed to journal obsolete continuation %s", row.id, exc_info=exc)
+                self._record_continuation_refusal(
+                    key[1],
+                    row.chat_id,
+                    "boot",
+                    f"obsolete evidence write failed for {row.id}",
+                    action="evidence_failed",
+                )
+                continue
+            if self._wake_queue.cancel_dormant(row.id, reason=RESTART_CONTINUE_REASON):
+                counts["obsolete"] += 1
+
+        for row in newest.values():
+            # A loser may have failed its evidence write and remained dormant; it is
+            # not in this winner set. Winners are armed even on repeated boots —
+            # ready() is idempotent for an already armed row and leaves it unchanged.
+            if self._wake_queue.ready(row.id, now=now) is not None:
+                counts["armed"] += 1
+        return counts
+
     def _on_service_restart(
         self,
         service: str,

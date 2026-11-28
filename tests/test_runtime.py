@@ -459,6 +459,32 @@ def test_operator_graceful_restart_writes_continuation_before_drain(
     assert rows[0].payload["intent"]["probes"] == ["service_active"]
 
 
+def test_runtime_start_reconciles_dormant_restart_continuations(tmp_path: Path) -> None:
+    runtime = AgentRuntime(_make_config(tmp_path))
+    event = WakeEvent(
+        id="restart_continue-boot-test",
+        chat_id="chat-1",
+        reason=restart_mod.RESTART_CONTINUE_REASON,
+        priority=1,
+        scheduled_at=10.0,
+        created_at=10.0,
+        ready=False,
+        payload={
+            "service": "agent.service",
+            "restart_nonce": "boot-test",
+            "expiry": time.time() + 600,
+            "witness": "agent-intent",
+        },
+    )
+    runtime.wake_queue.enqueue_if_absent(event)
+    runtime.start()
+    try:
+        row = runtime.wake_queue.get(event.id)
+        assert row is not None and row.ready is True
+    finally:
+        runtime.shutdown(drain_timeout=0.1)
+
+
 def test_graceful_restart_drains_active_turn_without_lock(tmp_path: Path, monkeypatch) -> None:
     """An in-flight turn defers the systemd-run; the drain must not hold _lock."""
     runtime = AgentRuntime(_make_config(tmp_path))

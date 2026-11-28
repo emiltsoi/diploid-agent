@@ -24,6 +24,7 @@ from diploid_agent.config import (
     PluginConfig,
     Secrets,
 )
+from diploid_agent.models import WakeEvent
 from diploid_agent.runtime.continuation_journal import ContinuationJournal
 from diploid_agent.runtime.restart import RESTART_CONTINUE_REASON, RuntimeRestart
 from diploid_agent.runtime.state import RuntimeState
@@ -903,3 +904,108 @@ def test_no_continuation_evidence_failure_refuses_before_drain(tmp_path: Path) -
     assert scheduled is False
     assert refusal == "no-continuation evidence write failed"
     assert not restart._state.restart_draining.is_set()
+
+
+# --- Boot reconciliation (slice 4) -------------------------------------------
+
+
+def _boot_row(
+    row_id: str,
+    *,
+    chat_id: str = "chat-1",
+    service: str = "test-pilot.service",
+    created_at: float = 10.0,
+    expiry: float = 1000.0,
+) -> WakeEvent:
+    return WakeEvent(
+        id=row_id,
+        chat_id=chat_id,
+        reason=RESTART_CONTINUE_REASON,
+        priority=1,
+        scheduled_at=created_at,
+        created_at=created_at,
+        ready=False,
+        payload={
+            "service": service,
+            "restart_nonce": row_id.removeprefix("restart_continue-"),
+            "expiry": expiry,
+            "witness": "agent-intent",
+        },
+    )
+
+
+def test_boot_reconciliation_arms_unexpired_dormant_rows_idempotently(tmp_path: Path) -> None:
+    restart, queue, journal, _incidents = _continuation_restart(tmp_path)
+    queue.enqueue_if_absent(_boot_row("restart_continue-live"))
+
+    counts = restart.reconcile_continuation_boot(now=100.0)
+    assert counts == {"armed": 1, "expired": 0, "obsolete": 0}
+    row = queue.get("restart_continue-live")
+    assert row is not None and row.ready is True and row.scheduled_at == 100.0
+    assert journal.terminal_outcome("restart_continue-live") is None
+
+    assert restart.reconcile_continuation_boot(now=110.0) == {
+        "armed": 0,
+        "expired": 0,
+        "obsolete": 0,
+    }
+    assert len(_continuation_rows(queue)) == 1
+
+
+def test_boot_reconciliation_expires_row_with_journal_evidence_once(tmp_path: Path) -> None:
+    restart, queue, journal, _incidents = _continuation_restart(tmp_path)
+    queue.enqueue_if_absent(_boot_row("restart_continue-expired", expiry=99.0))
+
+    counts = restart.reconcile_continuation_boot(now=100.0)
+    assert counts == {"armed": 0, "expired": 1, "obsolete": 0}
+    assert queue.get("restart_continue-expired") is None
+    terminal = journal.terminal_outcome("restart_continue-expired")
+    assert terminal is not None
+    assert terminal["outcome"] == "expired"
+    assert terminal["restart_nonce"] == "expired"
+    assert terminal["evidence"]["expiry"] == 99.0
+
+    assert restart.reconcile_continuation_boot(now=110.0) == {
+        "armed": 0,
+        "expired": 0,
+        "obsolete": 0,
+    }
+
+
+def test_boot_reconciliation_newest_wins_and_journals_obsolete(tmp_path: Path) -> None:
+    restart, queue, journal, _incidents = _continuation_restart(tmp_path)
+    queue.enqueue_if_absent(_boot_row("restart_continue-old", created_at=10.0))
+    queue.enqueue_if_absent(_boot_row("restart_continue-new", created_at=20.0))
+    queue.enqueue_if_absent(
+        _boot_row("restart_continue-other", service="peer.service", created_at=1.0)
+    )
+
+    counts = restart.reconcile_continuation_boot(now=100.0)
+    assert counts == {"armed": 2, "expired": 0, "obsolete": 1}
+    assert queue.get("restart_continue-old") is None
+    winner = queue.get("restart_continue-new")
+    other = queue.get("restart_continue-other")
+    assert winner is not None and winner.ready is True
+    assert other is not None and other.ready is True
+    obsolete = journal.terminal_outcome("restart_continue-old")
+    assert obsolete is not None
+    assert obsolete["outcome"] == "obsolete"
+    assert obsolete["evidence"]["superseded_by"] == "restart_continue-new"
+
+
+def test_boot_reconciliation_expired_evidence_failure_leaves_row_dormant(
+    tmp_path: Path, monkeypatch
+) -> None:
+    restart, queue, journal, incidents = _continuation_restart(tmp_path)
+    queue.enqueue_if_absent(_boot_row("restart_continue-expired", expiry=99.0))
+
+    def fail_append(*args, **kwargs):
+        raise OSError("journal disk unavailable")
+
+    monkeypatch.setattr(journal, "append_terminal", fail_append)
+    counts = restart.reconcile_continuation_boot(now=100.0)
+    assert counts == {"armed": 0, "expired": 0, "obsolete": 0}
+    row = queue.get("restart_continue-expired")
+    assert row is not None and row.ready is False
+    assert incidents.records[-1]["action"] == "evidence_failed"
+    assert incidents.records[-1]["phase"] == "restart_continuation"

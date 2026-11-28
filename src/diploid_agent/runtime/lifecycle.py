@@ -156,6 +156,11 @@ class RuntimeLifecycle:
                     exc_info=exc,
                 )
 
+        try:
+            self._restart.reconcile_continuation_boot()
+        except Exception:
+            logger.warning("Restart-continuation boot reconciliation failed", exc_info=True)
+
         if self._config.harness.timer.enabled:
             self._timer_service.start()
         if self._cron_service is not None:
