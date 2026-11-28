@@ -44,6 +44,7 @@ from diploid_agent.plugins import PluginManager
 from diploid_agent.runtime.actions import RuntimeActions
 from diploid_agent.runtime.auto_continue import RuntimeAutoContinue
 from diploid_agent.runtime.config_manager import RuntimeConfigManager
+from diploid_agent.runtime.continuation_journal import ContinuationJournal
 from diploid_agent.runtime.cron_service import CronService
 from diploid_agent.runtime.event_bus import EventBus
 from diploid_agent.runtime.event_log import EventLog
@@ -180,6 +181,9 @@ class AgentRuntime(RuntimeAPI):
 
         wake_store_path = Path(config.harness.wake_store_path).expanduser()
         self.wake_queue = WakeQueue(wake_store_path)
+        self.continuation_journal = ContinuationJournal(
+            wake_store_path.with_name("continuation_journal.jsonl")
+        )
 
         self._config_manager._load_runtime_overrides()
 
@@ -290,6 +294,7 @@ class AgentRuntime(RuntimeAPI):
             state=self._state,
             lock=self._lock,
             wake_queue=self.wake_queue,
+            continuation_journal=self.continuation_journal,
             incidents=self._incidents,
             plugins=self._plugins,
             chat_store=self._chat_store,
@@ -535,10 +540,10 @@ class AgentRuntime(RuntimeAPI):
         chat_id: str | None,
         reason: str,
         drain_cap: float = 120.0,
-    ) -> bool:
+    ) -> tuple[bool, str | None]:
         """Begin the restart drain and schedule the real service restart."""
         return self._restart.schedule_draining_restart(
-            service, chat_id, reason, drain_cap=drain_cap
+            service, chat_id, reason, drain_cap=drain_cap, door="operator"
         )
 
     def _arm_restart_watchdog(

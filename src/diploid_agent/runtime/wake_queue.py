@@ -154,32 +154,45 @@ class WakeQueue:
                 return None
             return self._in_memory.pop(event_id)
 
-    def supersede_create(
+    def supersede_create_if_absent(
         self,
-        superseded_id: str,
         event: WakeEvent,
-    ) -> tuple[WakeEvent | None, WakeEvent]:
-        """Atomically remove a dormant superseded row and insert its successor.
+        *,
+        chat_id: str,
+        reason: str,
+        key_field: str,
+        key: str,
+    ) -> tuple[list[WakeEvent], WakeEvent, bool]:
+        """Atomically supersede matching dormant rows and CAS-create ``event``.
 
-        Continuation supersession — at most one live continuation per
-        service+chat — must never pass through a state with zero live intent:
-        closing the old row before writing the new one is a silent-loss seam
-        if the process crashes in between. Both rows live in this queue, so
-        the removal and the creation happen in one transaction. Returns
-        ``(superseded, created)``; ``superseded`` is ``None`` when the old row
-        was already gone or no longer dormant (an armed row is executing
-        intent, not dormant intent, and is left to finish its own lifecycle).
+        Restart continuation needs the matching-row scan inside the same fcntl
+        transaction as removal and creation: scanning first and creating in a
+        second transaction would let two concurrent restarts both observe "no
+        predecessor" and both insert live intent. Matching rows
+        are selected by ``chat_id`` + ``reason`` + ``payload[key_field] == key``;
+        dormant unleased matches are removed together. An existing row under
+        ``event.id`` is never overwritten — in that case it is returned with
+        ``created=False`` and no supersession happens.
         """
         if not event.id:
             event.id = self._unique_id()
         event.payload = sanitize_json_value(event.payload)
         with self._transaction():
-            old = self._in_memory.get(superseded_id)
-            superseded = None
-            if old is not None and not old.ready and old.leased_until is None:
-                superseded = self._in_memory.pop(superseded_id)
+            existing = self._in_memory.get(event.id)
+            if existing is not None:
+                return [], existing, False
+            superseded = []
+            for row_id, row in list(self._in_memory.items()):
+                if (
+                    row.chat_id == chat_id
+                    and row.reason == reason
+                    and row.payload.get(key_field) == key
+                    and not row.ready
+                    and row.leased_until is None
+                ):
+                    superseded.append(self._in_memory.pop(row_id))
             self._in_memory[event.id] = event
-            return superseded, event
+            return superseded, event, True
 
     def merge_into_ready(
         self,

@@ -24,8 +24,10 @@ from diploid_agent.config import (
     PluginConfig,
     Secrets,
 )
-from diploid_agent.runtime.restart import RuntimeRestart
+from diploid_agent.runtime.continuation_journal import ContinuationJournal
+from diploid_agent.runtime.restart import RESTART_CONTINUE_REASON, RuntimeRestart
 from diploid_agent.runtime.state import RuntimeState
+from diploid_agent.runtime.wake_queue import WakeQueue
 
 
 class _Incidents:
@@ -74,12 +76,15 @@ def _make_restart(
     config: Config,
     incidents: _Incidents,
     notices: list[tuple[str, str]],
+    wake_queue: WakeQueue | None = None,
+    continuation_journal: ContinuationJournal | None = None,
 ) -> RuntimeRestart:
     restart = RuntimeRestart(
         config=config,
         state=RuntimeState(),
         lock=threading.RLock(),
-        wake_queue=None,
+        wake_queue=wake_queue,
+        continuation_journal=continuation_journal,
         incidents=incidents,
         plugins=None,  # type: ignore[arg-type]  # drain store is empty; never called
         chat_store=None,  # type: ignore[arg-type]
@@ -233,9 +238,11 @@ def test_pending_restart_none_without_drain(tmp_path: Path) -> None:
 def test_pending_restart_reports_metadata(tmp_path: Path) -> None:
     """Scheduling a drain records service/reason/chat for /health."""
     restart = _make_restart(_make_config(tmp_path), _Incidents(), [])
-    assert restart.schedule_draining_restart(
-        "test-pilot.service", chat_id="chat-7", reason="maintenance"
+    scheduled, refusal = restart.schedule_draining_restart(
+        "test-pilot.service", chat_id="chat-7", reason="maintenance", door="operator"
     )
+    assert scheduled is True
+    assert refusal is None
     info = restart.pending_restart()
     assert info is not None
     assert info["service"] == "test-pilot.service"
@@ -480,9 +487,10 @@ def test_foreign_unit_restart_releases_drain(tmp_path: Path, monkeypatch) -> Non
     monkeypatch.setattr(restart_mod, "_service_backend", lambda: restart_mod._SystemdBackend())
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: _FakeProc(0))
 
-    assert restart.schedule_draining_restart(
-        "peer.service", chat_id="chat-1", reason="operator requested"
+    scheduled, _refusal = restart.schedule_draining_restart(
+        "peer.service", chat_id="chat-1", reason="operator requested", door="operator"
     )
+    assert scheduled is True
     assert _wait_for(lambda: not restart._state.restart_draining.is_set())
     assert restart._state.pending_restart is None
     assert not watchdog_calls
@@ -496,9 +504,355 @@ def test_self_unit_restart_keeps_drain_and_arms_watchdog(tmp_path: Path, monkeyp
     monkeypatch.setattr(restart_mod, "_service_backend", lambda: restart_mod._SystemdBackend())
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: _FakeProc(0))
 
-    assert restart.schedule_draining_restart(
-        "test-pilot.service", chat_id="chat-1", reason="maintenance"
+    scheduled, _refusal = restart.schedule_draining_restart(
+        "test-pilot.service", chat_id="chat-1", reason="maintenance", door="operator"
     )
+    assert scheduled is True
     assert _wait_for(lambda: bool(watchdog_calls))
     assert restart._state.restart_draining.is_set()
     assert restart._state.pending_restart is not None
+
+
+# --- Restart-continuation convergence write (slice 3a) ------------------------
+
+
+def _continuation_restart(
+    tmp_path: Path,
+) -> tuple[RuntimeRestart, WakeQueue, ContinuationJournal, _Incidents]:
+    queue = WakeQueue(tmp_path / "wake.jsonl")
+    journal = ContinuationJournal(tmp_path / "continuation.jsonl")
+    incidents = _Incidents()
+    restart = _make_restart(
+        _make_config(tmp_path),
+        incidents,
+        [],
+        wake_queue=queue,
+        continuation_journal=journal,
+    )
+    return restart, queue, journal, incidents
+
+
+def _continuation_rows(queue: WakeQueue):
+    return [e for e in queue.pending() if e.reason == RESTART_CONTINUE_REASON]
+
+
+def test_continuation_intent_written_dormant_before_drain(tmp_path: Path) -> None:
+    restart, queue, _journal, _incidents = _continuation_restart(tmp_path)
+    before = time.time()
+    scheduled, refusal = restart.schedule_draining_restart(
+        "test-pilot.service",
+        chat_id="chat-1",
+        reason="maintenance",
+        door="operator",
+        continuation={"intent": {"probes": ["health_endpoint"]}},
+    )
+    assert scheduled is True
+    assert refusal is None
+    assert restart._state.restart_draining.is_set()
+
+    rows = _continuation_rows(queue)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.ready is False
+    assert row.chat_id == "chat-1"
+    assert row.id.startswith("restart_continue-")
+    payload = row.payload
+    assert row.id == f"restart_continue-{payload['restart_nonce']}"
+    assert payload["service"] == "test-pilot.service"
+    assert payload["witness"] == "operator-witness"
+    assert payload["intent"] == {
+        "probes": ["health_endpoint"],
+        "report": "restart-health-v1",
+    }
+    assert before + 7000 < payload["expiry"] <= time.time() + 7200
+    assert payload["created_by"]["door"] == "operator"
+    assert payload["created_by"]["service"] == "test-pilot.service"
+    assert payload["created_by"]["convergence"] == "schedule_draining_restart"
+    assert restart._state.pending_restart["continuation_wake_id"] == row.id
+
+
+def test_unknown_probe_refuses_before_drain(tmp_path: Path) -> None:
+    restart, queue, _journal, incidents = _continuation_restart(tmp_path)
+    scheduled, refusal = restart.schedule_draining_restart(
+        "test-pilot.service",
+        chat_id="chat-1",
+        reason="maintenance",
+        door="agent",
+        continuation={"intent": {"probes": ["shell_out"]}},
+    )
+    assert scheduled is False
+    assert refusal is not None and "unknown continuation probe" in refusal
+    assert not restart._state.restart_draining.is_set()
+    assert restart._state.pending_restart is None
+    assert _continuation_rows(queue) == []
+    assert incidents.records[-1]["phase"] == "restart_continuation"
+
+
+def test_continuation_write_failure_refuses_before_drain(tmp_path: Path, monkeypatch) -> None:
+    restart, queue, _journal, _incidents = _continuation_restart(tmp_path)
+
+    def boom(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(queue, "supersede_create_if_absent", boom)
+    scheduled, refusal = restart.schedule_draining_restart(
+        "test-pilot.service",
+        chat_id="chat-1",
+        reason="maintenance",
+        door="operator",
+        continuation={"intent": {"probes": ["health_endpoint"]}},
+    )
+    assert scheduled is False
+    assert refusal is not None and "continuation wake write failed" in refusal
+    assert not restart._state.restart_draining.is_set()
+    assert restart._state.pending_restart is None
+
+
+def test_agent_witness_forgery_refused_with_evidence(tmp_path: Path) -> None:
+    restart, queue, _journal, incidents = _continuation_restart(tmp_path)
+    scheduled, refusal = restart.schedule_draining_restart(
+        "test-pilot.service",
+        chat_id="chat-1",
+        reason="maintenance",
+        door="agent",
+        continuation={
+            "intent": {"probes": ["health_endpoint"]},
+            "witness": "operator-witness",
+        },
+    )
+    assert scheduled is False
+    assert refusal is not None and "provenance is forbidden" in refusal
+    assert _continuation_rows(queue) == []
+    assert incidents.records[-1]["action"] == "forgery_refused"
+    assert not restart._state.restart_draining.is_set()
+
+
+def test_agent_structured_intent_gets_agent_witness(tmp_path: Path) -> None:
+    restart, queue, _journal, _incidents = _continuation_restart(tmp_path)
+    accepted, refusal, _wake_id = restart._write_continuation_intent(
+        "test-pilot.service",
+        "chat-1",
+        "maintenance",
+        {"intent": {"probes": ["service_active"]}},
+        "agent",
+    )
+    assert accepted is True
+    assert refusal is None
+    row = _continuation_rows(queue)[0]
+    assert row.payload["witness"] == "agent-intent"
+    assert row.payload["created_by"]["door"] == "agent"
+
+
+def test_caller_expiry_is_refused_as_provenance(tmp_path: Path) -> None:
+    restart, queue, _journal, incidents = _continuation_restart(tmp_path)
+    accepted, refusal, wake_id = restart._write_continuation_intent(
+        "test-pilot.service",
+        "chat-1",
+        "maintenance",
+        {"intent": {"probes": ["health_endpoint"]}, "expiry": time.time() + 10},
+        "agent",
+    )
+    assert accepted is False
+    assert refusal is not None and "provenance is forbidden" in refusal
+    assert wake_id is None
+    assert _continuation_rows(queue) == []
+    assert incidents.records[-1]["action"] == "schema_refused"
+
+
+def test_explicit_no_continuation_writes_incident_not_wake(tmp_path: Path) -> None:
+    restart, queue, _journal, incidents = _continuation_restart(tmp_path)
+    scheduled, refusal = restart.schedule_draining_restart(
+        "test-pilot.service",
+        chat_id="chat-1",
+        reason="operator knows",
+        door="operator",
+        continuation={"no_continuation": True},
+    )
+    assert scheduled is True
+    assert refusal is None
+    assert _continuation_rows(queue) == []
+    assert incidents.records[-1]["phase"] == "restart_continuation"
+    assert incidents.records[-1]["action"] == "no_continuation"
+    assert "operator-witness" in incidents.records[-1]["error"]
+
+
+def test_agent_missing_intent_refuses_without_policy_default(tmp_path: Path) -> None:
+    restart, queue, _journal, incidents = _continuation_restart(tmp_path)
+    accepted, refusal, wake_id = restart._write_continuation_intent(
+        "test-pilot.service",
+        "chat-1",
+        "maintenance",
+        {},
+        "agent",
+    )
+    assert accepted is False
+    assert refusal is not None and "structured continuation intent" in refusal
+    assert wake_id is None
+    assert _continuation_rows(queue) == []
+    assert incidents.records[-1]["phase"] == "restart_continuation"
+
+
+def test_agent_missing_intent_uses_operator_configured_policy_default(tmp_path: Path) -> None:
+    queue = WakeQueue(tmp_path / "wake.jsonl")
+    journal = ContinuationJournal(tmp_path / "continuation.jsonl")
+    cfg = _make_config(tmp_path)
+    cfg.harness.restart_continuation_default_probes = ["service_active"]
+    restart = _make_restart(cfg, _Incidents(), [], wake_queue=queue, continuation_journal=journal)
+    accepted, refusal, _wake_id = restart._write_continuation_intent(
+        "test-pilot.service",
+        "chat-1",
+        "maintenance",
+        {},
+        "agent",
+    )
+    assert accepted is True
+    assert refusal is None
+    row = _continuation_rows(queue)[0]
+    assert row.payload["witness"] == "policy-default"
+    assert row.payload["intent"]["probes"] == ["service_active"]
+
+
+def test_continuation_supersession_replaces_same_service_chat_and_journals_obsolete(
+    tmp_path: Path,
+) -> None:
+    restart, queue, journal, _incidents = _continuation_restart(tmp_path)
+    first_accepted, _first_refusal, first_id = restart._write_continuation_intent(
+        "test-pilot.service",
+        "chat-1",
+        "first",
+        {"intent": {"probes": ["health_endpoint"]}},
+        "operator",
+    )
+    assert first_accepted is True
+    second_accepted, _second_refusal, second_id = restart._write_continuation_intent(
+        "test-pilot.service",
+        "chat-1",
+        "second",
+        {"intent": {"probes": ["service_active"]}},
+        "operator",
+    )
+    assert second_accepted is True
+    rows = _continuation_rows(queue)
+    assert [row.id for row in rows] == [second_id]
+    obsolete = journal.terminal_outcome(first_id)
+    assert obsolete is not None
+    assert obsolete["outcome"] == "obsolete"
+    assert obsolete["evidence"]["superseded_by"] == second_id
+
+
+def test_continuation_supersession_is_scoped_to_chat(tmp_path: Path) -> None:
+    restart, queue, _journal, _incidents = _continuation_restart(tmp_path)
+    restart._write_continuation_intent(
+        "test-pilot.service",
+        "chat-1",
+        "first",
+        {"intent": {"probes": ["health_endpoint"]}},
+        "operator",
+    )
+    restart._write_continuation_intent(
+        "test-pilot.service",
+        "chat-2",
+        "other chat",
+        {"intent": {"probes": ["health_endpoint"]}},
+        "operator",
+    )
+    assert len(_continuation_rows(queue)) == 2
+
+
+def test_restart_failure_cancels_dormant_continuation_with_journal_evidence(tmp_path: Path) -> None:
+    restart, queue, journal, _incidents = _continuation_restart(tmp_path)
+    scheduled, refusal = restart.schedule_draining_restart(
+        "test-pilot.service",
+        chat_id="chat-1",
+        reason="maintenance",
+        door="operator",
+        continuation={"intent": {"probes": ["health_endpoint"]}},
+    )
+    assert scheduled is True
+    assert refusal is None
+    row = _continuation_rows(queue)[0]
+
+    restart._restart_failed("test-pilot.service", "chat-1", "scheduler exploded")
+
+    assert queue.get(row.id) is None
+    outcome = journal.terminal_outcome(row.id)
+    assert outcome is not None
+    assert outcome["outcome"] == "cancelled"
+    assert outcome["restart_nonce"] == row.payload["restart_nonce"]
+    assert outcome["evidence"]["cause"] == "scheduler exploded"
+    assert outcome["evidence"]["witness"] == "operator-witness"
+
+
+def test_drain_thread_start_failure_cancels_continuation(tmp_path: Path, monkeypatch) -> None:
+    restart, queue, journal, _incidents = _continuation_restart(tmp_path)
+
+    class BoomThread:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def start(self) -> None:
+            raise RuntimeError("no threads left")
+
+    monkeypatch.setattr(restart_mod.threading, "Thread", BoomThread)
+    scheduled, refusal = restart.schedule_draining_restart(
+        "test-pilot.service",
+        chat_id="chat-1",
+        reason="maintenance",
+        door="operator",
+        continuation={"intent": {"probes": ["health_endpoint"]}},
+    )
+
+    assert scheduled is False
+    assert refusal == "restart drain failed to start"
+    assert not restart._state.restart_draining.is_set()
+    assert restart._state.pending_restart is None
+    assert _continuation_rows(queue) == []
+    outcomes = journal.rows()
+    assert len(outcomes) == 1
+    assert outcomes[0]["outcome"] == "cancelled"
+    assert "drain thread failed to start" in outcomes[0]["evidence"]["cause"]
+
+
+def test_nested_agent_witness_forgery_is_still_forgery_evidence(tmp_path: Path) -> None:
+    restart, queue, _journal, incidents = _continuation_restart(tmp_path)
+    accepted, refusal, wake_id = restart._write_continuation_intent(
+        "test-pilot.service",
+        "chat-1",
+        "maintenance",
+        {
+            "intent": {
+                "probes": ["health_endpoint"],
+                "witness": "operator-witness",
+            }
+        },
+        "agent",
+    )
+    assert accepted is False
+    assert refusal is not None and "provenance is forbidden" in refusal
+    assert wake_id is None
+    assert _continuation_rows(queue) == []
+    assert incidents.records[-1]["action"] == "forgery_refused"
+
+
+def test_no_continuation_evidence_failure_refuses_before_drain(tmp_path: Path) -> None:
+    class FailingIncidents:
+        def record(self, **kwargs) -> None:
+            raise OSError("incident disk unavailable")
+
+    restart = _make_restart(
+        _make_config(tmp_path),
+        FailingIncidents(),  # type: ignore[arg-type]
+        [],
+        wake_queue=WakeQueue(tmp_path / "wake.jsonl"),
+        continuation_journal=ContinuationJournal(tmp_path / "continuation.jsonl"),
+    )
+    scheduled, refusal = restart.schedule_draining_restart(
+        "test-pilot.service",
+        chat_id="chat-1",
+        reason="operator knows",
+        door="operator",
+        continuation={"no_continuation": True},
+    )
+    assert scheduled is False
+    assert refusal == "no-continuation evidence write failed"
+    assert not restart._state.restart_draining.is_set()

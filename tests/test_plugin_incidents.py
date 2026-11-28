@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 from diploid_agent.config import PluginConfig
@@ -24,3 +25,19 @@ def test_manager_records_incident_on_failed_start(tmp_path: Path) -> None:
     )
     pm._get_or_create("c1", bad)
     assert any(i["plugin"] == "bad" for i in store.recent())
+
+
+def test_incident_store_fsyncs_evidence_writes(tmp_path: Path, monkeypatch) -> None:
+    store = PluginIncidentStore(tmp_path / "incidents.jsonl")
+    fsynced: list[int] = []
+    real_fsync = os.fsync
+
+    def spy_fsync(fd: int) -> None:
+        fsynced.append(fd)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", spy_fsync)
+    store.record(
+        plugin="p1", phase="restart_continuation", error="witness", action="no_continuation"
+    )
+    assert fsynced

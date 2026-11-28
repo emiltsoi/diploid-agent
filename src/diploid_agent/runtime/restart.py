@@ -8,13 +8,17 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from diploid_agent._compat import subprocess_hidden_kwargs
 from diploid_agent.config import AuthorshipConfig
+from diploid_agent.models import WakeEvent
 from diploid_agent.plugins.contexts import ShutdownContext
+from diploid_agent.runtime.continuation_journal import ContinuationJournal
+from diploid_agent.runtime.continuation_probes import CONTINUATION_PROBE_NAMES
 from diploid_agent.runtime.state import RuntimeState
 
 if TYPE_CHECKING:
@@ -28,6 +32,12 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+RESTART_CONTINUE_REASON = "restart_continue"
+CONTINUATION_REPORT_SHAPE = "restart-health-v1"
+_CONTINUATION_INPUT_KEYS = frozenset({"intent", "no_continuation"})
+_CONTINUATION_PROVENANCE_KEYS = frozenset({"witness", "created_by", "restart_nonce", "expiry"})
+_CONTINUATION_DOORS = frozenset({"agent", "operator"})
 
 
 class _SystemdBackend:
@@ -223,6 +233,7 @@ class RuntimeRestart:
         state: RuntimeState,
         lock: threading.RLock,
         wake_queue: WakeQueue | None,
+        continuation_journal: ContinuationJournal | None,
         incidents: PluginIncidentStore | None,
         plugins: PluginManager,
         chat_store: ChatSessionStore,
@@ -241,6 +252,7 @@ class RuntimeRestart:
         self._state = state
         self._lock = lock
         self._wake_queue = wake_queue
+        self._continuation_journal = continuation_journal
         self._incidents = incidents
         self._plugins = plugins
         self._chat_store = chat_store
@@ -356,6 +368,230 @@ class RuntimeRestart:
         except Exception as exc:
             logger.warning("Failed to enqueue agent-restart notice", exc_info=exc)
 
+    def _record_continuation_refusal(
+        self,
+        service: str,
+        chat_id: str | None,
+        door: str,
+        detail: str,
+        *,
+        action: str = "schema_refused",
+    ) -> None:
+        if self._incidents is None:
+            return
+        try:
+            self._incidents.record(
+                plugin="self_management",
+                phase="restart_continuation",
+                error=f"{service}: {detail} (door={door})",
+                action=action,
+                chat_id=chat_id or "",
+            )
+        except Exception as exc:
+            logger.warning("Failed to record continuation refusal", exc_info=exc)
+
+    def _validate_continuation_probes(self, probes: Any) -> tuple[list[str] | None, str | None]:
+        if not isinstance(probes, list) or not probes:
+            return None, "intent.probes must be a non-empty list"
+        if any(not isinstance(probe, str) or not probe for probe in probes):
+            return None, "intent.probes entries must be non-empty strings"
+        if len(set(probes)) != len(probes):
+            return None, "intent.probes must not contain duplicates"
+        unknown = sorted(set(probes) - CONTINUATION_PROBE_NAMES)
+        if unknown:
+            return None, f"unknown continuation probe(s): {', '.join(unknown)}"
+        return list(probes), None
+
+    def _write_continuation_intent(
+        self,
+        service: str,
+        chat_id: str | None,
+        reason: str,
+        continuation: dict[str, Any],
+        door: str,
+    ) -> tuple[bool, str | None, str | None]:
+        """Validate and durably write restart-continuation intent.
+
+        Returns ``(accepted, refusal, wake_id)``. Provenance, nonce, and expiry
+        are harness-assigned here; caller attempts to supply them are refusal
+        evidence, never input. This write is the pre-commit-point intent record:
+        callers must not start the drain when ``accepted`` is false.
+        """
+        if door not in _CONTINUATION_DOORS:
+            return False, f"unknown continuation door {door!r}", None
+        if not isinstance(continuation, dict):
+            detail = "continuation decision must be an object"
+            self._record_continuation_refusal(service, chat_id, door, detail)
+            return False, detail, None
+        if not chat_id:
+            detail = "continuation requires a harness-attested chat_id"
+            self._record_continuation_refusal(service, chat_id, door, detail)
+            return False, detail, None
+
+        supplied_provenance = sorted(set(continuation) & _CONTINUATION_PROVENANCE_KEYS)
+        intent_value = continuation.get("intent")
+        nested_provenance = []
+        if not supplied_provenance and isinstance(intent_value, dict):
+            nested_provenance = sorted(set(intent_value) & _CONTINUATION_PROVENANCE_KEYS)
+        if supplied_provenance or nested_provenance:
+            provenance_keys = supplied_provenance or nested_provenance
+            detail = "caller-supplied continuation provenance is forbidden: " + ", ".join(
+                str(key) for key in provenance_keys
+            )
+            action = (
+                "forgery_refused"
+                if {"witness", "created_by"} & set(provenance_keys)
+                else "schema_refused"
+            )
+            self._record_continuation_refusal(service, chat_id, door, detail, action=action)
+            return False, detail, None
+
+        unknown_keys = sorted(
+            set(continuation) - _CONTINUATION_INPUT_KEYS - _CONTINUATION_PROVENANCE_KEYS
+        )
+        if unknown_keys:
+            detail = f"unknown continuation field(s): {', '.join(unknown_keys)}"
+            self._record_continuation_refusal(service, chat_id, door, detail)
+            return False, detail, None
+
+        no_continuation = continuation.get("no_continuation", False)
+        if not isinstance(no_continuation, bool):
+            detail = "no_continuation must be a boolean"
+            self._record_continuation_refusal(service, chat_id, door, detail)
+            return False, detail, None
+        intent = continuation.get("intent")
+        if no_continuation and intent is not None:
+            detail = "intent and no_continuation are mutually exclusive"
+            self._record_continuation_refusal(service, chat_id, door, detail)
+            return False, detail, None
+
+        witness = "operator-witness" if door == "operator" else "agent-intent"
+        if no_continuation:
+            if self._incidents is None:
+                return False, "no-continuation evidence store is unavailable", None
+            try:
+                self._incidents.record(
+                    plugin="self_management",
+                    phase="restart_continuation",
+                    error=(
+                        f"{service}: explicit no-continuation "
+                        f"(witness={witness}, door={door}, reason={reason!r})"
+                    ),
+                    action="no_continuation",
+                    chat_id=chat_id,
+                )
+            except Exception as exc:
+                logger.warning("Failed to write no-continuation evidence", exc_info=exc)
+                return False, "no-continuation evidence write failed", None
+            return True, None, None
+
+        if self._wake_queue is None or self._continuation_journal is None:
+            return False, "continuation stores are unavailable", None
+
+        if intent is None:
+            default_probes = list(self._config.harness.restart_continuation_default_probes)
+            if door == "agent" and default_probes:
+                probes, probe_error = self._validate_continuation_probes(default_probes)
+                witness = "policy-default"
+            else:
+                probe_error = (
+                    "structured continuation intent or explicit no_continuation is required"
+                )
+                probes = None
+        else:
+            if not isinstance(intent, dict):
+                probe_error = "intent must be an object"
+                probes = None
+            else:
+                unknown_intent_keys = sorted(set(intent) - {"probes"})
+                if unknown_intent_keys:
+                    probe_error = f"unknown intent field(s): {', '.join(unknown_intent_keys)}"
+                    probes = None
+                else:
+                    probes, probe_error = self._validate_continuation_probes(intent.get("probes"))
+        if probes is None:
+            detail = probe_error or "invalid continuation intent"
+            self._record_continuation_refusal(service, chat_id, door, detail)
+            return False, detail, None
+
+        now = time.time()
+        nonce = uuid.uuid4().hex
+        wake_id = f"restart_continue-{nonce}"
+        expiry = now + self._config.harness.restart_continuation_expiry_seconds
+        event = WakeEvent(
+            id=wake_id,
+            chat_id=chat_id,
+            reason=RESTART_CONTINUE_REASON,
+            priority=1,
+            scheduled_at=now,
+            created_at=now,
+            ready=False,
+            payload={
+                "service": service,
+                "intent": {
+                    "probes": probes,
+                    "report": CONTINUATION_REPORT_SHAPE,
+                },
+                "restart_nonce": nonce,
+                "expiry": expiry,
+                "witness": witness,
+                "created_by": {
+                    "door": door,
+                    "instance_id": self._instance_id,
+                    "service": service,
+                    "reason": reason,
+                    "ts": now,
+                    "convergence": "schedule_draining_restart",
+                },
+            },
+        )
+        try:
+            superseded, _existing, created = self._wake_queue.supersede_create_if_absent(
+                event,
+                chat_id=chat_id,
+                reason=RESTART_CONTINUE_REASON,
+                key_field="service",
+                key=service,
+            )
+        except Exception as exc:
+            detail = f"continuation wake write failed: {exc}"
+            self._record_continuation_refusal(service, chat_id, door, detail, action="write_failed")
+            logger.warning("Continuation wake write failed before restart drain", exc_info=exc)
+            return False, detail, None
+        if not created:
+            detail = "continuation wake id already exists; refusing overwrite"
+            self._record_continuation_refusal(service, chat_id, door, detail, action="write_failed")
+            return False, detail, None
+
+        for old in superseded:
+            try:
+                self._continuation_journal.append_terminal(
+                    old.id,
+                    "obsolete",
+                    chat_id=old.chat_id,
+                    restart_nonce=old.payload.get("restart_nonce"),
+                    evidence={
+                        "service": service,
+                        "superseded_by": wake_id,
+                        "witness": old.payload.get("witness"),
+                    },
+                    now=now,
+                )
+            except Exception as exc:
+                logger.warning("Failed to journal superseded continuation %s", old.id, exc_info=exc)
+                if self._incidents is not None:
+                    try:
+                        self._incidents.record(
+                            plugin="self_management",
+                            phase="restart_continuation",
+                            error=f"{service}: obsolete evidence write failed for {old.id}",
+                            action="evidence_failed",
+                            chat_id=chat_id,
+                        )
+                    except Exception:  # noqa: BLE001
+                        logger.warning("Failed to record obsolete-evidence incident")
+        return True, None, wake_id
+
     def _on_service_restart(self, service: str, reason: str) -> str:
         """Handle a service restart request from the ACP subprocess.
 
@@ -429,8 +665,11 @@ class RuntimeRestart:
                 )
 
         # Drain in-flight turns, flush plugin state, then schedule the restart.
-        if not self.schedule_draining_restart(service, chat_id=None, reason=reason):
-            return "rejected: no such unit"
+        scheduled, refusal = self.schedule_draining_restart(
+            service, chat_id=None, reason=reason, door="agent"
+        )
+        if not scheduled:
+            return f"rejected: {refusal or 'no such unit'}"
         # Stamp the cooldown only after the unit is known to exist, so a
         # rejected request does not burn the window for a legitimate one.
         with self._lock:
@@ -444,27 +683,47 @@ class RuntimeRestart:
         chat_id: str | None,
         reason: str,
         drain_cap: float = 120.0,
-    ) -> bool:
+        *,
+        door: str,
+        continuation: dict[str, Any] | None = None,
+    ) -> tuple[bool, str | None]:
         """Begin the restart drain: block new turns, wait for in-flight turns,
         flush plugin state, then schedule the real service restart.
 
-        Returns False (without setting the drain flag) when the named unit
-        definitively does not exist. Otherwise returns immediately; the drain
-        runs on a background thread so callers (the control-socket listener,
-        HTTP/Telegram actions) never block.
+        Returns ``(False, refusal)`` without setting the drain flag when the
+        named unit definitively does not exist or continuation intent cannot
+        be durably written. Otherwise returns immediately; the drain runs on a
+        background thread so callers never block.
         """
         if not self._unit_exists(service):
             logger.error(
                 "Refusing graceful restart: systemd user unit %s is not installed",
                 service,
             )
-            return False
+            return False, "no such unit"
+        continuation_wake_id = None
+        if continuation is not None:
+            accepted, refusal, continuation_wake_id = self._write_continuation_intent(
+                service,
+                chat_id,
+                reason,
+                continuation,
+                door,
+            )
+            if not accepted:
+                logger.warning(
+                    "Refusing graceful restart of %s before drain: %s",
+                    service,
+                    refusal,
+                )
+                return False, refusal
         self._state.restart_draining.set()
         with self._lock:
             self._state.pending_restart = {
                 "service": service,
                 "reason": reason,
                 "chat_id": chat_id,
+                "continuation_wake_id": continuation_wake_id,
                 "draining_since": time.time(),
             }
 
@@ -483,8 +742,16 @@ class RuntimeRestart:
                 if self._is_self_unit(service):
                     self._arm_restart_watchdog(service, due_in=5.0, chat_id=chat_id)
 
-        threading.Thread(target=_drain_then_restart, daemon=True, name="restart-drain").start()
-        return True
+        try:
+            drain_thread = threading.Thread(
+                target=_drain_then_restart, daemon=True, name="restart-drain"
+            )
+            drain_thread.start()
+        except Exception as exc:
+            logger.exception("Failed to start restart drain thread for %s", service)
+            self._restart_failed(service, chat_id, f"drain thread failed to start: {exc}")
+            return False, "restart drain failed to start"
+        return True, None
 
     def pending_restart(self) -> dict[str, Any] | None:
         """Return legible detail of an in-progress graceful restart, if any.
@@ -521,6 +788,54 @@ class RuntimeRestart:
         except Exception as exc:
             logger.warning("Failed to enqueue restart-failure notice", exc_info=exc)
 
+    def _cancel_continuation_after_failure(
+        self,
+        wake_id: str | None,
+        service: str,
+        cause: str,
+    ) -> None:
+        """Close dormant continuation intent when its restart never happens."""
+        if not wake_id or self._wake_queue is None:
+            return
+        try:
+            cancelled = self._wake_queue.cancel_dormant(wake_id, reason=RESTART_CONTINUE_REASON)
+        except Exception as exc:
+            logger.warning(
+                "Failed to cancel continuation %s after restart failure", wake_id, exc_info=exc
+            )
+            return
+        if cancelled is None:
+            return
+        if self._continuation_journal is None:
+            logger.error("Continuation %s cancelled without outcome-journal evidence", wake_id)
+            return
+        try:
+            self._continuation_journal.append_terminal(
+                wake_id,
+                "cancelled",
+                chat_id=cancelled.chat_id,
+                restart_nonce=cancelled.payload.get("restart_nonce"),
+                evidence={
+                    "service": service,
+                    "cause": cause,
+                    "witness": cancelled.payload.get("witness"),
+                    "cancelled_by": "restart_schedule_failure",
+                },
+            )
+        except Exception as exc:
+            logger.warning("Failed to journal cancelled continuation %s", wake_id, exc_info=exc)
+            if self._incidents is not None:
+                try:
+                    self._incidents.record(
+                        plugin="self_management",
+                        phase="restart_continuation",
+                        error=f"{service}: cancelled evidence write failed for {wake_id}",
+                        action="evidence_failed",
+                        chat_id=cancelled.chat_id,
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.warning("Failed to record cancelled-evidence incident")
+
     def _restart_failed(
         self,
         service: str,
@@ -534,9 +849,16 @@ class RuntimeRestart:
         of the service refusing work while still alive, and resets the
         cooldown so a retry is not blocked.
         """
+        with self._lock:
+            pending = dict(self._state.pending_restart or {})
         self._state.restart_draining.clear()
         self._state.pending_restart = None
         self._state.last_service_restart_at = 0.0
+        self._cancel_continuation_after_failure(
+            pending.get("continuation_wake_id"),
+            service,
+            cause,
+        )
         if self._incidents is not None:
             try:
                 self._incidents.record(

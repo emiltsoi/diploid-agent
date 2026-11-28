@@ -738,6 +738,11 @@ class HarnessConfig(BaseModel):
     # unmapped ``x.service`` falls back to ``local.devin.agent.x``; on Windows
     # to the bare service name ``x``; systemd uses the name as given.
     restart_unit_map: dict[str, str] = Field(default_factory=dict)
+    # Restart-continuation expiry is harness policy, never caller input. The
+    # optional default probe set is the operator-configured policy-default
+    # intent for agent-door restarts that omit structured intent.
+    restart_continuation_expiry_seconds: float = Field(default=7200.0, gt=0, le=86400)
+    restart_continuation_default_probes: list[str] = Field(default_factory=list)
     routing: RoutingConfig = Field(default_factory=RoutingConfig)
     mesh: MeshConfig = Field(default_factory=MeshConfig)
     prompt_blocks: PromptBlocksConfig = Field(default_factory=PromptBlocksConfig)

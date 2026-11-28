@@ -547,7 +547,11 @@ def test_load_skips_non_object_rows(tmp_path: Path) -> None:
     assert event is not None and event.chat_id == "c1"
 
 
-def _continuation_event(event_id: str, chat_id: str = "c1") -> WakeEvent:
+def _continuation_event(
+    event_id: str,
+    chat_id: str = "c1",
+    service: str = "agent.service",
+) -> WakeEvent:
     return WakeEvent(
         id=event_id,
         chat_id=chat_id,
@@ -555,7 +559,7 @@ def _continuation_event(event_id: str, chat_id: str = "c1") -> WakeEvent:
         priority=1,
         scheduled_at=0.0,
         created_at=time.time(),
-        payload={"restart_nonce": "nonce-" + event_id},
+        payload={"restart_nonce": "nonce-" + event_id, "service": service},
     )
 
 
@@ -568,7 +572,7 @@ def test_enqueue_if_absent_creates_and_reports(tmp_path: Path) -> None:
 
 def test_enqueue_if_absent_never_overwrites(tmp_path: Path) -> None:
     q = WakeQueue(tmp_path / "wake.jsonl")
-    original, created = q.enqueue_if_absent(_continuation_event("rc-1"))
+    _original, created = q.enqueue_if_absent(_continuation_event("rc-1"))
     assert created is True
     duplicate = _continuation_event("rc-1")
     duplicate.payload = {"restart_nonce": "attacker-overwrite"}
@@ -609,40 +613,114 @@ def test_cancel_dormant_scopes_reason(tmp_path: Path) -> None:
     assert q.get("rc-1") is not None
 
 
-def test_supersede_create_atomic_replacement(tmp_path: Path) -> None:
+def test_supersede_create_if_absent_atomic_replacement(tmp_path: Path) -> None:
     q = WakeQueue(tmp_path / "wake.jsonl")
     q.enqueue_if_absent(_continuation_event("rc-old"))
-    superseded, created = q.supersede_create("rc-old", _continuation_event("rc-new"))
-    assert superseded is not None and superseded.id == "rc-old"
+    superseded, created, was_created = q.supersede_create_if_absent(
+        _continuation_event("rc-new"),
+        chat_id="c1",
+        reason="restart_continue",
+        key_field="service",
+        key="agent.service",
+    )
+    assert was_created is True
+    assert [row.id for row in superseded] == ["rc-old"]
     assert created.id == "rc-new"
     assert q.get("rc-old") is None
     assert q.get("rc-new") is not None
     assert q.get("rc-new").ready is False
 
 
-def test_supersede_create_with_missing_old_still_creates(tmp_path: Path) -> None:
+def test_supersede_create_if_absent_with_missing_old_still_creates(tmp_path: Path) -> None:
     q = WakeQueue(tmp_path / "wake.jsonl")
-    superseded, created = q.supersede_create("rc-ghost", _continuation_event("rc-new"))
-    assert superseded is None
+    superseded, _created, was_created = q.supersede_create_if_absent(
+        _continuation_event("rc-new"),
+        chat_id="c1",
+        reason="restart_continue",
+        key_field="service",
+        key="agent.service",
+    )
+    assert was_created is True
+    assert superseded == []
     assert q.get("rc-new") is not None
 
 
-def test_supersede_create_leaves_armed_old_row_alone(tmp_path: Path) -> None:
+def test_supersede_create_if_absent_leaves_armed_old_row_alone(tmp_path: Path) -> None:
     q = WakeQueue(tmp_path / "wake.jsonl")
     q.enqueue_if_absent(_continuation_event("rc-old"))
     q.ready("rc-old")
-    superseded, created = q.supersede_create("rc-old", _continuation_event("rc-new"))
-    assert superseded is None
+    superseded, _created, was_created = q.supersede_create_if_absent(
+        _continuation_event("rc-new"),
+        chat_id="c1",
+        reason="restart_continue",
+        key_field="service",
+        key="agent.service",
+    )
+    assert was_created is True
+    assert superseded == []
     assert q.get("rc-old") is not None
     assert q.get("rc-new") is not None
 
 
-def test_supersede_create_visible_in_one_transaction(tmp_path: Path) -> None:
+def test_supersede_create_if_absent_visible_in_one_transaction(tmp_path: Path) -> None:
     # Cross-process visibility: a fresh queue instance reading the file after
     # supersession must never see a state with neither row present.
     path = tmp_path / "wake.jsonl"
     q = WakeQueue(path)
     q.enqueue_if_absent(_continuation_event("rc-old"))
-    q.supersede_create("rc-old", _continuation_event("rc-new"))
+    q.supersede_create_if_absent(
+        _continuation_event("rc-new"),
+        chat_id="c1",
+        reason="restart_continue",
+        key_field="service",
+        key="agent.service",
+    )
     rereader = WakeQueue(path)
     assert rereader.get("rc-new") is not None
+
+
+def test_supersede_create_if_absent_supersedes_only_matching_dormant_rows(tmp_path: Path) -> None:
+    q = WakeQueue(tmp_path / "wake.jsonl")
+    q.enqueue_if_absent(_continuation_event("rc-old", chat_id="c1", service="agent.service"))
+    q.enqueue_if_absent(_continuation_event("rc-other-chat", chat_id="c2", service="agent.service"))
+    q.enqueue_if_absent(
+        _continuation_event("rc-other-service", chat_id="c1", service="peer.service")
+    )
+
+    superseded, created, was_created = q.supersede_create_if_absent(
+        _continuation_event("rc-new", chat_id="c1", service="agent.service"),
+        chat_id="c1",
+        reason="restart_continue",
+        key_field="service",
+        key="agent.service",
+    )
+
+    assert was_created is True
+    assert created.id == "rc-new"
+    assert [row.id for row in superseded] == ["rc-old"]
+    assert q.get("rc-old") is None
+    assert q.get("rc-new") is not None
+    assert q.get("rc-other-chat") is not None
+    assert q.get("rc-other-service") is not None
+
+
+def test_supersede_create_if_absent_never_overwrites_same_id(tmp_path: Path) -> None:
+    q = WakeQueue(tmp_path / "wake.jsonl")
+    original, created = q.enqueue_if_absent(_continuation_event("rc-1"))
+    assert created is True
+    q.enqueue_if_absent(_continuation_event("rc-old"))
+
+    replacement = _continuation_event("rc-1")
+    replacement.payload["restart_nonce"] = "attacker-overwrite"
+    superseded, stored, was_created = q.supersede_create_if_absent(
+        replacement,
+        chat_id="c1",
+        reason="restart_continue",
+        key_field="service",
+        key="agent.service",
+    )
+
+    assert was_created is False
+    assert superseded == []
+    assert stored.payload["restart_nonce"] == original.payload["restart_nonce"]
+    assert q.get("rc-old") is not None

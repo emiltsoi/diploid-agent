@@ -447,10 +447,16 @@ class RuntimeActions:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Failed to record restart incident for %s: %s", chat_id, exc)
 
-        if not self._restart.schedule_draining_restart(service, chat_id=chat_id, reason=reason):
+        scheduled, refusal = self._restart.schedule_draining_restart(
+            service, chat_id=chat_id, reason=reason, door="operator"
+        )
+        if not scheduled:
             self._state.last_service_restart_at = 0.0
+            detail = refusal or "no such unit"
+            if detail == "no such unit":
+                detail = "no such service unit"
             return ChatResult(
-                reply=f"Could not restart {service}: no such service unit.",
+                reply=f"Could not restart {service}: {detail}.",
                 notice="Check the service name and try again.",
             )
 

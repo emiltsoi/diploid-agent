@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 import uuid
 from dataclasses import asdict, dataclass
@@ -44,8 +45,17 @@ class PluginIncidentStore:
             error=error,
             action=action,
         )
+        created = not self.path.exists()
         with self.path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(asdict(incident), ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        if created:
+            dir_fd = os.open(self.path.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
         return incident
 
     def recent(self, limit: int = 100) -> list[dict[str, Any]]:
