@@ -545,3 +545,104 @@ def test_load_skips_non_object_rows(tmp_path: Path) -> None:
     q = WakeQueue(path)
     event = q.get("ok")
     assert event is not None and event.chat_id == "c1"
+
+
+def _continuation_event(event_id: str, chat_id: str = "c1") -> WakeEvent:
+    return WakeEvent(
+        id=event_id,
+        chat_id=chat_id,
+        reason="restart_continue",
+        priority=1,
+        scheduled_at=0.0,
+        created_at=time.time(),
+        payload={"restart_nonce": "nonce-" + event_id},
+    )
+
+
+def test_enqueue_if_absent_creates_and_reports(tmp_path: Path) -> None:
+    q = WakeQueue(tmp_path / "wake.jsonl")
+    stored, created = q.enqueue_if_absent(_continuation_event("rc-1"))
+    assert created is True
+    assert stored.id == "rc-1"
+
+
+def test_enqueue_if_absent_never_overwrites(tmp_path: Path) -> None:
+    q = WakeQueue(tmp_path / "wake.jsonl")
+    original, created = q.enqueue_if_absent(_continuation_event("rc-1"))
+    assert created is True
+    duplicate = _continuation_event("rc-1")
+    duplicate.payload = {"restart_nonce": "attacker-overwrite"}
+    stored, created = q.enqueue_if_absent(duplicate)
+    assert created is False
+    assert stored.payload["restart_nonce"] == "nonce-rc-1"
+
+
+def test_dormant_continuation_row_never_pops(tmp_path: Path) -> None:
+    q = WakeQueue(tmp_path / "wake.jsonl")
+    q.enqueue_if_absent(_continuation_event("rc-1"))
+    assert q.pop_due(now=time.time() + 1000, lease_seconds=60.0) == []
+    q.ready("rc-1")
+    due = q.pop_due(now=time.time() + 1000, lease_seconds=60.0)
+    assert [e.id for e in due] == ["rc-1"]
+
+
+def test_cancel_dormant_removes_unarmed_row(tmp_path: Path) -> None:
+    q = WakeQueue(tmp_path / "wake.jsonl")
+    q.enqueue_if_absent(_continuation_event("rc-1"))
+    removed = q.cancel_dormant("rc-1")
+    assert removed is not None and removed.id == "rc-1"
+    assert q.get("rc-1") is None
+
+
+def test_cancel_dormant_refuses_armed_row(tmp_path: Path) -> None:
+    q = WakeQueue(tmp_path / "wake.jsonl")
+    q.enqueue_if_absent(_continuation_event("rc-1"))
+    q.ready("rc-1")
+    assert q.cancel_dormant("rc-1") is None
+    assert q.get("rc-1") is not None
+
+
+def test_cancel_dormant_scopes_reason(tmp_path: Path) -> None:
+    q = WakeQueue(tmp_path / "wake.jsonl")
+    q.enqueue_if_absent(_continuation_event("rc-1"))
+    assert q.cancel_dormant("rc-1", reason="self_wake") is None
+    assert q.get("rc-1") is not None
+
+
+def test_supersede_create_atomic_replacement(tmp_path: Path) -> None:
+    q = WakeQueue(tmp_path / "wake.jsonl")
+    q.enqueue_if_absent(_continuation_event("rc-old"))
+    superseded, created = q.supersede_create("rc-old", _continuation_event("rc-new"))
+    assert superseded is not None and superseded.id == "rc-old"
+    assert created.id == "rc-new"
+    assert q.get("rc-old") is None
+    assert q.get("rc-new") is not None
+    assert q.get("rc-new").ready is False
+
+
+def test_supersede_create_with_missing_old_still_creates(tmp_path: Path) -> None:
+    q = WakeQueue(tmp_path / "wake.jsonl")
+    superseded, created = q.supersede_create("rc-ghost", _continuation_event("rc-new"))
+    assert superseded is None
+    assert q.get("rc-new") is not None
+
+
+def test_supersede_create_leaves_armed_old_row_alone(tmp_path: Path) -> None:
+    q = WakeQueue(tmp_path / "wake.jsonl")
+    q.enqueue_if_absent(_continuation_event("rc-old"))
+    q.ready("rc-old")
+    superseded, created = q.supersede_create("rc-old", _continuation_event("rc-new"))
+    assert superseded is None
+    assert q.get("rc-old") is not None
+    assert q.get("rc-new") is not None
+
+
+def test_supersede_create_visible_in_one_transaction(tmp_path: Path) -> None:
+    # Cross-process visibility: a fresh queue instance reading the file after
+    # supersession must never see a state with neither row present.
+    path = tmp_path / "wake.jsonl"
+    q = WakeQueue(path)
+    q.enqueue_if_absent(_continuation_event("rc-old"))
+    q.supersede_create("rc-old", _continuation_event("rc-new"))
+    rereader = WakeQueue(path)
+    assert rereader.get("rc-new") is not None

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 import uuid
@@ -71,8 +72,20 @@ class WakeQueue:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         lines = [json.dumps(asdict(e), default=str) + "\n" for e in self._in_memory.values()]
         tmp = self._path.with_suffix(self._path.suffix + ".new")
-        tmp.write_text("".join(lines), encoding="utf-8")
+        # Durability discipline: fsync the file contents before the replace and
+        # fsync the directory after it, so a crash cannot lose rows that the
+        # queue already reported as accepted. ``atomic_replace`` alone is only
+        # os.replace with Windows retry — it is not an fsync primitive.
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("".join(lines))
+            f.flush()
+            os.fsync(f.fileno())
         atomic_replace(tmp, self._path)
+        dir_fd = os.open(self._path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
 
     @contextmanager
     def _transaction(self):
@@ -99,6 +112,74 @@ class WakeQueue:
         with self._transaction():
             self._in_memory[event.id] = event
         return event
+
+    def enqueue_if_absent(self, event: WakeEvent) -> tuple[WakeEvent, bool]:
+        """Insert ``event`` only when no row with its id exists.
+
+        Returns ``(stored, created)``: the row that now lives under the id and
+        whether this call created it. Continuation intents use deterministic
+        ids, so creation must be idempotent — a retried or duplicated write
+        must never overwrite an existing row (the plain ``enqueue`` overwrite
+        is forbidden for them) and must be able to tell the caller whether it
+        actually created anything.
+        """
+        if not event.id:
+            event.id = self._unique_id()
+        event.payload = sanitize_json_value(event.payload)
+        with self._transaction():
+            existing = self._in_memory.get(event.id)
+            if existing is not None:
+                return existing, False
+            self._in_memory[event.id] = event
+            return event, True
+
+    def cancel_dormant(
+        self,
+        event_id: str,
+        reason: str | None = None,
+    ) -> WakeEvent | None:
+        """Remove one dormant (never-armed) event by id and return it.
+
+        The other cancel paths deliberately touch only ready rows; continuation
+        intents sit dormant until boot reconciliation arms them, so schedule
+        failure and expiry closeout need their own removal path. Dormant rows
+        are by definition not executing, so there is no lease check — a row
+        that somehow became ready or leased is left alone here.
+        """
+        with self._transaction():
+            event = self._in_memory.get(event_id)
+            if event is None or event.ready or event.leased_until is not None:
+                return None
+            if reason is not None and event.reason != reason:
+                return None
+            return self._in_memory.pop(event_id)
+
+    def supersede_create(
+        self,
+        superseded_id: str,
+        event: WakeEvent,
+    ) -> tuple[WakeEvent | None, WakeEvent]:
+        """Atomically remove a dormant superseded row and insert its successor.
+
+        Continuation supersession — at most one live continuation per
+        service+chat — must never pass through a state with zero live intent:
+        closing the old row before writing the new one is a silent-loss seam
+        if the process crashes in between. Both rows live in this queue, so
+        the removal and the creation happen in one transaction. Returns
+        ``(superseded, created)``; ``superseded`` is ``None`` when the old row
+        was already gone or no longer dormant (an armed row is executing
+        intent, not dormant intent, and is left to finish its own lifecycle).
+        """
+        if not event.id:
+            event.id = self._unique_id()
+        event.payload = sanitize_json_value(event.payload)
+        with self._transaction():
+            old = self._in_memory.get(superseded_id)
+            superseded = None
+            if old is not None and not old.ready and old.leased_until is None:
+                superseded = self._in_memory.pop(superseded_id)
+            self._in_memory[event.id] = event
+            return superseded, event
 
     def merge_into_ready(
         self,
