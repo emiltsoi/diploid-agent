@@ -160,10 +160,69 @@ def test_explicit_allowlist_permits_peer_unit(tmp_path: Path) -> None:
     assert restart._on_service_restart("peer.service", "operator requested") == "scheduled"
 
 
-def test_cooldown_returns_status(tmp_path: Path) -> None:
-    restart = _make_restart(_make_config(tmp_path), _Incidents(), [])
-    assert restart._on_service_restart("test-pilot.service", "first") == "scheduled"
-    assert restart._on_service_restart("test-pilot.service", "again") == "cooldown"
+def test_cooldown_leaves_existing_continuation_wake_untouched(tmp_path: Path) -> None:
+    restart = _make_restart(
+        _make_config(tmp_path),
+        _Incidents(),
+        [],
+        wake_queue=WakeQueue(tmp_path / "wake.jsonl"),
+        continuation_journal=ContinuationJournal(tmp_path / "continuation.jsonl"),
+    )
+    continuation = {"intent": {"probes": ["service_active"]}}
+    assert (
+        restart._on_service_restart(
+            "test-pilot.service",
+            "first",
+            chat_id="chat-1",
+            continuation=continuation,
+        )
+        == "scheduled"
+    )
+    first_rows = [
+        row
+        for row in restart._wake_queue.pending()
+        if row.reason == restart_mod.RESTART_CONTINUE_REASON
+    ]
+    assert len(first_rows) == 1
+
+    assert (
+        restart._on_service_restart(
+            "test-pilot.service",
+            "again",
+            chat_id="chat-1",
+            continuation=continuation,
+        )
+        == "cooldown"
+    )
+    second_rows = [
+        row
+        for row in restart._wake_queue.pending()
+        if row.reason == restart_mod.RESTART_CONTINUE_REASON
+    ]
+    assert [row.id for row in second_rows] == [row.id for row in first_rows]
+    assert second_rows[0].payload == first_rows[0].payload
+
+
+def test_rejected_restart_leaves_no_live_continuation_wake(tmp_path: Path) -> None:
+    restart = _make_restart(
+        _make_config(tmp_path, restart_enabled=False),
+        _Incidents(),
+        [],
+        wake_queue=WakeQueue(tmp_path / "wake.jsonl"),
+        continuation_journal=ContinuationJournal(tmp_path / "continuation.jsonl"),
+    )
+    status = restart._on_service_restart(
+        "test-pilot.service",
+        "maintenance",
+        chat_id="chat-1",
+        continuation={"intent": {"probes": ["service_active"]}},
+    )
+    assert status.startswith("rejected")
+    assert not [
+        row
+        for row in restart._wake_queue.pending()
+        if row.reason == restart_mod.RESTART_CONTINUE_REASON
+    ]
 
 
 def test_missing_unit_rejected_after_gate(tmp_path: Path) -> None:

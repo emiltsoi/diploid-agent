@@ -455,6 +455,7 @@ def test_dead_letter_creates_terminal_escalation_once_and_never_refires(tmp_path
     assert terminal["evidence"]["no_refire"] is True
     assert terminal["evidence"]["incident"]["created"] is True
     assert "dead_lettered" in outbox.delivered[0][1]
+    assert outbox.logged[0][1] == outbox.delivered[0][1]
     assert queue.pop_due(now=500.0) == []
 
     assert runner.dead_letter(dead, last_error="boom") is False
@@ -496,3 +497,53 @@ def test_dead_letter_reconciler_backstops_missing_terminal_once(tmp_path: Path) 
     dead_incidents = [r for r in incidents.records if r.get("action") == "dead_lettered"]
     assert len(dead_incidents) == 1
     assert len(outbox.delivered) == 1
+
+
+def test_expiry_while_deferred_behind_user_turn_closes_without_execution(
+    tmp_path: Path, monkeypatch
+) -> None:
+    class Gate:
+        def __init__(self) -> None:
+            self.busy = True
+
+        def acquire(self, chat_id: str) -> bool:
+            return not self.busy
+
+        def release(self, chat_id: str) -> None:
+            pass
+
+    runner, queue, journal, outbox, _incidents = _runner(tmp_path)
+    gate = Gate()
+    runtime = _Runtime()
+    runtime.instance_manager = gate
+    runner._runtime_api = runtime
+    now = {"value": 100.0}
+    runner._now = lambda: now["value"]
+    row = _row(expiry=130.0)
+    queue.enqueue_if_absent(row)
+
+    def forbidden_probe(row):  # pragma: no cover - must never run
+        raise AssertionError("expired deferred continuation executed probes")
+
+    monkeypatch.setattr(runner, "_execute_intent_probes", forbidden_probe)
+    runner.run(row)
+    assert queue.get(row.id) is not None
+    assert journal.terminal_outcome(row.id) is None
+
+    deferred = queue.get(row.id)
+    assert deferred is not None
+    assert deferred.id == row.id
+
+    gate.busy = False
+    now["value"] = 131.0
+    # The queue uses wall-clock backoff for deferral; this test's fake runner
+    # clock models the later retry after the user turn has outlasted expiry.
+    deferred.scheduled_at = 100.0
+    deferred.leased_until = 400.0
+    runner.run(deferred)
+
+    terminal = journal.terminal_outcome(row.id)
+    assert terminal is not None
+    assert terminal["outcome"] == "expired"
+    assert queue.get(row.id) is None
+    assert outbox.delivered == []
