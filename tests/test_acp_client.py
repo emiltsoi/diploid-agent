@@ -775,7 +775,7 @@ def test_sandbox_systemctl_wrapper_routes_to_harness(monkeypatch, tmp_path: Path
     called: dict[str, Any] = {}
     event = threading.Event()
 
-    def _on_restart(service: str, reason: str) -> None:
+    def _on_restart(service: str, reason: str, **_kwargs) -> None:
         called["service"] = service
         called["reason"] = reason
         event.set()

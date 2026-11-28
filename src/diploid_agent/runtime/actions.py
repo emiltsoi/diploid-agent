@@ -415,6 +415,8 @@ class RuntimeActions:
         chat_id: str,
         service: str | None = None,
         reason: str = "",
+        *,
+        continuation: dict[str, Any] | None = None,
     ) -> ChatResult:
         """Public API for a graceful service restart (HTTP/Telegram/MCP)."""
         if service is None:
@@ -448,7 +450,11 @@ class RuntimeActions:
                 logger.warning("Failed to record restart incident for %s: %s", chat_id, exc)
 
         scheduled, refusal = self._restart.schedule_draining_restart(
-            service, chat_id=chat_id, reason=reason, door="operator"
+            service,
+            chat_id=chat_id,
+            reason=reason,
+            door="operator",
+            continuation=continuation,
         )
         if not scheduled:
             self._state.last_service_restart_at = 0.0

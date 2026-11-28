@@ -72,6 +72,8 @@ class RuntimeAPI(abc.ABC):
         chat_id: str,
         service: str | None = None,
         reason: str = "",
+        *,
+        continuation: dict[str, Any] | None = None,
     ) -> Any:
         """Schedule a graceful restart of the named service.
 

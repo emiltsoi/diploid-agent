@@ -433,6 +433,32 @@ def test_graceful_service_restart_schedules_systemd_run(tmp_path: Path, monkeypa
     assert "agent.service" in popen_calls[0]
 
 
+def test_operator_graceful_restart_writes_continuation_before_drain(
+    tmp_path: Path, monkeypatch
+) -> None:
+    runtime = AgentRuntime(_make_config(tmp_path))
+    monkeypatch.setattr(runtime, "_unit_exists", lambda service: True)
+    monkeypatch.setattr(runtime._restart, "_schedule_service_restart", lambda *a, **k: None)
+    monkeypatch.setattr(runtime._restart, "_arm_restart_watchdog", lambda *a, **k: None)
+
+    result = runtime.graceful_service_restart(
+        "chat-1",
+        "agent.service",
+        reason="operator test",
+        continuation={"intent": {"probes": ["service_active"]}},
+    )
+    assert "restarting" in result.reply.lower()
+    rows = [
+        event
+        for event in runtime.wake_queue.pending()
+        if event.reason == restart_mod.RESTART_CONTINUE_REASON
+    ]
+    assert len(rows) == 1
+    assert rows[0].chat_id == "chat-1"
+    assert rows[0].payload["witness"] == "operator-witness"
+    assert rows[0].payload["intent"]["probes"] == ["service_active"]
+
+
 def test_graceful_restart_drains_active_turn_without_lock(tmp_path: Path, monkeypatch) -> None:
     """An in-flight turn defers the systemd-run; the drain must not hold _lock."""
     runtime = AgentRuntime(_make_config(tmp_path))

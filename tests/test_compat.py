@@ -234,7 +234,7 @@ def test_control_listener_degrades_without_af_unix(monkeypatch, caplog) -> None:
     monkeypatch.delattr(socket, "AF_UNIX", raising=False)
     listener = ControlListener(
         service_name="test-degraded.service",
-        on_service_restart=lambda service, reason: None,
+        on_service_restart=lambda service, reason, **_kwargs: None,
         control_timeout=30.0,
         watchdog_timeout=30.0,
     )

@@ -114,13 +114,21 @@ def register_chat(
         dependencies=[Depends(_require_api_key)],
     )
     def graceful_restart(req: GracefulRestartRequest) -> ChatResponse:
-        raw = command_handler.call(
-            method="graceful_service_restart",
-            chat_id=req.chat_id,
-            service=req.service,
-            reason=req.reason,
-            catch=False,
-        )
+        continuation: dict[str, Any] = {}
+        if req.intent is not None:
+            continuation["intent"] = req.intent
+        if req.no_continuation is not None:
+            continuation["no_continuation"] = req.no_continuation
+        kwargs: dict[str, Any] = {
+            "method": "graceful_service_restart",
+            "chat_id": req.chat_id,
+            "service": req.service,
+            "reason": req.reason,
+            "catch": False,
+        }
+        if continuation:
+            kwargs["continuation"] = continuation
+        raw = command_handler.call(**kwargs)
         return _to_response(raw)
 
     @app.get("/turn/{chat_id}", dependencies=[Depends(_require_api_key)])

@@ -74,7 +74,7 @@ class ControlListener:
     def __init__(
         self,
         service_name: str,
-        on_service_restart: Callable[[str, str], str] | None,
+        on_service_restart: Callable[..., str] | None,
         control_timeout: float,
         watchdog_timeout: float,
     ) -> None:
@@ -361,7 +361,17 @@ class ControlListener:
                             elif self._on_service_restart is None:
                                 status = "ignored"
                             else:
-                                status = self._on_service_restart(service, reason) or "ok"
+                                chat_id = msg.get("chat_id")
+                                continuation = msg.get("continuation")
+                                status = (
+                                    self._on_service_restart(
+                                        service,
+                                        reason,
+                                        chat_id=chat_id,
+                                        continuation=continuation,
+                                    )
+                                    or "ok"
+                                )
                         conn.sendall(
                             json.dumps(
                                 {

@@ -588,6 +588,53 @@ def test_unknown_probe_refuses_before_drain(tmp_path: Path) -> None:
     assert incidents.records[-1]["phase"] == "restart_continuation"
 
 
+def test_agent_door_continuation_reaches_convergence_write(tmp_path: Path) -> None:
+    restart, queue, _journal, _incidents = _continuation_restart(tmp_path)
+    status = restart._on_service_restart(
+        "test-pilot.service",
+        "maintenance",
+        chat_id="chat-1",
+        continuation={"intent": {"probes": ["service_active"]}},
+    )
+    assert status == "scheduled"
+    rows = _continuation_rows(queue)
+    assert len(rows) == 1
+    assert rows[0].chat_id == "chat-1"
+    assert rows[0].payload["intent"]["probes"] == ["service_active"]
+    assert rows[0].payload["witness"] == "agent-intent"
+
+
+def test_agent_door_restart_without_intent_refuses_without_policy_default(tmp_path: Path) -> None:
+    restart, queue, _journal, incidents = _continuation_restart(tmp_path)
+    status = restart._on_service_restart(
+        "test-pilot.service",
+        "maintenance",
+        chat_id="chat-1",
+        continuation={},
+    )
+    assert status.startswith("rejected: structured continuation intent")
+    assert not restart._state.restart_draining.is_set()
+    assert _continuation_rows(queue) == []
+    assert incidents.records[-1]["phase"] == "restart_continuation"
+
+
+def test_agent_door_forged_operator_witness_refused_before_drain(tmp_path: Path) -> None:
+    restart, queue, _journal, incidents = _continuation_restart(tmp_path)
+    status = restart._on_service_restart(
+        "test-pilot.service",
+        "maintenance",
+        chat_id="chat-1",
+        continuation={
+            "witness": "operator-witness",
+            "intent": {"probes": ["service_active"]},
+        },
+    )
+    assert status.startswith("rejected: caller-supplied continuation provenance")
+    assert not restart._state.restart_draining.is_set()
+    assert _continuation_rows(queue) == []
+    assert incidents.records[-1]["action"] == "forgery_refused"
+
+
 def test_continuation_write_failure_refuses_before_drain(tmp_path: Path, monkeypatch) -> None:
     restart, queue, _journal, _incidents = _continuation_restart(tmp_path)
 

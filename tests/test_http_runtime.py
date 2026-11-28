@@ -479,6 +479,59 @@ def test_graceful_restart_endpoint_calls_runtime_graceful_restart(
     assert called == [("12345", "agent.service", "telegram")]
 
 
+def test_graceful_restart_endpoint_passes_continuation_decision(
+    client: TestClient, monkeypatch
+) -> None:
+    called: list[dict[str, object]] = []
+
+    def fake_graceful_restart(
+        chat_id: str,
+        service: str,
+        reason: str = "",
+        *,
+        continuation: dict | None = None,
+    ) -> ChatResult:
+        called.append(
+            {
+                "chat_id": chat_id,
+                "service": service,
+                "reason": reason,
+                "continuation": continuation,
+            }
+        )
+        return ChatResult(reply=f"Restarting {service}")
+
+    monkeypatch.setattr(client.app.state.runtime, "graceful_service_restart", fake_graceful_restart)
+
+    continuation_intent = {"probes": ["service_active", "health_endpoint"]}
+    resp = client.post(
+        "/graceful-restart",
+        json={
+            "chat_id": "12345",
+            "service": "agent.service",
+            "reason": "operator",
+            "intent": continuation_intent,
+        },
+    )
+    assert resp.status_code == 200
+    assert called == [
+        {
+            "chat_id": "12345",
+            "service": "agent.service",
+            "reason": "operator",
+            "continuation": {"intent": continuation_intent},
+        }
+    ]
+
+    called.clear()
+    resp = client.post(
+        "/graceful-restart",
+        json={"chat_id": "12345", "reason": "operator", "no_continuation": True},
+    )
+    assert resp.status_code == 200
+    assert called[0]["continuation"] == {"no_continuation": True}
+
+
 def test_waker_config_persists_and_reloads(tmp_path: Path) -> None:
     config = _make_config(tmp_path)
     runtime = AgentRuntime(config)

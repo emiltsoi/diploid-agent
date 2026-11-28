@@ -592,7 +592,14 @@ class RuntimeRestart:
                         logger.warning("Failed to record obsolete-evidence incident")
         return True, None, wake_id
 
-    def _on_service_restart(self, service: str, reason: str) -> str:
+    def _on_service_restart(
+        self,
+        service: str,
+        reason: str,
+        *,
+        chat_id: str | None = None,
+        continuation: dict[str, Any] | None = None,
+    ) -> str:
         """Handle a service restart request from the ACP subprocess.
 
         Instead of letting the subprocess kill the harness directly, we schedule a
@@ -666,7 +673,11 @@ class RuntimeRestart:
 
         # Drain in-flight turns, flush plugin state, then schedule the restart.
         scheduled, refusal = self.schedule_draining_restart(
-            service, chat_id=None, reason=reason, door="agent"
+            service,
+            chat_id=chat_id,
+            reason=reason,
+            door="agent",
+            continuation=continuation,
         )
         if not scheduled:
             return f"rejected: {refusal or 'no such unit'}"

@@ -42,16 +42,24 @@ def _name() -> str:
 def _listener(name: str, calls: list) -> ControlListener:
     return ControlListener(
         service_name=name,
-        on_service_restart=lambda service, reason: calls.append((service, reason)),
+        on_service_restart=lambda service, reason, **_kwargs: calls.append((service, reason)),
         control_timeout=30.0,
         watchdog_timeout=30.0,
     )
 
 
-def _send_restart(path: Path, service: str, reason: str = "test", token: str | None = None) -> dict:
+def _send_restart(
+    path: Path,
+    service: str,
+    reason: str = "test",
+    token: str | None = None,
+    extra: dict | None = None,
+) -> dict:
     payload = {"action": "restart_service", "service": service, "reason": reason}
     if token is not None:
         payload["token"] = token
+    if extra:
+        payload.update(extra)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(5.0)
         s.connect(str(path))
@@ -335,12 +343,60 @@ def test_no_callback_means_no_listener() -> None:
         listener.close()
 
 
+def test_control_socket_propagates_chat_and_continuation() -> None:
+    """Harness-attested restart identity and continuation reach the callback."""
+    name = _name()
+    seen: dict[str, object] = {}
+
+    def _on_restart(
+        service: str,
+        reason: str,
+        *,
+        chat_id: str | None = None,
+        continuation: dict | None = None,
+    ) -> str:
+        seen.update(
+            {
+                "service": service,
+                "reason": reason,
+                "chat_id": chat_id,
+                "continuation": continuation,
+            }
+        )
+        return "scheduled"
+
+    listener = ControlListener(
+        service_name=name,
+        on_service_restart=_on_restart,
+        control_timeout=30.0,
+        watchdog_timeout=30.0,
+    )
+    try:
+        continuation = {"intent": {"probes": ["service_active"]}}
+        ack = _send_restart(
+            listener.socket_path,
+            name,
+            reason="continuity",
+            token=listener._token,
+            extra={"chat_id": "chat-1", "continuation": continuation},
+        )
+        assert ack["status"] == "scheduled"
+        assert seen == {
+            "service": name,
+            "reason": "continuity",
+            "chat_id": "chat-1",
+            "continuation": continuation,
+        }
+    finally:
+        listener.close()
+
+
 def test_ack_carries_gate_status() -> None:
     """The socket ack reflects the restart gate's verdict string."""
     name = _name()
     listener = ControlListener(
         service_name=name,
-        on_service_restart=lambda service, reason: "rejected: gated",
+        on_service_restart=lambda service, reason, **_kwargs: "rejected: gated",
         control_timeout=30.0,
         watchdog_timeout=30.0,
     )

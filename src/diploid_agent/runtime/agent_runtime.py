@@ -519,9 +519,21 @@ class AgentRuntime(RuntimeAPI):
     def _service_restart_cooldown_seconds(self, value: float) -> None:
         self._state.service_restart_cooldown_seconds = value
 
-    def _on_service_restart(self, service: str, reason: str) -> str:
+    def _on_service_restart(
+        self,
+        service: str,
+        reason: str,
+        *,
+        chat_id: str | None = None,
+        continuation: dict[str, Any] | None = None,
+    ) -> str:
         """Handle a service restart request from the ACP subprocess."""
-        return self._restart._on_service_restart(service, reason)
+        return self._restart._on_service_restart(
+            service,
+            reason,
+            chat_id=chat_id,
+            continuation=continuation,
+        )
 
     def _notify_agent_restart(self, chat_id: str, text: str) -> None:
         """Enqueue an operator notice for an agent-initiated restart."""
@@ -540,10 +552,17 @@ class AgentRuntime(RuntimeAPI):
         chat_id: str | None,
         reason: str,
         drain_cap: float = 120.0,
+        *,
+        continuation: dict[str, Any] | None = None,
     ) -> tuple[bool, str | None]:
         """Begin the restart drain and schedule the real service restart."""
         return self._restart.schedule_draining_restart(
-            service, chat_id, reason, drain_cap=drain_cap, door="operator"
+            service,
+            chat_id,
+            reason,
+            drain_cap=drain_cap,
+            door="operator",
+            continuation=continuation,
         )
 
     def _arm_restart_watchdog(
@@ -1159,9 +1178,16 @@ class AgentRuntime(RuntimeAPI):
         chat_id: str,
         service: str | None = None,
         reason: str = "",
+        *,
+        continuation: dict[str, Any] | None = None,
     ) -> ChatResult:
         """Public API for a graceful service restart (HTTP/Telegram/MCP)."""
-        return self._actions.graceful_service_restart(chat_id, service=service, reason=reason)
+        return self._actions.graceful_service_restart(
+            chat_id,
+            service=service,
+            reason=reason,
+            continuation=continuation,
+        )
 
     def switch_model(
         self, chat_id: str, model: str, *, in_place: bool = False, effort: str | None = None

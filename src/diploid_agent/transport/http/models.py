@@ -151,6 +151,8 @@ class GracefulRestartRequest(BaseModel):
     chat_id: str
     service: str | None = None
     reason: str = ""
+    intent: dict[str, Any] | None = None
+    no_continuation: bool | None = None
 
 
 class SubagentRequest(BaseModel):
