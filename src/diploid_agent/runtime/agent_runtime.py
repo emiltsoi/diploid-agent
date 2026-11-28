@@ -45,6 +45,7 @@ from diploid_agent.runtime.actions import RuntimeActions
 from diploid_agent.runtime.auto_continue import RuntimeAutoContinue
 from diploid_agent.runtime.config_manager import RuntimeConfigManager
 from diploid_agent.runtime.continuation_journal import ContinuationJournal
+from diploid_agent.runtime.continuation_runner import ContinuationRunner
 from diploid_agent.runtime.cron_service import CronService
 from diploid_agent.runtime.event_bus import EventBus
 from diploid_agent.runtime.event_log import EventLog
@@ -424,6 +425,15 @@ class AgentRuntime(RuntimeAPI):
             planning=self._planning,
             ingress_handlers=self._ingress_handlers,
         )
+        self._continuation_runner = ContinuationRunner(
+            config=config,
+            wake_queue=self.wake_queue,
+            continuation_journal=self.continuation_journal,
+            outbox=self._outbox,
+            runtime_api=self,
+            incidents=self._incidents,
+            service_active_fn=self._restart._service_unit_active,
+        )
         self._lifecycle = RuntimeLifecycle(
             state=self._state,
             config=config,
@@ -436,6 +446,7 @@ class AgentRuntime(RuntimeAPI):
             cron_service=self.cron_service,
             typing=self._typing,
             restart=self._restart,
+            continuation_runner=self._continuation_runner,
             outbox=self._outbox,
             plugins=self._plugins,
             chat_store=self._chat_store,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 RESTART_CONTINUE_REASON = "restart_continue"
+CONTINUATION_WITNESSES = frozenset({"agent-intent", "operator-witness", "policy-default"})
 CONTINUATION_REPORT_SHAPE = "restart-health-v1"
 _CONTINUATION_INPUT_KEYS = frozenset({"intent", "no_continuation"})
 _CONTINUATION_PROVENANCE_KEYS = frozenset({"witness", "created_by", "restart_nonce", "expiry"})
@@ -63,6 +65,26 @@ class _SystemdBackend:
             return True
         output = f"{proc.stdout}\n{proc.stderr}"
         return "No files found" not in output and "not found" not in output.lower()
+
+    def active(self, target: str) -> tuple[bool, dict[str, Any]]:
+        """Read-only active-state probe for continuation evidence."""
+        try:
+            proc = subprocess.run(
+                ["systemctl", "--user", "is-active", target],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, {"backend": self.name, "target": target, "error": str(exc)}
+        state = proc.stdout.strip() or proc.stderr.strip()
+        return proc.returncode == 0 and state == "active", {
+            "backend": self.name,
+            "target": target,
+            "returncode": proc.returncode,
+            "state": state,
+        }
 
     def schedule(self, target: str, delay: float) -> subprocess.CompletedProcess:
         return subprocess.run(
@@ -126,6 +148,32 @@ class _LaunchdBackend:
             and "bad request" not in output
         )
 
+    def active(self, label: str) -> tuple[bool, dict[str, Any]]:
+        """Read-only active-state probe for continuation evidence."""
+        target = self._target(label)
+        try:
+            proc = subprocess.run(
+                ["launchctl", "print", target],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, {"backend": self.name, "target": target, "error": str(exc)}
+        state_match = re.search(r"^\s*state\s*=\s*(\S+)", proc.stdout, re.MULTILINE)
+        pid_match = re.search(r"^\s*pid\s*=\s*(\d+)", proc.stdout, re.MULTILINE)
+        state = state_match.group(1) if state_match else ""
+        pid = int(pid_match.group(1)) if pid_match else 0
+        active = proc.returncode == 0 and (state == "running" or pid > 0)
+        return active, {
+            "backend": self.name,
+            "target": target,
+            "returncode": proc.returncode,
+            "state": state or None,
+            "pid": pid or None,
+        }
+
     def schedule(self, label: str, delay: float) -> subprocess.CompletedProcess:
         target = self._target(label)
         return subprocess.run(
@@ -177,6 +225,28 @@ class _WindowsBackend:
             return True
         output = f"{proc.stdout}\n{proc.stderr}".lower()
         return "does not exist" not in output and "failed" not in output and "1060" not in output
+
+    def active(self, service_name: str) -> tuple[bool, dict[str, Any]]:
+        """Read-only active-state probe for continuation evidence."""
+        try:
+            proc = subprocess.run(
+                ["sc.exe", "query", service_name],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+                **subprocess_hidden_kwargs(),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, {"backend": self.name, "target": service_name, "error": str(exc)}
+        state_match = re.search(r"STATE\s*:\s*\d+\s+(\S+)", proc.stdout)
+        state = state_match.group(1) if state_match else ""
+        return proc.returncode == 0 and state.upper() == "RUNNING", {
+            "backend": self.name,
+            "target": service_name,
+            "returncode": proc.returncode,
+            "state": state or None,
+        }
 
     def schedule(self, service_name: str, delay: float) -> subprocess.CompletedProcess:
         inner = (
@@ -290,6 +360,14 @@ class RuntimeRestart:
         definitive "no such unit" answer refuses the restart.
         """
         return _service_backend().exists(self._resolve_unit_target(service))
+
+    def _service_unit_active(self, service: str) -> tuple[bool, dict[str, Any]]:
+        """Read-only service-active probe for restart-continuation evidence."""
+        target = self._resolve_unit_target(service)
+        active, evidence = _service_backend().active(target)
+        evidence = dict(evidence)
+        evidence["service"] = service
+        return active, evidence
 
     def _record_restart_memory(self, chat_id: str, reason: str | None = None) -> None:
         """Record a brief ACP restart observation for memory_recall.

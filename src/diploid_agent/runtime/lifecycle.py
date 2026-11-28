@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from diploid_agent.plan.models import TaskType
 from diploid_agent.plugins.contexts import ShutdownContext
 from diploid_agent.runtime.event_bus import Event
+from diploid_agent.runtime.restart import RESTART_CONTINUE_REASON
 from diploid_agent.runtime.state import RuntimeState
 
 if TYPE_CHECKING:
@@ -70,6 +71,7 @@ class RuntimeLifecycle:
         cron_service: Any | None = None,
         typing: RuntimeTyping,
         restart: RuntimeRestart,
+        continuation_runner: Any | None,
         outbox: RuntimeOutbox,
         plugins: PluginManager,
         chat_store: ChatSessionStore,
@@ -94,6 +96,7 @@ class RuntimeLifecycle:
         self._cron_service = cron_service
         self._typing = typing
         self._restart = restart
+        self._continuation_runner = continuation_runner
         self._outbox = outbox
         self._plugins = plugins
         self._chat_store = chat_store
@@ -237,6 +240,13 @@ class RuntimeLifecycle:
         if wake_event and wake_event.payload:
             retry_after = wake_event.payload.get("retry_after", retry_after)
         try:
+            if (
+                self._continuation_runner is not None
+                and wake_event is not None
+                and wake_event.reason == RESTART_CONTINUE_REASON
+            ):
+                self._continuation_runner.run(wake_event)
+                return
             result = self._runtime_api.wake(
                 payload["chat_id"],
                 event_id=event_id,

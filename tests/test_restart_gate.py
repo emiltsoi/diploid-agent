@@ -1009,3 +1009,29 @@ def test_boot_reconciliation_expired_evidence_failure_leaves_row_dormant(
     assert row is not None and row.ready is False
     assert incidents.records[-1]["action"] == "evidence_failed"
     assert incidents.records[-1]["phase"] == "restart_continuation"
+
+
+def test_systemd_service_active_probe_parses_active_state(monkeypatch) -> None:
+    class _Proc:
+        returncode = 0
+        stdout = "active\n"
+        stderr = ""
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Proc())
+    active, evidence = restart_mod._SystemdBackend().active("test.service")
+    assert active is True
+    assert evidence["state"] == "active"
+    assert evidence["backend"] == "systemd"
+
+
+def test_launchd_service_active_probe_parses_running_state(monkeypatch) -> None:
+    class _Proc:
+        returncode = 0
+        stdout = "gui/501/local.devin.agent.test = {\n\tstate = running\n\tpid = 123\n}"
+        stderr = ""
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Proc())
+    active, evidence = restart_mod._LaunchdBackend().active("gui/501/local.devin.agent.test")
+    assert active is True
+    assert evidence["state"] == "running"
+    assert evidence["pid"] == 123

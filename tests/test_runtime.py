@@ -30,6 +30,7 @@ from diploid_agent.notifier import NoopNotifier
 from diploid_agent.plan.models import Task, TaskStatus, TaskType
 from diploid_agent.runtime import AgentRuntime, TurnController
 from diploid_agent.runtime import restart as restart_mod
+from diploid_agent.runtime.event_bus import Event
 from diploid_agent.runtime.plugin_runtime import PluginRuntime
 from diploid_agent.runtime.store import ChatSessionStore
 from diploid_agent.transport.base import RuntimeAPI
@@ -481,6 +482,49 @@ def test_runtime_start_reconciles_dormant_restart_continuations(tmp_path: Path) 
     try:
         row = runtime.wake_queue.get(event.id)
         assert row is not None and row.ready is True
+    finally:
+        runtime.shutdown(drain_timeout=0.1)
+
+
+def test_restart_continue_wake_uses_reason_specific_runner_not_generic_wake(tmp_path: Path) -> None:
+    runtime = AgentRuntime(_make_config(tmp_path))
+    event = WakeEvent(
+        id="restart_continue-runner-dispatch",
+        chat_id="chat-1",
+        reason=restart_mod.RESTART_CONTINUE_REASON,
+        priority=1,
+        scheduled_at=10.0,
+        created_at=10.0,
+        ready=True,
+        leased_until=time.time() + 300,
+        payload={
+            "service": "agent.service",
+            "intent": {"probes": ["service_active"]},
+            "restart_nonce": "runner-dispatch",
+            "expiry": time.time() + 600,
+            "witness": "agent-intent",
+        },
+    )
+    runtime.wake_queue.enqueue_if_absent(event)
+    ran: list[str] = []
+    runtime._continuation_runner.run = lambda row: ran.append(row.id)  # type: ignore[method-assign]
+    runtime.wake = lambda *a, **k: (_ for _ in ()).throw(  # type: ignore[method-assign]
+        AssertionError("generic wake handler used for restart continuation")
+    )
+
+    try:
+        runtime._lifecycle._handle_timer_fired(
+            Event(
+                type="timer.fired",
+                payload={
+                    "event_id": event.id,
+                    "chat_id": event.chat_id,
+                    "reason": event.reason,
+                    "silent": True,
+                },
+            )
+        )
+        assert ran == [event.id]
     finally:
         runtime.shutdown(drain_timeout=0.1)
 
