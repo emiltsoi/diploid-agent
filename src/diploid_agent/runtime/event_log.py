@@ -12,6 +12,7 @@ This log is the shared read side: N clients read it, nobody consumes it.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from collections import deque
@@ -88,6 +89,48 @@ class EventLog:
                 # but the file keeps a permanent interior seq hole — clients
                 # must tolerate gaps, ``truncated`` only detects head loss.
                 pass
+            self._cond.notify_all()
+            return event
+
+    def append_durable(
+        self,
+        chat_id: str,
+        kind: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Append an event only after the write is durable, then expose it.
+
+        Unlike ``append`` — the hot, best-effort turn stream — this path is for
+        records whose acceptance is itself evidence. The file write, flush, and
+        fsync complete before the event enters the in-memory ring or notifies
+        waiters; a failed write raises and produces no visible accepted event.
+        The directory is fsynced after the append so the file/update linkage is
+        durable across a crash as well.
+        """
+        with self._cond:
+            ring = self._ring(chat_id)
+            seq = (ring[-1]["seq"] + 1) if ring else 1
+            payload = dict(payload)
+            payload.setdefault("event_seq", seq)
+            event = {
+                "seq": seq,
+                "ts": time.time(),
+                "kind": kind,
+                "chat_id": chat_id,
+                "payload": payload,
+            }
+            path = self._events_path(chat_id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(event, ensure_ascii=False) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            dir_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+            ring.append(event)
             self._cond.notify_all()
             return event
 

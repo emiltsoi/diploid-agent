@@ -68,11 +68,11 @@ def _resolve_agent_bin(agent_bin: str | Path) -> Path:
     """Resolve an agent binary path, falling back to PATH by file name."""
     p = Path(agent_bin).expanduser()
     if p.exists():
-        return p
+        return p.resolve()
     name = p.name if p.name != "." else str(agent_bin)
     found = shutil.which(name)
     if found:
-        return Path(found)
+        return Path(found).resolve()
     raise RuntimeError(f"agent binary not found: {agent_bin}")
 
 

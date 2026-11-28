@@ -45,7 +45,10 @@ from diploid_agent.runtime.actions import RuntimeActions
 from diploid_agent.runtime.auto_continue import RuntimeAutoContinue
 from diploid_agent.runtime.config_manager import RuntimeConfigManager
 from diploid_agent.runtime.continuation_journal import ContinuationJournal
-from diploid_agent.runtime.continuation_runner import ContinuationRunner
+from diploid_agent.runtime.continuation_runner import (
+    ContinuationRunner,
+    continuation_child_engine_config,
+)
 from diploid_agent.runtime.cron_service import CronService
 from diploid_agent.runtime.event_bus import EventBus
 from diploid_agent.runtime.event_log import EventLog
@@ -425,6 +428,7 @@ class AgentRuntime(RuntimeAPI):
             planning=self._planning,
             ingress_handlers=self._ingress_handlers,
         )
+        continuation_child_config = continuation_child_engine_config(config.engine)
         self._continuation_runner = ContinuationRunner(
             config=config,
             wake_queue=self.wake_queue,
@@ -434,7 +438,7 @@ class AgentRuntime(RuntimeAPI):
             incidents=self._incidents,
             service_active_fn=self._restart._service_unit_active,
             child_engine_factory=lambda: build_engine(
-                config.engine,
+                continuation_child_config,
                 api_key=config.secrets.windsurf_api_key if config.secrets else None,
                 service_name=None,
                 on_service_restart=None,

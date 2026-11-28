@@ -59,6 +59,9 @@ class EngineConfig(BaseModel):
     acp_resume_after_restart_timeout: float = (
         15.0  # resume budget when the transport was just restarted (session/load from disk)
     )
+    acp_ephemeral_data_home: bool = (
+        False  # isolate XDG data/cache inside the ACP home for one-shot untrusted children
+    )
     acp_silence_warn_after: float = (
         600.0  # seconds of in-flight-prompt stdout silence before a lifecycle warning
     )

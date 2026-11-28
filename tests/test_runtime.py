@@ -444,7 +444,7 @@ def test_operator_graceful_restart_writes_continuation_before_drain(
 
     result = runtime.graceful_service_restart(
         "chat-1",
-        "agent.service",
+        "test-pilot.service",
         reason="operator test",
         continuation={"intent": {"probes": ["service_active"]}},
     )

@@ -159,6 +159,63 @@ class RuntimeOutbox:
             ChatResult(reply=f"[{chat_id}] {preview}", transient=True),
         )
 
+    def accept_restart_continuation_report(
+        self,
+        chat_id: str,
+        text: str,
+        *,
+        wake_id: str,
+        service: str | None,
+        outcome: str,
+        report_shape: str,
+    ) -> dict[str, Any]:
+        """Durably accept one continuation report, then attempt delivery.
+
+        The strict event-log append is the operator-report acceptance point:
+        it must already be fsynced before the transient outbox or notifier is
+        touched. External delivery remains best-effort and is named that way
+        in the returned evidence.
+        """
+        if self._event_log is None:
+            raise RuntimeError("continuation report event log is unavailable")
+        if len(text) > 4000:
+            raise ValueError("continuation report exceeds the bounded operator shape")
+        event = self._event_log.append_durable(
+            chat_id,
+            "restart_continuation_report",
+            {
+                "wake_id": wake_id,
+                "service": service,
+                "outcome": outcome,
+                "report_shape": report_shape,
+                "report": text,
+            },
+        )
+        result = ChatResult(reply=text, transient=True)
+        enqueue_error = None
+        try:
+            self._deliver_chat_result(chat_id, result)
+        except Exception as exc:  # noqa: BLE001
+            # The fsynced operator event above is acceptance. Telegram/outbox
+            # transport is explicitly best-effort and must not invalidate it.
+            enqueue_error = str(exc)
+            logger.warning(
+                "Best-effort continuation report delivery failed for %s: %s",
+                chat_id,
+                exc,
+            )
+        evidence = {
+            "chat_id": chat_id,
+            "operator_event_kind": event["kind"],
+            "operator_event_seq": event["seq"],
+            "operator_event_accepted_at": event["ts"],
+            "outbox_enqueue_attempted": bool(self._outbox_delivery_enabled),
+            "external_delivery": "best_effort",
+        }
+        if enqueue_error is not None:
+            evidence["outbox_enqueue_error"] = enqueue_error
+        return evidence
+
     def _deliver_chat_result(self, chat_id: str, chat_result: ChatResult) -> None:
         """Send a final ChatResult through the configured delivery channel."""
         self.emit_activity_mirror(chat_id, chat_result)

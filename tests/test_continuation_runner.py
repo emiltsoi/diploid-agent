@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,11 +10,42 @@ from typing import Any
 
 import pytest
 
+from diploid_agent.config import EngineConfig
+from diploid_agent.engine import build_engine
 from diploid_agent.models import WakeEvent
 from diploid_agent.runtime.continuation_journal import ContinuationJournal
-from diploid_agent.runtime.continuation_runner import ContinuationRunner
+from diploid_agent.runtime.continuation_runner import (
+    ContinuationRunner,
+    continuation_child_engine_config,
+    continuation_child_start_args,
+)
+from diploid_agent.runtime.event_log import EventLog
+from diploid_agent.runtime.outbox import RuntimeOutbox
 from diploid_agent.runtime.restart import RESTART_CONTINUE_REASON
 from diploid_agent.runtime.wake_queue import WakeQueue
+
+_MCP_STUB_CODE = """
+import json
+import sys
+
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    req_id = request.get("id")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "stub", "version": "0"}}}), flush=True)
+    elif method == "tools/list":
+        print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"tools": [{"name": "stub_tool"}]}}), flush=True)
+"""
+
+
+def _mcp_stub_server() -> dict[str, Any]:
+    return {
+        "name": "stub-mcp",
+        "command": sys.executable,
+        "args": ["-c", _MCP_STUB_CODE],
+        "env": [],
+    }
 
 
 class _Incidents:
@@ -42,6 +74,27 @@ class _Outbox:
     def _log_result_event(self, chat_id: str, result) -> None:
         self.logged.append((chat_id, result.reply))
 
+    def accept_restart_continuation_report(
+        self,
+        chat_id: str,
+        text: str,
+        *,
+        wake_id: str,
+        service: str | None,
+        outcome: str,
+        report_shape: str,
+    ):
+        self.logged.append((chat_id, text))
+        self._deliver_chat_result(chat_id, type("Result", (), {"reply": text})())
+        return {
+            "chat_id": chat_id,
+            "operator_event_kind": "restart_continuation_report",
+            "operator_event_seq": len(self.logged),
+            "operator_event_accepted_at": 100.0,
+            "outbox_enqueue_attempted": True,
+            "external_delivery": "best_effort",
+        }
+
     def _deliver_chat_result(self, chat_id: str, result) -> None:
         self.delivered.append((chat_id, result.reply))
         if self._order is not None:
@@ -50,12 +103,18 @@ class _Outbox:
 
 class _Mcp:
     def enabled_servers(self, chat_id: str) -> list[dict[str, Any]]:
-        return [{"name": "diploid-memory", "command": "python", "args": [], "env": []}]
+        return [_mcp_stub_server()]
 
 
 class _Runtime:
-    def __init__(self) -> None:
+    def __init__(self, root: Path) -> None:
         self.mcp = _Mcp()
+        self._root = root
+
+    def chat_dir(self, chat_id: str) -> Path:
+        path = self._root / chat_id
+        path.mkdir(parents=True, exist_ok=True)
+        return path
 
 
 class _Response:
@@ -82,6 +141,11 @@ class _ChildEngine:
         self.requests = []
         self.closed = False
         self._reply = reply
+        self._client = SimpleNamespace(
+            start_args=continuation_child_start_args("fake-model"),
+            agent_bin=Path("/bin/echo"),
+            acp_ephemeral_data_home=True,
+        )
 
     def prompt(self, request):
         self.requests.append(request)
@@ -112,7 +176,7 @@ def _config():
         harness=SimpleNamespace(
             listen_host="127.0.0.1", listen_port=4003, sessions_root=Path("sessions")
         ),
-        engine=SimpleNamespace(model="fake-model"),
+        engine=SimpleNamespace(model="fake-model", bin="/bin/echo"),
     )
 
 
@@ -160,7 +224,7 @@ def _runner(
         wake_queue=queue,
         continuation_journal=journal,
         outbox=outbox,
-        runtime_api=_Runtime(),
+        runtime_api=_Runtime(tmp_path),
         incidents=incidents,
         service_active_fn=lambda service: service_active,
         child_engine_factory=lambda: child_engine or _ChildEngine(),
@@ -203,7 +267,7 @@ def test_successful_runner_orders_report_journal_then_complete(tmp_path: Path, m
     assert terminal["outcome"] == "cleared"
     assert terminal["restart_nonce"] == "nonce-test"
     assert terminal["evidence"]["report"]["shape"] == "restart-health-v1"
-    assert terminal["evidence"]["delivery"]["chat_id"] == "chat-1"
+    assert terminal["evidence"]["report_acceptance"]["chat_id"] == "chat-1"
     assert set(terminal["evidence"]["probes"]) == {
         "health_endpoint",
         "service_active",
@@ -337,7 +401,7 @@ def test_busy_chat_defers_before_execution_to_preserve_per_chat_serialization(
             raise AssertionError("release without acquire")
 
     runner, queue, journal, outbox, _incidents = _runner(tmp_path)
-    runtime = _Runtime()
+    runtime = _Runtime(tmp_path)
     runtime.instance_manager = BusyInstanceManager()
     runner._runtime_api = runtime
     row = _row()
@@ -370,7 +434,7 @@ def test_acquired_chat_instance_lock_is_released_after_runner(tmp_path: Path, mo
 
     runner, _queue, journal, _outbox, _incidents = _runner(tmp_path)
     manager = InstanceManager()
-    runtime = _Runtime()
+    runtime = _Runtime(tmp_path)
     runtime.instance_manager = manager
     runner._runtime_api = runtime
     monkeypatch.setattr("httpx.get", lambda *a, **k: _Response())
@@ -514,7 +578,7 @@ def test_expiry_while_deferred_behind_user_turn_closes_without_execution(
 
     runner, queue, journal, outbox, _incidents = _runner(tmp_path)
     gate = Gate()
-    runtime = _Runtime()
+    runtime = _Runtime(tmp_path)
     runtime.instance_manager = gate
     runner._runtime_api = runtime
     now = {"value": 100.0}
@@ -547,3 +611,223 @@ def test_expiry_while_deferred_behind_user_turn_closes_without_execution(
     assert terminal["outcome"] == "expired"
     assert queue.get(row.id) is None
     assert outbox.delivered == []
+
+
+def test_production_child_engine_config_is_dedicated_summarizer() -> None:
+    config = EngineConfig(bin="/bin/echo", model="swe-1-7", acp_ephemeral_data_home=False)
+    child_config = continuation_child_engine_config(config)
+
+    engine = build_engine(child_config, api_key="test-key")
+    try:
+        client = engine._client
+        assert client.start_args == [
+            "acp",
+            "--agent-type",
+            "summarizer",
+            "--model",
+            "swe-1-7",
+        ]
+        assert client.acp_ephemeral_data_home is True
+        assert str(client.agent_bin).endswith("/bin/echo")
+    finally:
+        engine.close()
+
+
+def test_child_cwd_is_created_before_prompt(tmp_path: Path, monkeypatch) -> None:
+    child = _ChildEngine()
+    runner, _queue, journal, _outbox, _incidents = _runner(tmp_path, child_engine=child)
+    monkeypatch.setattr("httpx.get", lambda *a, **k: _Response())
+    row = _row()
+
+    runner.run(row)
+
+    assert child.requests
+    assert child.requests[0].cwd.is_dir()
+    terminal = journal.terminal_outcome(row.id)
+    assert terminal is not None
+    assert terminal["evidence"]["child_report"]["cwd_created"] is True
+    assert terminal["evidence"]["child_report"]["agent_type"] == "summarizer"
+    assert terminal["evidence"]["child_report"]["xdg_data_home"] == (
+        "isolated_ephemeral_child_home"
+    )
+
+
+def test_child_timeout_does_not_exceed_remaining_lease_budget(tmp_path: Path, monkeypatch) -> None:
+    child = _ChildEngine()
+    runner, _queue, journal, _outbox, _incidents = _runner(tmp_path, child_engine=child)
+    monkeypatch.setattr("httpx.get", lambda *a, **k: _Response())
+    row = _row(leased_until=135.0)  # 35 seconds remain at now=100
+
+    runner.run(row)
+
+    assert child.requests
+    assert child.requests[0].timeout <= 30.0
+    terminal = journal.terminal_outcome(row.id)
+    assert terminal is not None
+    assert terminal["evidence"]["child_report"]["timeout"] <= 30.0
+
+
+def test_report_acceptance_is_durable_event_before_transient_delivery(tmp_path: Path) -> None:
+    events = EventLog(chat_dir_fn=lambda chat_id: tmp_path / chat_id)
+    order: list[str] = []
+
+    class StrictEvents:
+        def append_durable(self, *args, **kwargs):
+            order.append("durable_accept")
+            return events.append_durable(*args, **kwargs)
+
+    class OutboxSurface:
+        _outbox_delivery_enabled = True
+
+        def __init__(self) -> None:
+            self._event_log = StrictEvents()
+            self.delivered: list[str] = []
+
+        def _deliver_chat_result(self, chat_id: str, result) -> None:
+            order.append("transient_deliver")
+            self.delivered.append(result.reply)
+
+    surface = OutboxSurface()
+    evidence = RuntimeOutbox.accept_restart_continuation_report(
+        surface,
+        "chat-1",
+        "bounded report",
+        wake_id="wake-1",
+        service="test-pilot.service",
+        outcome="cleared",
+        report_shape="restart-health-v1",
+    )
+
+    assert order == ["durable_accept", "transient_deliver"]
+    assert evidence["operator_event_kind"] == "restart_continuation_report"
+    assert evidence["operator_event_seq"] == 1
+    assert evidence["external_delivery"] == "best_effort"
+    persisted = events.since("chat-1")["events"][0]
+    assert persisted["payload"]["wake_id"] == "wake-1"
+    assert persisted["payload"]["outcome"] == "cleared"
+    assert persisted["payload"]["service"] == "test-pilot.service"
+    assert persisted["payload"]["report"] == "bounded report"
+
+
+def test_report_acceptance_failure_prevents_transient_delivery(tmp_path: Path) -> None:
+    class FailingEvents:
+        def append_durable(self, *args, **kwargs):
+            raise OSError("no durable write")
+
+    class OutboxSurface:
+        _outbox_delivery_enabled = True
+
+        def __init__(self) -> None:
+            self._event_log = FailingEvents()
+            self.delivered: list[str] = []
+
+        def _deliver_chat_result(self, chat_id: str, result) -> None:
+            self.delivered.append(result.reply)
+
+    surface = OutboxSurface()
+    with pytest.raises(OSError, match="no durable write"):
+        RuntimeOutbox.accept_restart_continuation_report(
+            surface,
+            "chat-1",
+            "bounded report",
+            wake_id="wake-1",
+            service="test-pilot.service",
+            outcome="cleared",
+            report_shape="restart-health-v1",
+        )
+    assert surface.delivered == []
+
+
+def test_dead_letter_reconciler_live_wins_when_row_is_both_live_and_quarantined(
+    tmp_path: Path,
+) -> None:
+    runner, queue, journal, _outbox, _incidents = _runner(tmp_path)
+    row = _row()
+    queue.enqueue_if_absent(row)
+    queue._append_quarantine(row, now=100.0, last_error="simulated crash ambiguity")
+
+    counts = runner.reconcile_dead_letters()
+
+    assert counts["live_ambiguous"] == 1
+    assert counts["reconciled"] == 0
+    assert journal.terminal_outcome(row.id) is None
+
+    queue.complete(row.id)
+    counts = runner.reconcile_dead_letters()
+
+    assert counts["reconciled"] == 1
+    terminal = journal.terminal_outcome(row.id)
+    assert terminal is not None
+    assert terminal["outcome"] == "dead_lettered"
+
+
+def test_durable_report_survives_terminal_journal_before_transport_consumption(
+    tmp_path: Path, monkeypatch
+) -> None:
+    events = EventLog(chat_dir_fn=lambda chat_id: tmp_path / chat_id)
+
+    class ProductionAcceptanceSurface:
+        _outbox_delivery_enabled = True
+
+        def __init__(self) -> None:
+            self._event_log = events
+            self.unconsumed: list[str] = []
+
+        def _deliver_chat_result(self, chat_id: str, result) -> None:
+            # Enqueued in memory but deliberately never consumed: this is the
+            # crash-after-terminal-journal seam with process state discarded.
+            self.unconsumed.append(result.reply)
+
+        def accept_restart_continuation_report(self, *args, **kwargs):
+            return RuntimeOutbox.accept_restart_continuation_report(self, *args, **kwargs)
+
+    surface = ProductionAcceptanceSurface()
+    runner, _queue, journal, _outbox, _incidents = _runner(tmp_path, outbox=surface)  # type: ignore[arg-type]
+    monkeypatch.setattr("httpx.get", lambda *a, **k: _Response())
+    row = _row()
+
+    runner.run(row)
+
+    terminal = journal.terminal_outcome(row.id)
+    assert terminal is not None
+    assert terminal["outcome"] == "cleared"
+    assert surface.unconsumed  # present only in the dead process's memory
+    fresh_events = EventLog(chat_dir_fn=lambda chat_id: tmp_path / chat_id)
+    reports = [
+        event
+        for event in fresh_events.since("chat-1")["events"]
+        if event["kind"] == "restart_continuation_report"
+    ]
+    assert len(reports) == 1
+    assert reports[0]["payload"]["wake_id"] == row.id
+    assert reports[0]["payload"]["outcome"] == "cleared"
+    assert terminal["evidence"]["report_acceptance"]["operator_event_seq"] == reports[0]["seq"]
+
+
+def test_best_effort_transport_failure_does_not_invalidate_durable_acceptance(
+    tmp_path: Path,
+) -> None:
+    events = EventLog(chat_dir_fn=lambda chat_id: tmp_path / chat_id)
+
+    class OutboxSurface:
+        _outbox_delivery_enabled = True
+
+        def __init__(self) -> None:
+            self._event_log = events
+
+        def _deliver_chat_result(self, chat_id: str, result) -> None:
+            raise RuntimeError("telegram unavailable")
+
+    surface = OutboxSurface()
+    evidence = RuntimeOutbox.accept_restart_continuation_report(
+        surface,
+        "chat-1",
+        "bounded report",
+        wake_id="wake-1",
+        service="test-pilot.service",
+        outcome="cleared",
+        report_shape="restart-health-v1",
+    )
+
+    assert evidence["outbox_enqueue_error"] == "telegram unavailable"
+    assert events.since("chat-1")["events"][0]["kind"] == "restart_continuation_report"

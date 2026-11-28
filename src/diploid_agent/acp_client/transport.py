@@ -495,14 +495,18 @@ class AcpTransport:
                 env["APPDATA"] = str(self._client._sandbox.devin_home / "AppData" / "Roaming")
                 env["LOCALAPPDATA"] = str(self._client._sandbox.devin_home / "AppData" / "Local")
             env["XDG_CONFIG_HOME"] = str(self._client._sandbox.devin_home / ".config")
-            env["XDG_DATA_HOME"] = os.environ.get(
-                "XDG_DATA_HOME",
-                str(Path.home() / ".local" / "share"),
-            )
-            env["XDG_CACHE_HOME"] = os.environ.get(
-                "XDG_CACHE_HOME",
-                str(Path.home() / ".cache"),
-            )
+            if getattr(self._client, "acp_ephemeral_data_home", False):
+                env["XDG_DATA_HOME"] = str(self._client._sandbox.devin_home / ".local" / "share")
+                env["XDG_CACHE_HOME"] = str(self._client._sandbox.devin_home / ".cache")
+            else:
+                env["XDG_DATA_HOME"] = os.environ.get(
+                    "XDG_DATA_HOME",
+                    str(Path.home() / ".local" / "share"),
+                )
+                env["XDG_CACHE_HOME"] = os.environ.get(
+                    "XDG_CACHE_HOME",
+                    str(Path.home() / ".cache"),
+                )
 
             # Isolate the subprocess from the user's systemd/D-Bus session so it cannot
             # run raw `systemctl --user restart ...` directly. Restarts go through

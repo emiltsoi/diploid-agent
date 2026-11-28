@@ -139,7 +139,12 @@ def test_own_unit_allowed_by_default(tmp_path: Path) -> None:
     incidents = _Incidents()
     notices: list[tuple[str, str]] = []
     restart = _make_restart(_make_config(tmp_path), incidents, notices)
-    status = restart._on_service_restart("test-pilot.service", "reload config")
+    status = restart._on_service_restart(
+        "test-pilot.service",
+        "reload config",
+        chat_id="chat-1",
+        continuation={"no_continuation": True},
+    )
     assert status == "scheduled"
     assert restart._state.restart_draining.is_set()
     # Operator notice went to the fallback chat with service + reason.
@@ -157,7 +162,15 @@ def test_explicit_allowlist_permits_peer_unit(tmp_path: Path) -> None:
         _Incidents(),
         [],
     )
-    assert restart._on_service_restart("peer.service", "operator requested") == "scheduled"
+    assert (
+        restart._on_service_restart(
+            "peer.service",
+            "operator requested",
+            chat_id="chat-1",
+            continuation={"no_continuation": True},
+        )
+        == "scheduled"
+    )
 
 
 def test_cooldown_leaves_existing_continuation_wake_untouched(tmp_path: Path) -> None:
@@ -238,7 +251,15 @@ def test_rejected_request_does_not_burn_cooldown(tmp_path: Path) -> None:
     restart._unit_exists = lambda s: s != "test-pilot.service"  # type: ignore[method-assign]
     assert restart._on_service_restart("test-pilot.service", "typo") == "rejected: no such unit"
     restart._unit_exists = lambda s: True  # type: ignore[method-assign]
-    assert restart._on_service_restart("test-pilot.service", "for real") == "scheduled"
+    assert (
+        restart._on_service_restart(
+            "test-pilot.service",
+            "for real",
+            chat_id="chat-1",
+            continuation={"no_continuation": True},
+        )
+        == "scheduled"
+    )
 
 
 def _unstub(restart: RuntimeRestart) -> RuntimeRestart:
@@ -1094,3 +1115,111 @@ def test_launchd_service_active_probe_parses_running_state(monkeypatch) -> None:
     assert active is True
     assert evidence["state"] == "running"
     assert evidence["pid"] == 123
+
+
+def test_agent_absent_continuation_normalizes_and_refuses_without_default(tmp_path: Path) -> None:
+    restart, queue, _journal, incidents = _continuation_restart(tmp_path)
+
+    status = restart._on_service_restart(
+        "test-pilot.service",
+        "legacy restart",
+        chat_id="chat-1",
+        continuation=None,
+    )
+
+    assert status.startswith("rejected: structured continuation intent")
+    assert _continuation_rows(queue) == []
+    assert incidents.records[-1]["phase"] == "restart_continuation"
+
+
+def test_operator_absent_continuation_records_legacy_absent_normalized(tmp_path: Path) -> None:
+    restart, queue, _journal, incidents = _continuation_restart(tmp_path)
+
+    scheduled, refusal = restart.schedule_draining_restart(
+        "test-pilot.service",
+        chat_id="chat-1",
+        reason="legacy operator restart",
+        door="operator",
+        continuation=None,
+    )
+
+    assert scheduled is True
+    assert refusal is None
+    assert _continuation_rows(queue) == []
+    legacy = [row for row in incidents.records if row.get("action") == "legacy_absent_normalized"]
+    assert legacy
+    assert "legacy absent continuation normalized" in legacy[-1]["error"]
+    assert "operator-witness" in legacy[-1]["error"]
+
+
+def test_peer_explicit_continuation_refuses_as_4b_out_of_scope(tmp_path: Path) -> None:
+    restart, queue, _journal, incidents = _continuation_restart(tmp_path)
+
+    accepted, refusal, wake_id = restart._write_continuation_intent(
+        "peer.service",
+        "chat-1",
+        "peer restart",
+        {"intent": {"probes": ["service_active"]}},
+        "operator",
+    )
+
+    assert accepted is False
+    assert refusal is not None and "outside 4a scope" in refusal
+    assert wake_id is None
+    assert _continuation_rows(queue) == []
+    assert incidents.records[-1]["action"] == "4b_out_of_scope"
+
+
+def test_legacy_peer_restart_without_continuation_may_proceed_with_evidence(tmp_path: Path) -> None:
+    restart, queue, _journal, incidents = _continuation_restart(tmp_path)
+
+    scheduled, refusal = restart.schedule_draining_restart(
+        "peer.service",
+        chat_id="chat-1",
+        reason="legacy peer restart",
+        door="operator",
+        continuation=None,
+    )
+
+    assert scheduled is True
+    assert refusal is None
+    assert _continuation_rows(queue) == []
+    assert any(row.get("action") == "legacy_absent_normalized" for row in incidents.records)
+
+
+def test_superseded_linkage_backfills_missing_obsolete_journal_on_boot(tmp_path: Path) -> None:
+    restart, queue, journal, _incidents = _continuation_restart(tmp_path)
+    first_accepted, _first_refusal, first_id = restart._write_continuation_intent(
+        "test-pilot.service",
+        "chat-1",
+        "first",
+        {"intent": {"probes": ["health_endpoint"]}},
+        "operator",
+    )
+    assert first_accepted is True
+    second_accepted, _second_refusal, second_id = restart._write_continuation_intent(
+        "test-pilot.service",
+        "chat-1",
+        "second",
+        {"intent": {"probes": ["service_active"]}},
+        "operator",
+    )
+    assert second_accepted is True
+    assert second_id is not None
+
+    # Simulate the crash seam: atomic supersession survived, the post-write
+    # obsolete journal row did not.
+    journal_path = journal._path
+    journal_path.write_text("", encoding="utf-8")
+    assert journal.terminal_outcome(first_id) is None
+    replacement = queue.get(second_id)
+    assert replacement is not None
+    assert replacement.payload["superseded"][0]["wake_id"] == first_id
+
+    restart.reconcile_continuation_boot(now=100.0)
+
+    obsolete = journal.terminal_outcome(first_id)
+    assert obsolete is not None
+    assert obsolete["outcome"] == "obsolete"
+    assert obsolete["evidence"]["superseded_by"] == second_id
+    assert obsolete["evidence"]["recovered_from_replacement_row"] is True

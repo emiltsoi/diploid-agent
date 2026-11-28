@@ -76,6 +76,7 @@ class AcpClient:
         acp_resume_max_retries: int = 1,
         acp_resume_retry_base_seconds: float = 0.5,
         acp_resume_retry_max_seconds: float = 5.0,
+        acp_ephemeral_data_home: bool = False,
         agent_bin: str | Path = "~/.local/bin/devin",
         start_args: list[str] | None = None,
         api_key: str | None = None,
@@ -94,6 +95,7 @@ class AcpClient:
         self.acp_resume_max_retries = max(0, acp_resume_max_retries)
         self.acp_resume_retry_base_seconds = acp_resume_retry_base_seconds
         self.acp_resume_retry_max_seconds = acp_resume_retry_max_seconds
+        self.acp_ephemeral_data_home = acp_ephemeral_data_home
 
         self._api_key = (
             api_key

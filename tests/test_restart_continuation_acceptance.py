@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from pathlib import Path
@@ -19,10 +20,36 @@ from diploid_agent.config import (
 )
 from diploid_agent.engine import TurnRequest
 from diploid_agent.runtime.continuation_journal import ContinuationJournal
-from diploid_agent.runtime.continuation_runner import ContinuationRunner
+from diploid_agent.runtime.continuation_runner import (
+    ContinuationRunner,
+    continuation_child_start_args,
+)
 from diploid_agent.runtime.restart import RESTART_CONTINUE_REASON, RuntimeRestart
 from diploid_agent.runtime.state import RuntimeState
 from diploid_agent.runtime.wake_queue import WakeQueue
+
+_MCP_STUB_CODE = """
+import json
+import sys
+
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    req_id = request.get("id")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "stub", "version": "0"}}}), flush=True)
+    elif method == "tools/list":
+        print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"tools": [{"name": "stub_tool"}]}}), flush=True)
+"""
+
+
+def _mcp_stub_server() -> dict[str, Any]:
+    return {
+        "name": "stub-mcp",
+        "command": sys.executable,
+        "args": ["-c", _MCP_STUB_CODE],
+        "env": [],
+    }
 
 
 class _Incidents:
@@ -51,6 +78,27 @@ class _Outbox:
     def _log_result_event(self, chat_id: str, result) -> None:
         self.logged.append((chat_id, result.reply))
 
+    def accept_restart_continuation_report(
+        self,
+        chat_id: str,
+        text: str,
+        *,
+        wake_id: str,
+        service: str | None,
+        outcome: str,
+        report_shape: str,
+    ):
+        self.logged.append((chat_id, text))
+        self._deliver_chat_result(chat_id, type("Result", (), {"reply": text})())
+        return {
+            "chat_id": chat_id,
+            "operator_event_kind": "restart_continuation_report",
+            "operator_event_seq": len(self.logged),
+            "operator_event_accepted_at": 100.0,
+            "outbox_enqueue_attempted": True,
+            "external_delivery": "best_effort",
+        }
+
     def _deliver_chat_result(self, chat_id: str, result) -> None:
         self.delivered.append((chat_id, result.reply))
         self._order.append("deliver")
@@ -58,12 +106,18 @@ class _Outbox:
 
 class _Mcp:
     def enabled_servers(self, chat_id: str) -> list[dict[str, Any]]:
-        return [{"name": "diploid-memory", "command": "python", "args": [], "env": []}]
+        return [_mcp_stub_server()]
 
 
 class _RuntimeApi:
-    def __init__(self) -> None:
+    def __init__(self, root: Path) -> None:
         self.mcp = _Mcp()
+        self._root = root
+
+    def chat_dir(self, chat_id: str) -> Path:
+        path = self._root / chat_id
+        path.mkdir(parents=True, exist_ok=True)
+        return path
 
 
 class _HealthResponse:
@@ -88,6 +142,15 @@ class _ChildEngine:
     def __init__(self) -> None:
         self.requests: list[TurnRequest] = []
         self.closed = False
+        self._client = type(
+            "ClientEvidence",
+            (),
+            {
+                "start_args": continuation_child_start_args("swe-1-7"),
+                "agent_bin": Path("/bin/echo"),
+                "acp_ephemeral_data_home": True,
+            },
+        )()
 
     def prompt(self, request: TurnRequest):
         self.requests.append(request)
@@ -192,7 +255,7 @@ def _write_arm_and_run(
         wake_queue=queue,
         continuation_journal=journal,
         outbox=outbox,
-        runtime_api=_RuntimeApi(),
+        runtime_api=_RuntimeApi(tmp_path),
         incidents=incidents,
         service_active_fn=lambda service: service_active,
         child_engine_factory=lambda: child,
@@ -250,7 +313,7 @@ def test_agent_intent_boot_to_cleared_report_is_exactly_once_drill(
     assert terminal["evidence"]["witness"] == "agent-intent"
     assert terminal["evidence"]["child_report"]["accepted"] is True
     assert terminal["evidence"]["child_report"]["mcp_servers"] == []
-    assert terminal["evidence"]["delivery"]["chat_id"] == "chat-1"
+    assert terminal["evidence"]["report_acceptance"]["chat_id"] == "chat-1"
     assert terminal["evidence"]["probes"]["health_endpoint"]["ok"] is True
     assert terminal["evidence"]["probes"]["service_active"]["ok"] is True
     assert terminal["evidence"]["probes"]["mcp_tools_loaded"]["ok"] is True

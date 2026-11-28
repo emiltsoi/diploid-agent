@@ -487,6 +487,8 @@ class RuntimeRestart:
         reason: str,
         continuation: dict[str, Any],
         door: str,
+        *,
+        legacy_absent_normalized: bool = False,
     ) -> tuple[bool, str | None, str | None]:
         """Validate and durably write restart-continuation intent.
 
@@ -552,10 +554,19 @@ class RuntimeRestart:
                     plugin="self_management",
                     phase="restart_continuation",
                     error=(
-                        f"{service}: explicit no-continuation "
-                        f"(witness={witness}, door={door}, reason={reason!r})"
+                        f"{service}: "
+                        + (
+                            "legacy absent continuation normalized to no-continuation "
+                            if legacy_absent_normalized
+                            else "explicit no-continuation "
+                        )
+                        + f"(witness={witness}, door={door}, reason={reason!r})"
                     ),
-                    action="no_continuation",
+                    action=(
+                        "legacy_absent_normalized"
+                        if legacy_absent_normalized
+                        else "no_continuation"
+                    ),
                     chat_id=chat_id,
                 )
             except Exception as exc:
@@ -590,6 +601,20 @@ class RuntimeRestart:
         if probes is None:
             detail = probe_error or "invalid continuation intent"
             self._record_continuation_refusal(service, chat_id, door, detail)
+            return False, detail, None
+
+        if not self._is_self_unit(service):
+            detail = (
+                f"continuation intent for non-self service {service!r} is outside 4a scope; "
+                "cross-seat continuation requires future 4b architecture"
+            )
+            self._record_continuation_refusal(
+                service,
+                chat_id,
+                door,
+                detail,
+                action="4b_out_of_scope",
+            )
             return False, detail, None
 
         now = time.time()
@@ -630,6 +655,7 @@ class RuntimeRestart:
                 reason=RESTART_CONTINUE_REASON,
                 key_field="service",
                 key=service,
+                carry_superseded=True,
             )
         except Exception as exc:
             detail = f"continuation wake write failed: {exc}"
@@ -777,6 +803,40 @@ class RuntimeRestart:
                 counts["obsolete"] += 1
 
         for row in newest.values():
+            # Replacement rows carry compact supersession linkage from the same
+            # queue transaction. If a crash lost the post-transaction obsolete
+            # journal append, backfill it deterministically before arming the
+            # replacement. Terminal first-write-wins makes repeated boots safe.
+            for linkage in row.payload.get("superseded") or []:
+                old_id = linkage.get("wake_id") if isinstance(linkage, dict) else None
+                if not old_id or self._continuation_journal.terminal_outcome(old_id) is not None:
+                    continue
+                try:
+                    self._continuation_journal.append_terminal(
+                        old_id,
+                        "obsolete",
+                        chat_id=linkage.get("chat_id") or row.chat_id,
+                        restart_nonce=linkage.get("restart_nonce"),
+                        evidence={
+                            "service": row.payload.get("service"),
+                            "superseded_by": row.id,
+                            "witness": linkage.get("witness"),
+                            "recovered_from_replacement_row": True,
+                            "reconciled_at": now,
+                        },
+                        now=now,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to backfill superseded continuation %s", old_id, exc_info=exc
+                    )
+                    self._record_continuation_refusal(
+                        str(row.payload.get("service") or ""),
+                        row.chat_id,
+                        "boot",
+                        f"superseded evidence backfill failed for {old_id}",
+                        action="evidence_failed",
+                    )
             # A loser may have failed its evidence write and remained dormant; it is
             # not in this winner set. Winners are armed even on repeated boots —
             # ready() is idempotent for an already armed row and leaves it unchanged.
@@ -905,21 +965,28 @@ class RuntimeRestart:
             )
             return False, "no such unit"
         continuation_wake_id = None
-        if continuation is not None:
-            accepted, refusal, continuation_wake_id = self._write_continuation_intent(
+        legacy_absent_normalized = False
+        if continuation is None:
+            if door == "operator":
+                continuation = {"no_continuation": True}
+                legacy_absent_normalized = True
+            else:
+                continuation = {}
+        accepted, refusal, continuation_wake_id = self._write_continuation_intent(
+            service,
+            chat_id,
+            reason,
+            continuation,
+            door,
+            legacy_absent_normalized=legacy_absent_normalized,
+        )
+        if not accepted:
+            logger.warning(
+                "Refusing graceful restart of %s before drain: %s",
                 service,
-                chat_id,
-                reason,
-                continuation,
-                door,
+                refusal,
             )
-            if not accepted:
-                logger.warning(
-                    "Refusing graceful restart of %s before drain: %s",
-                    service,
-                    refusal,
-                )
-                return False, refusal
+            return False, refusal
         self._state.restart_draining.set()
         with self._lock:
             self._state.pending_restart = {

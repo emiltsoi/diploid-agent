@@ -162,6 +162,7 @@ class WakeQueue:
         reason: str,
         key_field: str,
         key: str,
+        carry_superseded: bool = False,
     ) -> tuple[list[WakeEvent], WakeEvent, bool]:
         """Atomically supersede matching dormant rows and CAS-create ``event``.
 
@@ -191,6 +192,22 @@ class WakeQueue:
                     and row.leased_until is None
                 ):
                     superseded.append(self._in_memory.pop(row_id))
+            if carry_superseded and superseded:
+                event.payload = sanitize_json_value(
+                    {
+                        **event.payload,
+                        "superseded": [
+                            {
+                                "wake_id": row.id,
+                                "restart_nonce": row.payload.get("restart_nonce"),
+                                "witness": row.payload.get("witness"),
+                                "created_at": row.created_at,
+                                "chat_id": row.chat_id,
+                            }
+                            for row in superseded
+                        ],
+                    }
+                )
             self._in_memory[event.id] = event
             return superseded, event, True
 
@@ -417,8 +434,16 @@ class WakeQueue:
         row = asdict(event)
         row["quarantined_at"] = now
         row["last_error"] = last_error
+        self._quarantine_path.parent.mkdir(parents=True, exist_ok=True)
         with open(self._quarantine_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(row, default=str) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        dir_fd = os.open(self._quarantine_path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
 
     def quarantined(self) -> list[dict]:
         """Read the dead-letter file. Returns [] when nothing quarantined."""

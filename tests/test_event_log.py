@@ -103,3 +103,37 @@ def test_malformed_lines_in_file_are_skipped(tmp_path: Path) -> None:
     )
     log = _log(tmp_path)
     assert log.next_seq("chat-1") == 4
+
+
+def test_append_durable_carries_seq_and_survives_fresh_reader(tmp_path: Path) -> None:
+    log = _log(tmp_path)
+    event = log.append_durable(
+        "chat-1",
+        "restart_continuation_report",
+        {"wake_id": "wake-1", "outcome": "cleared", "report": "visible"},
+    )
+
+    assert event["seq"] == 1
+    assert event["payload"]["event_seq"] == 1
+    fresh = _log(tmp_path)
+    out = fresh.since("chat-1", since=0)
+    assert out["events"][0]["kind"] == "restart_continuation_report"
+    assert out["events"][0]["payload"]["wake_id"] == "wake-1"
+    assert out["events"][0]["payload"]["report"] == "visible"
+
+
+def test_append_durable_failure_does_not_expose_ring_event(tmp_path: Path, monkeypatch) -> None:
+    log = _log(tmp_path)
+
+    def fail_fsync(_fd: int) -> None:
+        raise OSError("simulated fsync failure")
+
+    monkeypatch.setattr("diploid_agent.runtime.event_log.os.fsync", fail_fsync)
+    try:
+        log.append_durable("chat-1", "restart_continuation_report", {"wake_id": "wake-1"})
+    except OSError:
+        pass
+    else:  # pragma: no cover - assertion guard
+        raise AssertionError("durable append should raise")
+
+    assert log.since("chat-1", since=0)["events"] == []

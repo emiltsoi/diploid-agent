@@ -11,14 +11,18 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import subprocess
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
-from diploid_agent._compat import safe_dir_name
+from diploid_agent._compat import kill_process_tree, safe_dir_name, subprocess_session_kwargs
+from diploid_agent.acp_client.utils import _normalize_model, _resolve_agent_bin
 from diploid_agent.config import Config
 from diploid_agent.engine import TurnRequest
-from diploid_agent.models import ChatResult, WakeEvent
+from diploid_agent.models import WakeEvent
 from diploid_agent.runtime.continuation_journal import ContinuationJournal
 from diploid_agent.runtime.continuation_probes import CONTINUATION_PROBE_NAMES
 from diploid_agent.runtime.restart import (
@@ -31,6 +35,23 @@ logger = logging.getLogger(__name__)
 
 _MIN_LEASE_REMAINING_SECONDS = 30.0
 _PROBE_TIMEOUT_SECONDS = 5.0
+_MCP_TOTAL_PROBE_TIMEOUT_SECONDS = 20.0
+
+
+def continuation_child_start_args(model: str) -> list[str]:
+    """Argv for the structurally tool-less continuation formatter child."""
+    return ["acp", "--agent-type", "summarizer", "--model", _normalize_model(model)]
+
+
+def continuation_child_engine_config(engine_config):
+    """Dedicated child config: summarizer-only, ephemeral data home, no fallback."""
+    return engine_config.model_copy(
+        update={
+            "start_args": continuation_child_start_args(engine_config.model),
+            "acp_ephemeral_data_home": True,
+            "permission_mode": "normal",
+        }
+    )
 
 
 class ContinuationRunner:
@@ -100,14 +121,15 @@ class ContinuationRunner:
         probe_outcome = (
             "cleared" if all(result["ok"] for result in probes.values()) else "escalated"
         )
+        lease_remaining_before_child = self._lease_remaining(row, self._now())
         report_text, child_evidence = self._format_report_with_child(
-            row, probe_outcome, probes, lease_remaining
+            row, probe_outcome, probes, lease_remaining_before_child
         )
         outcome = probe_outcome if child_evidence["accepted"] else "escalated"
         if not child_evidence["accepted"]:
             report_text = self._render_report(row, outcome, probes)
             report_text += "\n- child_report: FAILED — " + child_evidence["detail"][:160]
-        delivery = self._deliver_report(row, report_text)
+        delivery = self._deliver_report(row, report_text, outcome=outcome)
         evidence = {
             "service": row.payload.get("service"),
             "witness": row.payload.get("witness"),
@@ -120,8 +142,14 @@ class ContinuationRunner:
                 "chars": len(report_text),
                 "outcome": outcome,
             },
-            "delivery": delivery,
+            "report_acceptance": delivery,
             "lease_remaining_seconds": lease_remaining,
+            "overlap_prevention": (
+                "single event-bus dispatch thread + harness instance lock + per-chat serialization"
+            ),
+            "execution_bounding": (
+                "serialized; child budget is recomputed after probes and does not claim strict lease proof"
+            ),
         }
         try:
             self._journal.append_terminal(
@@ -200,7 +228,7 @@ class ContinuationRunner:
             f"{row.payload.get('service')}: terminal outcome "
             f"{terminal.get('outcome')} is already recorded for {row.id}."
         )
-        self._deliver_report(row, text)
+        self._deliver_report(row, text, outcome="duplicate_visible")
         self._wake_queue.complete(row.id)
 
     def dead_letter(self, row: WakeEvent, *, last_error: str | None = None) -> bool:
@@ -235,7 +263,7 @@ class ContinuationRunner:
             f"- error: {(last_error or 'unknown')[:160]}\n"
             "- no automatic re-fire will be attempted"
         )
-        delivery = self._deliver_report(row, text)
+        delivery = self._deliver_report(row, text, outcome="dead_lettered")
         evidence = {
             "service": service,
             "witness": row.payload.get("witness"),
@@ -270,6 +298,13 @@ class ContinuationRunner:
                 continue
             if self._journal.terminal_outcome(wake_id) is not None:
                 counts["already_terminal"] += 1
+                continue
+            # Crash ambiguity is live-wins: a row present in both the live queue
+            # and the quarantine file is still owned by normal wake recovery,
+            # not dead-letter classification.
+            if self._wake_queue.get(wake_id) is not None:
+                counts.setdefault("live_ambiguous", 0)
+                counts["live_ambiguous"] += 1
                 continue
             try:
                 event = WakeEvent.from_dict(data)
@@ -380,39 +415,204 @@ class ContinuationRunner:
                     )
             time.sleep(0.2)
 
-    def _probe_mcp_tools_loaded(self, chat_id: str) -> tuple[bool, str, dict[str, Any]]:
-        """Validate the harness-rendered MCP surface for the continuation chat.
+    def _mcp_probe_cwd(self, chat_id: str) -> Path:
+        chat_dir_fn = getattr(self._runtime_api, "chat_dir", None)
+        if callable(chat_dir_fn):
+            return Path(chat_dir_fn(chat_id))
+        return Path(self._config.harness.sessions_root) / safe_dir_name(chat_id)
 
-        This is deliberately a harness-side configuration/loadability check: the
-        continuation fires before any model invocation, so it cannot honestly
-        inspect tools inside a child session that does not exist yet.
-        """
+    def _probe_one_mcp_server(
+        self,
+        server: dict[str, Any],
+        chat_id: str,
+        timeout: float,
+    ) -> dict[str, Any]:
+        """Handshake one rendered stdio MCP server and enumerate its tools."""
+        name = str(server.get("name") or "")
+        command = str(server.get("command") or "")
+        args = [str(arg) for arg in server.get("args") or []]
+        evidence: dict[str, Any] = {
+            "name": name,
+            "command": command,
+            "args_count": len(args),
+            "timeout_seconds": timeout,
+        }
+        if not name or not command:
+            evidence["error"] = "invalid MCP server definition"
+            return evidence
+
+        raw_env = server.get("env") or []
+        env_pairs: dict[str, str] = {}
+        if isinstance(raw_env, dict):
+            env_pairs = {str(k): str(v) for k, v in raw_env.items()}
+        else:
+            for entry in raw_env:
+                if isinstance(entry, str) and "=" in entry:
+                    key, value = entry.split("=", 1)
+                    env_pairs[key] = value
+        env = os.environ.copy()
+        env.update(env_pairs)
+        evidence["env_keys"] = sorted(env_pairs)
+
+        cwd = self._mcp_probe_cwd(chat_id)
+        evidence["cwd"] = str(cwd)
+        if not cwd.is_dir():
+            evidence["error"] = "chat cwd does not exist"
+            return evidence
+
+        requests = [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "diploid-continuation-probe", "version": "1"},
+                },
+            },
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        ]
+        wire = "".join(json.dumps(request) + "\n" for request in requests)
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                [command, *args],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                cwd=cwd,
+                env=env,
+                **subprocess_session_kwargs(),
+            )
+            try:
+                stdout, _stderr = proc.communicate(input=wire, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    kill_process_tree(proc.pid)
+                except Exception:  # noqa: BLE001
+                    proc.kill()
+                try:
+                    proc.communicate(timeout=1.0)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("MCP probe cleanup wait failed: %s", exc)
+                evidence["error"] = "MCP probe timed out"
+                return evidence
+        except Exception as exc:  # noqa: BLE001
+            evidence["error"] = f"MCP server spawn/probe failed: {exc}"
+            return evidence
+
+        evidence["exit_code"] = proc.returncode
+        responses: dict[int, dict[str, Any]] = {}
+        protocol_errors = 0
+        for line in stdout.splitlines():
+            if not line.strip():
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                protocol_errors += 1
+                continue
+            if isinstance(msg, dict) and isinstance(msg.get("id"), int):
+                responses[msg["id"]] = msg
+        evidence["protocol_errors"] = protocol_errors
+        if protocol_errors:
+            evidence["error"] = "MCP server wrote non-JSON output on stdout"
+            return evidence
+        initialize = responses.get(1)
+        tools_response = responses.get(2)
+        if initialize is None or "result" not in initialize:
+            evidence["error"] = "MCP initialize handshake failed"
+            return evidence
+        if tools_response is None or "result" not in tools_response:
+            evidence["error"] = "MCP tools/list failed"
+            return evidence
+        tools = tools_response.get("result", {}).get("tools")
+        if not isinstance(tools, list):
+            evidence["error"] = "MCP tools/list result is malformed"
+            return evidence
+        tool_names = [str(tool.get("name")) for tool in tools if isinstance(tool, dict)]
+        evidence["server_info"] = initialize.get("result", {}).get("serverInfo")
+        evidence["tool_count"] = len(tool_names)
+        evidence["tools"] = tool_names[:20]
+        evidence["tools_truncated"] = len(tool_names) > 20
+        if proc.returncode != 0:
+            evidence["error"] = "MCP server exited nonzero after probe"
+        return evidence
+
+    def _probe_mcp_tools_loaded(self, chat_id: str) -> tuple[bool, str, dict[str, Any]]:
+        """Handshake rendered MCP servers and enumerate their tools."""
         manager = getattr(self._runtime_api, "mcp", None)
         if manager is None:
             return False, "MCP manager unavailable", {"chat_id": chat_id}
         servers = manager.enabled_servers(chat_id)
-        names = [str(server.get("name") or "") for server in servers]
-        invalid = [
-            server.get("name") or "<unnamed>"
-            for server in servers
-            if not server.get("name") or not server.get("command")
-        ]
-        ok = not invalid
+        deadline = time.monotonic() + _MCP_TOTAL_PROBE_TIMEOUT_SECONDS
+        results: list[dict[str, Any]] = []
+        failures: list[str] = []
+        for server in servers:
+            remaining = deadline - time.monotonic()
+            name = str(server.get("name") or "<unnamed>")
+            if remaining <= 0:
+                results.append({"name": name, "error": "total MCP probe deadline exhausted"})
+                failures.append(name)
+                continue
+            result = self._probe_one_mcp_server(
+                server,
+                chat_id,
+                timeout=min(_PROBE_TIMEOUT_SECONDS, remaining),
+            )
+            results.append(result)
+            if result.get("error"):
+                failures.append(name)
+        ok = not failures
         detail = (
-            f"{len(names)} MCP server definition(s) render"
+            f"{len(servers)} MCP server(s) handshook and enumerated tools"
             if ok
-            else "invalid MCP server definition(s): " + ", ".join(str(x) for x in invalid)
+            else "MCP probe failed for: " + ", ".join(failures)
         )
         return (
             ok,
             detail,
             {
                 "chat_id": chat_id,
-                "rendered_servers": names,
-                "invalid_servers": invalid,
-                "semantics": "harness-rendered MCP surface",
+                "server_count": len(servers),
+                "servers": results,
+                "semantics": "stdio MCP initialize + tools/list",
+                "total_timeout_seconds": _MCP_TOTAL_PROBE_TIMEOUT_SECONDS,
             },
         )
+
+    def _child_binary_evidence(self) -> dict[str, Any]:
+        """Resolved configured binary and version evidence for the child."""
+        cached = getattr(self, "_child_binary_evidence_cache", None)
+        if cached is not None:
+            return dict(cached)
+        raw_bin = getattr(self._config.engine, "bin", None)
+        evidence: dict[str, Any] = {
+            "configured_binary": str(raw_bin) if raw_bin else None,
+            "resolved_binary_path": None,
+            "binary_version": None,
+        }
+        if raw_bin:
+            try:
+                resolved = _resolve_agent_bin(raw_bin).resolve()
+                evidence["resolved_binary_path"] = str(resolved)
+                proc = subprocess.run(
+                    [str(resolved), "--version"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                )
+                version_text = (proc.stdout or proc.stderr).strip().splitlines()
+                evidence["binary_version"] = version_text[0] if version_text else None
+                evidence["binary_version_exit_code"] = proc.returncode
+            except Exception as exc:  # noqa: BLE001 — evidence, not a hidden fallback
+                evidence["binary_version_error"] = str(exc)
+        self._child_binary_evidence_cache = dict(evidence)
+        return evidence
 
     def _format_report_with_child(
         self,
@@ -421,13 +621,12 @@ class ContinuationRunner:
         probes: dict[str, dict[str, Any]],
         lease_remaining: float | None,
     ) -> tuple[str, dict[str, Any]]:
-        """Format the bounded report in a fresh constrained child session.
+        """Format the bounded report in a fresh structurally tool-less child.
 
-        The child receives only machine-readable probe evidence. Its MCP surface
-        is the explicitly enumerated empty list; it therefore has no restart,
-        wake, memory, or mesh authority. Its output is validated mechanically and
-        can never change the outcome except that malformed output forces
-        escalation, as required by the design.
+        Containment comes from the dedicated ``--agent-type summarizer`` ACP
+        process (an agent type with no tools) plus an explicitly empty MCP
+        surface. The prompt is only formatting instructions; it is not a
+        containment boundary. Output validation remains mechanical.
         """
         fallback = self._render_report(row, outcome, probes)
         probe_json = json.dumps({"outcome": outcome, "probes": probes}, sort_keys=True)
@@ -442,24 +641,63 @@ class ContinuationRunner:
             "Format one restart-continuation operator report. Return only the report text.\n"
             "Rules: maximum 1200 characters; first line must be exactly the requested heading "
             "plus service and outcome; include every probe name and whether it passed; do not "
-            "use tools; do not restart anything; do not create wakes; do not add advice beyond "
-            "the evidence.\n"
+            "add advice beyond the evidence.\n"
             f"Required heading: {heading} {row.payload.get('service')}: {outcome}\n"
             f"Machine-readable evidence: {probe_json}"
         )
-        cwd = self._config.harness.sessions_root / "_restart_continuation" / safe_dir_name(row.id)
-        lease_budget = lease_remaining if lease_remaining is not None else 300.0
-        soft_timeout = min(60.0, max(5.0, lease_budget - 10.0))
+        cwd = (
+            Path(self._config.harness.sessions_root)
+            / "_restart_continuation"
+            / safe_dir_name(row.id)
+        )
+        if lease_remaining is None:
+            hard_timeout = 65.0
+        else:
+            # Leave a small post-child reserve for validation/report/journal work.
+            hard_timeout = min(65.0, max(0.0, lease_remaining - 5.0))
+        soft_timeout = max(1.0, hard_timeout - 5.0)
+        binary_evidence = self._child_binary_evidence()
         evidence: dict[str, Any] = {
             "mode": "constrained-child",
+            "agent_type": "summarizer",
             "mcp_servers": [],
             "cwd": str(cwd),
             "soft_timeout": soft_timeout,
+            "timeout": hard_timeout,
+            "xdg_data_home": "isolated_ephemeral_child_home",
             "accepted": False,
+            **binary_evidence,
         }
+        if hard_timeout < 10.0:
+            evidence["detail"] = (
+                "insufficient remaining execution budget for child formatting after probes"
+            )
+            return fallback, evidence
+
         engine = None
         try:
+            cwd.mkdir(parents=True, exist_ok=True)
+            evidence["cwd_created"] = True
             engine = self._child_engine_factory()
+            client = getattr(engine, "_client", None)
+            if client is None:
+                raise RuntimeError("continuation child engine construction is not inspectable")
+            start_args = list(getattr(client, "start_args", []) or [])
+            evidence["start_args"] = start_args
+            evidence["process_argv"] = [
+                str(getattr(client, "agent_bin", "")),
+                *start_args,
+            ]
+            evidence["ephemeral_data_home"] = bool(
+                getattr(client, "acp_ephemeral_data_home", False)
+            )
+            expected_args = continuation_child_start_args(self._config.engine.model)
+            if start_args != expected_args:
+                raise RuntimeError(
+                    "continuation child is not the dedicated summarizer configuration"
+                )
+            if not evidence["ephemeral_data_home"]:
+                raise RuntimeError("continuation child data home is not ephemeral")
             result = engine.prompt(
                 TurnRequest(
                     prompt=prompt,
@@ -467,7 +705,7 @@ class ContinuationRunner:
                     model=self._config.engine.model,
                     mcp_servers=[],
                     soft_timeout=soft_timeout,
-                    timeout=soft_timeout + 15.0,
+                    timeout=hard_timeout,
                     chat_id=row.chat_id,
                     background=True,
                 )
@@ -551,16 +789,22 @@ class ContinuationRunner:
             lines.append(f"nonce: {nonce}")
         return "\n".join(lines)
 
-    def _deliver_report(self, row: WakeEvent, text: str) -> dict[str, Any]:
-        result = ChatResult(reply=text, transient=True)
-        self._outbox._log_result_event(row.chat_id, result)
-        self._outbox._deliver_chat_result(row.chat_id, result)
-        return {
-            "chat_id": row.chat_id,
-            "event_logged": True,
-            "outbox_delivery_enabled": bool(self._outbox._outbox_delivery_enabled),
-            "delivered_at": self._now(),
-        }
+    def _deliver_report(
+        self,
+        row: WakeEvent,
+        text: str,
+        *,
+        outcome: str,
+    ) -> dict[str, Any]:
+        """Durably accept the report into the operator path, then best-effort deliver."""
+        return self._outbox.accept_restart_continuation_report(
+            row.chat_id,
+            text,
+            wake_id=row.id,
+            service=row.payload.get("service"),
+            outcome=outcome,
+            report_shape=CONTINUATION_REPORT_SHAPE,
+        )
 
     def _record_runner_incident(self, row: WakeEvent, action: str, error: str) -> None:
         if self._incidents is None:

@@ -99,6 +99,7 @@ class AcpEngine(AgentEngine):
             acp_resume_max_retries=config.acp_resume_max_retries,
             acp_resume_retry_base_seconds=config.acp_resume_retry_base_seconds,
             acp_resume_retry_max_seconds=config.acp_resume_retry_max_seconds,
+            acp_ephemeral_data_home=getattr(config, "acp_ephemeral_data_home", False),
             agent_bin=config.bin,
             start_args=start_args,
             api_key=api_key,
