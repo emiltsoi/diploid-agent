@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import time
 from pathlib import Path
@@ -462,6 +463,35 @@ def test_child_formats_with_explicit_empty_mcp_surface(tmp_path: Path, monkeypat
     assert evidence["accepted"] is True
     assert evidence["mcp_servers"] == []
     assert "health_endpoint" in outbox.delivered[0][1]
+
+
+def test_child_prompt_preserves_probe_names_with_verbose_evidence(
+    tmp_path: Path, monkeypatch
+) -> None:
+    child = _ChildEngine()
+    runner, _queue, journal, _outbox, _incidents = _runner(tmp_path, child_engine=child)
+    monkeypatch.setattr("httpx.get", lambda *a, **k: _Response())
+    monkeypatch.setattr(
+        runner,
+        "_probe_mcp_tools_loaded",
+        lambda chat_id: (True, "verbose MCP evidence", {"padding": "x" * 10000}),
+    )
+    row = _row()
+
+    runner.run(row)
+
+    assert child.requests
+    prompt = child.requests[0].prompt
+    for name in ("health_endpoint", "service_active", "mcp_tools_loaded"):
+        assert name in prompt
+    manifest_text = prompt.split("Machine-readable evidence: ", 1)[1]
+    manifest = json.loads(manifest_text)
+    assert set(manifest["probes"]) == {"health_endpoint", "service_active", "mcp_tools_loaded"}
+    assert all(result["ok"] is True for result in manifest["probes"].values())
+    terminal = journal.terminal_outcome(row.id)
+    assert terminal is not None
+    assert terminal["outcome"] == "cleared"
+    assert terminal["evidence"]["child_report"]["accepted"] is True
 
 
 def test_missing_child_report_output_escalates_and_falls_back(tmp_path: Path, monkeypatch) -> None:

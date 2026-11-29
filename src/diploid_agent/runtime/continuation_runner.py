@@ -629,9 +629,16 @@ class ContinuationRunner:
         containment boundary. Output validation remains mechanical.
         """
         fallback = self._render_report(row, outcome, probes)
-        probe_json = json.dumps({"outcome": outcome, "probes": probes}, sort_keys=True)
+        compact_probes = {}
+        for name, result in probes.items():
+            detail = str(result["detail"])
+            if len(detail) > 240:
+                detail = detail[:237] + "..."
+            compact_probes[name] = {"ok": result["ok"], "detail": detail}
+        probe_json = json.dumps({"outcome": outcome, "probes": compact_probes}, sort_keys=True)
         if len(probe_json) > 5000:
             probe_json = probe_json[:4997] + "..."
+        required_probe_names = ", ".join(sorted(probes))
         heading = (
             "[restart-continuation escalation]"
             if outcome == "escalated"
@@ -643,6 +650,7 @@ class ContinuationRunner:
             "plus service and outcome; include every probe name and whether it passed; do not "
             "add advice beyond the evidence.\n"
             f"Required heading: {heading} {row.payload.get('service')}: {outcome}\n"
+            f"Required probe names: {required_probe_names}\n"
             f"Machine-readable evidence: {probe_json}"
         )
         cwd = (
