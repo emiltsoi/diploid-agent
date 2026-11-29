@@ -613,8 +613,11 @@ def test_expiry_while_deferred_behind_user_turn_closes_without_execution(
     assert outbox.delivered == []
 
 
-def test_production_child_engine_config_is_dedicated_summarizer() -> None:
-    config = EngineConfig(bin="/bin/echo", model="swe-1-7", acp_ephemeral_data_home=False)
+def test_production_child_engine_config_is_dedicated_summarizer(tmp_path: Path) -> None:
+    agent_bin = tmp_path / "agent-bin"
+    agent_bin.write_text("#!/bin/sh\n")
+    agent_bin.chmod(0o755)
+    config = EngineConfig(bin=str(agent_bin), model="swe-1-7", acp_ephemeral_data_home=False)
     child_config = continuation_child_engine_config(config)
 
     engine = build_engine(child_config, api_key="test-key")
@@ -628,7 +631,7 @@ def test_production_child_engine_config_is_dedicated_summarizer() -> None:
             "swe-1-7",
         ]
         assert client.acp_ephemeral_data_home is True
-        assert str(client.agent_bin).endswith("/bin/echo")
+        assert client.agent_bin == agent_bin.resolve()
     finally:
         engine.close()
 
