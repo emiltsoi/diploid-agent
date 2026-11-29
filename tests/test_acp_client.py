@@ -356,6 +356,20 @@ def test_acp_error_classifier_detects_invalid_model_value() -> None:
     assert isinstance(exc, AcpModelError)
 
 
+def test_acp_error_classifier_detects_summarizer_model_options_unavailable() -> None:
+    """A fixed-model agent type rejecting model steering is still AcpModelError.
+
+    Observed on `devin acp --agent-type summarizer` 3000.11.x: model is fixed
+    by start argv and the session exposes no mutable model options."""
+    error = {
+        "code": -32602,
+        "message": "Invalid params",
+        "data": "Model options are not available",
+    }
+    exc = _acp_error_from_response("session/set_config_option", error)
+    assert isinstance(exc, AcpModelError)
+
+
 def test_apply_session_config_tolerates_model_rejection(monkeypatch) -> None:
     """A model the child can't express must not brick session start.
 
