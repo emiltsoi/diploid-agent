@@ -190,11 +190,40 @@ curl -X POST http://127.0.0.1:4003/graceful-restart \
   -d '{"chat_id": "test-1"}'
 ```
 
-This is an operator door: it bypasses the agent-restart gate. Agent-initiated
+This is an operator door: it bypasses the agent-restart gate, but it still
+passes through the restart-continuation evidence boundary. Agent-initiated
 restarts (control socket, `harness_restart` MCP tool) go through
 `RuntimeRestart._on_service_restart`, which enforces the authorship
 `restart_enabled` toggle, a required reason, and
 `harness.restart_allowed_units`. See `docs/security.md`.
+
+Optional continuation fields may be supplied at the top level. Structured
+intent contains a non-empty closed set of probe names:
+
+```bash
+curl -X POST http://127.0.0.1:4003/graceful-restart \
+  -H "Content-Type: application/json" \
+  -d '{
+    "chat_id": "test-1",
+    "service": "diploid-agent.service",
+    "reason": "user-requested",
+    "intent": {"probes": ["health_endpoint", "service_active"]}
+  }'
+```
+
+Valid probe names are `health_endpoint`, `service_active`, and
+`mcp_tools_loaded`. To restart without continuation, supply
+`"no_continuation": true` instead; `intent` and `no_continuation` are mutually
+exclusive. The harness assigns provenance, nonce, and expiry — callers cannot
+supply them. Continuation intent is currently limited to the harness's own
+service unit; explicit intent for another unit refuses before the drain.
+
+When a legacy operator call omits both fields, the restart is still allowed as
+an operator action, but the harness records `legacy_absent_normalized`
+no-continuation evidence rather than treating the omission as an explicit
+caller decision. Agent-door omission is different: it uses
+`harness.restart_continuation_default_probes` when configured and otherwise
+refuses before the drain starts.
 
 Response:
 

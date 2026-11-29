@@ -100,7 +100,8 @@ tool calls including shell execution. This would let the agent run
   `harness.restart_allowed_units` (empty = the persona's own `<name>.service`).
   Rejections and accepted restarts are incident-recorded, and accepted restarts
   enqueue an operator notice to `harness.mesh.fallback_chat_id`. Operator doors —
-  `POST /graceful-restart` and Telegram `/graceful_restart` — bypass the gate.
+  `POST /graceful-restart` and Telegram `/graceful_restart` — bypass the agent
+  gate, but they do not bypass continuation evidence normalization.
   `restart_allowed_units` deliberately does not load from
   `sessions-*/runtime-overrides.yaml` — the policy boundary is not mutable
   through the channel it governs (only the fixed override sections `task`,
@@ -115,6 +116,19 @@ tool calls including shell execution. This would let the agent run
   stable path adopt the owner's token via a module-local registry, so a second
   same-pid client's children keep working. `control_ping` probes stay
   token-free — they only ever return pid/service.
+- Restart continuation is written before the drain commit point. Structured
+  intent may name only the closed probe set (`health_endpoint`,
+  `service_active`, `mcp_tools_loaded`); provenance, nonce, and expiry are
+  harness-assigned, and caller-supplied provenance is refusal evidence. Legacy
+  operator omission is recorded as `legacy_absent_normalized`; agent-door
+  omission uses the configured default probe policy or refuses. Explicit
+  continuation intent for a non-self unit refuses before drain.
+- The continuation report-formatting child is structurally constrained as a
+  dedicated `devin acp --agent-type summarizer` process with no tool surface,
+  an empty MCP list, an isolated ephemeral XDG data/cache home, and a created
+  per-run working directory. Construction or output-validation failure is
+  escalation evidence rather than silent fallback to a normal tool-capable
+  child.
 - Task-spawned ACP children (subagents, cron phantoms) get no restart channel at
   all: `TaskEngine._run_acp` builds their engine with `service_name=None`,
   so their `DIPLOID_CONTROL_SOCKET` points at an unbound dead-end path.

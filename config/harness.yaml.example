@@ -72,6 +72,12 @@ harness:
   # Operator doors (POST /graceful-restart, Telegram /graceful-restart)
   # bypass this entirely.
   restart_allowed_units: []
+  # Restart-continuation policy. Expiry is always harness-assigned. The
+  # optional default probe list is used only for agent-door restarts that omit
+  # structured continuation intent; empty means omission refuses. Valid probe
+  # names: health_endpoint, service_active, mcp_tools_loaded.
+  restart_continuation_expiry_seconds: 7200
+  restart_continuation_default_probes: []
   plan:
     root: plans
     store_filename: plans.jsonl

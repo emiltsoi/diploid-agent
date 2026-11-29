@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.6.16 — 2026-11-29
+
+### Added
+
+- **Restart-continuation contract** for graceful service restarts:
+  continuation-capable doors can carry either structured `intent.probes` or
+  explicit `no_continuation`. The harness assigns provenance, nonce, and
+  expiry; writes a dormant continuation wake before the restart drain commit
+  point; reconciles it on boot; executes deterministic probes under harness
+  ownership; serializes the runner per chat; writes terminal outcome evidence;
+  and only then completes the wake.
+- **Closed-set continuation probes**: `health_endpoint`, `service_active`,
+  and `mcp_tools_loaded`. The MCP probe performs a bounded stdio
+  `initialize`/`tools/list` handshake with rendered launch semantics rather
+  than merely checking configuration.
+- **Durable operator-report acceptance**: continuation reports are appended
+  as machine-distinguishable `restart_continuation_report` chat events with
+  write/flush/fsync completed before best-effort outbox or notifier delivery.
+- **Structurally constrained report-formatting child**: continuation report
+  formatting uses a dedicated `devin acp --agent-type summarizer` child with
+  an empty MCP surface and isolated ephemeral XDG data/cache homes. Invalid
+  construction, malformed output, or missing output escalates instead of
+  silently substituting a normal tool-capable child.
+
+### Changed
+
+- Legacy operator restart calls that omit continuation metadata are recorded
+  as `legacy_absent_normalized` no-continuation evidence. Agent-door omission
+  uses `harness.restart_continuation_default_probes` when configured and
+  otherwise refuses before the drain starts.
+- Continuation intent is self-service only in this release: explicit intent
+  for a non-self service refuses before drain as outside the current scope; legacy cross-service restarts without continuation may still proceed
+  with honest legacy evidence.
+- Caller-supplied continuation provenance is forbidden and recorded as
+  schema/forgery refusal evidence.
+
+### Fixed
+
+- Continuation wake supersession, quarantine, and terminal-outcome evidence
+  now carry fsync and recovery linkage so crash ambiguity is explicit rather
+  than silently overwritten.
+
 ## 0.6.15 — 2026-10-23
 
 ### Added
