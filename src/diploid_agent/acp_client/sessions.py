@@ -705,6 +705,7 @@ class AcpSessionOps:
         on_chunk: Callable[[str], None] | None = None,
         on_update: Callable[[dict[str, Any]], None] | None = None,
         capture_output: bool = True,
+        on_wire_written: Callable[[], None] | None = None,
     ) -> AcpPromptResult:
         """Send `session/prompt` and return the streamed reply."""
         client = self._client
@@ -761,6 +762,7 @@ class AcpSessionOps:
                     },
                 },
                 timeout=client._control_timeout,
+                on_wire_written=on_wire_written,
             )
 
             if soft_timeout is not None and soft_timeout > 0:
@@ -890,15 +892,18 @@ class AcpSessionOps:
         if loop is None:
             raise RuntimeError("ACP transport loop is not running")
         with self._state._lock:
-            baseline_sequence = self._state._compaction_sequence
             transport_generation = self._state.generation
             waiter = _CompactionWaiter(
                 session_id=session_id,
-                baseline_sequence=baseline_sequence,
                 transport_generation=transport_generation,
                 future=loop.create_future(),
             )
             self._state._compaction_waiters.setdefault(session_id, []).append(waiter)
+
+        def mark_wire_written() -> None:
+            with self._state._lock:
+                if waiter.invocation_sequence is None:
+                    waiter.invocation_sequence = self._state._compaction_sequence
 
         try:
             invocation = await self._client._prompt(
@@ -906,12 +911,16 @@ class AcpSessionOps:
                 "/compact",
                 timeout=timeout,
                 capture_output=False,
+                on_wire_written=mark_wire_written,
             )
 
             outcome: str
             error: str | None = None
             terminal_status: str | None = None
-            if self._state.generation != transport_generation:
+            if waiter.invocation_sequence is None:
+                outcome = "evidence_degraded"
+                error = "compaction invocation wire boundary was not observed"
+            elif self._state.generation != transport_generation:
                 outcome = "evidence_degraded"
                 error = "ACP transport generation changed while waiting for compaction evidence"
             else:
@@ -941,7 +950,8 @@ class AcpSessionOps:
                 events = [
                     event
                     for event in self._state._compaction_events.get(session_id, ())
-                    if event.sequence > baseline_sequence
+                    if waiter.invocation_sequence is not None
+                    and event.sequence > waiter.invocation_sequence
                 ]
             return AcpCompactionResult(
                 session_id=session_id,

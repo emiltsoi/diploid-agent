@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import logging
 import os
 import sys
 import threading
@@ -34,6 +35,7 @@ import sys
 
 BIG_LINE = int(os.environ.get("FAKE_ACP_BIG_LINE", "0"))
 GARBAGE = os.environ.get("FAKE_ACP_GARBAGE", "0") == "1"
+COMPACTION_GARBAGE = os.environ.get("FAKE_ACP_COMPACTION_GARBAGE", "0") == "1"
 UPDATES = int(os.environ.get("FAKE_ACP_UPDATES", "0"))
 HANG_METHODS = set(
     m for m in os.environ.get("FAKE_ACP_HANG_METHODS", "").split(",") if m
@@ -72,7 +74,13 @@ for raw in sys.stdin.buffer:
                "result": {"sessionId": "s-1", "configOptions": []}})
     elif method == "session/prompt":
         sid = msg.get("params", {}).get("sessionId", "s-1")
-        if GARBAGE:
+        if COMPACTION_GARBAGE:
+            _send_raw(
+                b"\x80\x81\x82 not valid json \"_cognition.ai/compaction\" "
+                + b"x" * 1000
+                + b" \xff"
+            )
+        elif GARBAGE:
             _send_raw(b"\x80\x81\x82 not valid utf-8 or json \xff")
         for i in range(UPDATES):
             _send({"jsonrpc": "2.0", "method": "session/update", "params": {
@@ -189,6 +197,25 @@ def test_malformed_line_is_skipped(fake_acp: Path, monkeypatch: pytest.MonkeyPat
         assert result.reply == "ok"
         assert result.stop_reason == "end_turn"
         assert client.health()
+    finally:
+        client.close()
+
+
+def test_malformed_compaction_line_is_skipped_without_byte_length(
+    fake_acp: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Malformed summary-bearing notifications must not leak even exact size."""
+    monkeypatch.setenv("FAKE_ACP_COMPACTION_GARBAGE", "1")
+    client = _make_client(fake_acp)
+    try:
+        with caplog.at_level(logging.WARNING, logger="diploid_agent.acp_client.transport"):
+            result = client.send_message("s-1", "hi")
+        assert result.reply == "ok"
+        messages = [record.getMessage() for record in caplog.records]
+        assert "ACP reader skipping malformed compaction notification" in messages
+        assert not any("compaction notification" in m and "bytes" in m for m in messages)
     finally:
         client.close()
 

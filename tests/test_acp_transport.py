@@ -99,6 +99,33 @@ def test_healthy_when_not_initialized() -> None:
     assert transport.healthy() is False
 
 
+async def test_send_marks_wire_written_after_write_before_drain() -> None:
+    events: list[str] = []
+
+    class Stdin:
+        def write(self, data: bytes) -> None:
+            events.append("write")
+
+        async def drain(self) -> None:
+            events.append("drain")
+
+    class Proc:
+        def __init__(self) -> None:
+            self.stdin = Stdin()
+            self.returncode = None
+
+    transport = _make_transport()
+    transport._proc = Proc()
+
+    await transport._send(
+        {"jsonrpc": "2.0", "id": 1, "method": "session/prompt", "params": {}},
+        timeout=1.0,
+        on_wire_written=lambda: events.append("callback"),
+    )
+
+    assert events == ["write", "callback", "drain"]
+
+
 def test_healthy_with_running_transport() -> None:
     transport = _make_transport()
     transport._initialized = True

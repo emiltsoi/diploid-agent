@@ -18,6 +18,12 @@ def _client() -> AcpClient:
     return AcpClient(agent_bin="/bin/true", api_key="test-key")
 
 
+def _mark_wire_written(kwargs: dict[str, Any]) -> None:
+    callback = kwargs.get("on_wire_written")
+    if callback is not None:
+        callback()
+
+
 def test_compaction_wire_log_is_redacted_before_preview_truncation() -> None:
     secret = "private summary body " * 30
     line = (
@@ -33,7 +39,8 @@ def test_compaction_wire_log_is_redacted_before_preview_truncation() -> None:
 
     preview = _acp_recv_log_preview(line)
 
-    assert "redacted _cognition.ai/compaction" in preview
+    assert preview == "<redacted _cognition.ai/compaction notification>"
+    assert str(len(line)) not in preview
     assert secret[:20] not in preview
     assert "summary" not in preview
 
@@ -82,6 +89,7 @@ async def test_compact_session_invokes_literal_compact_and_classifies_completed(
 
     async def fake_prompt(session_id: str, text: str, **kwargs: Any) -> AcpPromptResult:
         invoked.append(text)
+        _mark_wire_written(kwargs)
         client._record_compaction_notification({"sessionId": session_id, "status": "started"})
         client._record_compaction_notification(
             {
@@ -108,6 +116,7 @@ async def test_compact_session_timeout_is_unevaluable(monkeypatch: pytest.Monkey
     client._state._loop = asyncio.get_running_loop()
 
     async def fake_prompt(session_id: str, text: str, **kwargs: Any) -> AcpPromptResult:
+        _mark_wire_written(kwargs)
         return AcpPromptResult(reply="", session_id=session_id, stop_reason="end_turn")
 
     monkeypatch.setattr(client, "_prompt", fake_prompt)
@@ -119,6 +128,24 @@ async def test_compact_session_timeout_is_unevaluable(monkeypatch: pytest.Monkey
     assert result.error is not None
 
 
+async def test_compact_session_missing_wire_boundary_degrades_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _client()
+    client._state._loop = asyncio.get_running_loop()
+
+    async def fake_prompt(session_id: str, text: str, **kwargs: Any) -> AcpPromptResult:
+        return AcpPromptResult(reply="", session_id=session_id, stop_reason="end_turn")
+
+    monkeypatch.setattr(client, "_prompt", fake_prompt)
+
+    result = await client._sessions._compact_session("s-1", timeout=1.0, wait_timeout=0.01)
+
+    assert result.outcome == "evidence_degraded"
+    assert result.error is not None
+    assert "wire boundary" in result.error
+
+
 async def test_compact_session_ignores_other_session_events(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -126,6 +153,7 @@ async def test_compact_session_ignores_other_session_events(
     client._state._loop = asyncio.get_running_loop()
 
     async def fake_prompt(session_id: str, text: str, **kwargs: Any) -> AcpPromptResult:
+        _mark_wire_written(kwargs)
         client._record_compaction_notification({"sessionId": "s-2", "status": "completed"})
         return AcpPromptResult(reply="", session_id=session_id, stop_reason="end_turn")
 
@@ -144,6 +172,7 @@ async def test_compact_session_classifies_failed_with_overlap_as_possible_preemp
     client._state._loop = asyncio.get_running_loop()
 
     async def fake_prompt(session_id: str, text: str, **kwargs: Any) -> AcpPromptResult:
+        _mark_wire_written(kwargs)
         waiter = client._state._compaction_waiters[session_id][0]
         waiter.overlapping_prompt = True
         client._record_compaction_notification({"sessionId": session_id, "status": "failed"})
@@ -164,12 +193,18 @@ async def test_compact_session_sends_literal_compact_as_ordinary_session_prompt(
     client._state._loop = asyncio.get_running_loop()
     sent: list[dict[str, Any]] = []
 
-    async def fake_send(msg: dict[str, Any], timeout: float | None = None) -> None:
+    async def fake_send(
+        msg: dict[str, Any],
+        timeout: float | None = None,
+        on_wire_written: Any = None,
+    ) -> None:
         sent.append(msg)
+        if on_wire_written is not None:
+            on_wire_written()
+        client._record_compaction_notification({"sessionId": "s-1", "status": "completed"})
         client._state._pending[msg["id"]].set_result(
             {"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "end_turn"}}
         )
-        client._record_compaction_notification({"sessionId": "s-1", "status": "completed"})
 
     monkeypatch.setattr(client._transport, "_send", fake_send)
 
@@ -186,6 +221,58 @@ async def test_compact_session_sends_literal_compact_as_ordinary_session_prompt(
     assert result.outcome == "completed"
 
 
+async def test_compact_session_ignores_terminal_event_before_wire_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _client()
+    client._state._loop = asyncio.get_running_loop()
+
+    async def fake_send(
+        msg: dict[str, Any],
+        timeout: float | None = None,
+        on_wire_written: Any = None,
+    ) -> None:
+        client._record_compaction_notification({"sessionId": "s-1", "status": "completed"})
+        if on_wire_written is not None:
+            on_wire_written()
+        client._state._pending[msg["id"]].set_result(
+            {"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "end_turn"}}
+        )
+
+    monkeypatch.setattr(client._transport, "_send", fake_send)
+
+    result = await client._sessions._compact_session("s-1", timeout=1.0, wait_timeout=0.01)
+
+    assert result.outcome == "timeout_unevaluable"
+    assert result.events == []
+
+
+async def test_compact_session_accepts_fast_terminal_event_after_wire_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _client()
+    client._state._loop = asyncio.get_running_loop()
+
+    async def fake_send(
+        msg: dict[str, Any],
+        timeout: float | None = None,
+        on_wire_written: Any = None,
+    ) -> None:
+        if on_wire_written is not None:
+            on_wire_written()
+        client._record_compaction_notification({"sessionId": "s-1", "status": "completed"})
+        client._state._pending[msg["id"]].set_result(
+            {"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "end_turn"}}
+        )
+
+    monkeypatch.setattr(client._transport, "_send", fake_send)
+
+    result = await client._sessions._compact_session("s-1", timeout=1.0, wait_timeout=0.5)
+
+    assert result.outcome == "completed"
+    assert [event.status for event in result.events] == ["completed"]
+
+
 async def test_compact_session_wire_failure_alone_is_failed_or_canceled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -193,6 +280,7 @@ async def test_compact_session_wire_failure_alone_is_failed_or_canceled(
     client._state._loop = asyncio.get_running_loop()
 
     async def fake_prompt(session_id: str, text: str, **kwargs: Any) -> AcpPromptResult:
+        _mark_wire_written(kwargs)
         client._record_compaction_notification({"sessionId": session_id, "status": "failed"})
         return AcpPromptResult(reply="", session_id=session_id, stop_reason="end_turn")
 
@@ -211,6 +299,7 @@ async def test_compact_session_transport_generation_change_degrades_evidence(
     client._state._loop = asyncio.get_running_loop()
 
     async def fake_prompt(session_id: str, text: str, **kwargs: Any) -> AcpPromptResult:
+        _mark_wire_written(kwargs)
         client._state.generation += 1
         return AcpPromptResult(reply="", session_id=session_id, stop_reason="end_turn")
 

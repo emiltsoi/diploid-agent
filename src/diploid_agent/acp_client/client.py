@@ -750,7 +750,11 @@ class AcpClient:
             for waiter in waiters:
                 if waiter.transport_generation != event.transport_generation:
                     continue
-                if event.sequence > waiter.baseline_sequence and not waiter.future.done():
+                if (
+                    waiter.invocation_sequence is not None
+                    and event.sequence > waiter.invocation_sequence
+                    and not waiter.future.done()
+                ):
                     waiter.future.set_result(event)
 
     # ---------------------------------------------------------------- session helpers
@@ -937,6 +941,7 @@ class AcpClient:
         on_chunk: Callable[[str], None] | None = None,
         on_update: Callable[[dict[str, Any]], None] | None = None,
         capture_output: bool = True,
+        on_wire_written: Callable[[], None] | None = None,
     ) -> AcpPromptResult:
         """Send `session/prompt` and return the streamed reply."""
         return await self._sessions._prompt(
@@ -947,6 +952,7 @@ class AcpClient:
             on_chunk=on_chunk,
             on_update=on_update,
             capture_output=capture_output,
+            on_wire_written=on_wire_written,
         )
 
     async def _compact_session(

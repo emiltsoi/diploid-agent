@@ -45,7 +45,7 @@ _COMPACTION_NOTIFICATION_METHOD = "_cognition.ai/compaction"
 def _acp_recv_log_preview(line: bytes) -> str:
     """Return a wire-log preview that cannot leak compaction summary bodies."""
     if _COMPACTION_NOTIFICATION_METHOD.encode() in line:
-        return f"<redacted {_COMPACTION_NOTIFICATION_METHOD} notification ({len(line)} bytes)>"
+        return f"<redacted {_COMPACTION_NOTIFICATION_METHOD} notification>"
     return line.decode("utf-8", "replace").strip()[:200]
 
 
@@ -626,7 +626,10 @@ class AcpTransport:
                 # a non-UTF-8 line raises UnicodeDecodeError.
                 msg = json.loads(line)
             except (json.JSONDecodeError, UnicodeDecodeError):
-                logger.warning("ACP reader skipping malformed line (%d bytes)", len(line))
+                if _COMPACTION_NOTIFICATION_METHOD.encode() in line:
+                    logger.warning("ACP reader skipping malformed compaction notification")
+                else:
+                    logger.warning("ACP reader skipping malformed line (%d bytes)", len(line))
                 continue
 
             try:
@@ -778,13 +781,20 @@ class AcpTransport:
             timeout=self._client._control_timeout,
         )
 
-    async def _send(self, msg: dict[str, Any], timeout: float | None = None) -> None:
+    async def _send(
+        self,
+        msg: dict[str, Any],
+        timeout: float | None = None,
+        on_wire_written: Callable[[], None] | None = None,
+    ) -> None:
         self._check_accepting("acp.send")
         # A lone surrogate anywhere in the payload would raise UnicodeEncodeError
         # here and wedge the whole turn — scrub to U+FFFD at the wire boundary.
         data = (json.dumps(sanitize_json_value(msg), ensure_ascii=False) + "\n").encode()
         logger.debug("ACP SEND: %s", data.decode().strip()[:200])
         self._proc.stdin.write(data)
+        if on_wire_written is not None:
+            on_wire_written()
         try:
             await asyncio.wait_for(
                 self._proc.stdin.drain(),

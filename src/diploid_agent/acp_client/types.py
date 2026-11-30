@@ -56,9 +56,9 @@ class AcpPromptResult:
 class AcpCompactionResult:
     """Classified result of one deliberate compaction request.
 
-    ``completed`` means completion was observed after the request, never that
-    the request is proven to have caused it; the wire carries no trigger or
-    request-correlation field.
+    ``completed`` means completion was observed after the request was written
+    to the ACP transport, never that the request is proven to have caused it;
+    the wire carries no trigger or request-correlation field.
     """
 
     session_id: str
@@ -73,10 +73,10 @@ class _CompactionWaiter:
     """Internal waiter registered before sending a deliberate compaction request."""
 
     session_id: str
-    baseline_sequence: int
     transport_generation: int
     future: asyncio.Future[AcpCompactionEvent]
     overlapping_prompt: bool = False
+    invocation_sequence: int | None = None
 
 
 @dataclasses.dataclass
