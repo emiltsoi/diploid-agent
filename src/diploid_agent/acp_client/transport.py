@@ -39,6 +39,15 @@ logger = logging.getLogger(__name__)
 # hang.  Allow generous headroom so legitimately large updates are processed.
 _STDIO_STREAM_LIMIT = 16 * 1024 * 1024  # 16 MiB
 
+_COMPACTION_NOTIFICATION_METHOD = "_cognition.ai/compaction"
+
+
+def _acp_recv_log_preview(line: bytes) -> str:
+    """Return a wire-log preview that cannot leak compaction summary bodies."""
+    if _COMPACTION_NOTIFICATION_METHOD.encode() in line:
+        return f"<redacted {_COMPACTION_NOTIFICATION_METHOD} notification ({len(line)} bytes)>"
+    return line.decode("utf-8", "replace").strip()[:200]
+
 
 class AcpTransport:
     """JSON-RPC stdio transport, background event loop, and process lifecycle.
@@ -607,7 +616,7 @@ class AcpTransport:
                 break
             if not line:
                 break
-            logger.debug("ACP RECV: %s", line.decode("utf-8", "replace").strip()[:200])
+            logger.debug("ACP RECV: %s", _acp_recv_log_preview(line))
 
             with self._state._lock:
                 self._last_stdout_at = time.monotonic()
@@ -628,10 +637,15 @@ class AcpTransport:
 
                 # Notification.
                 if "id" not in msg:
-                    if msg.get("method") == "session/update":
+                    method = msg.get("method")
+                    if method == "session/update":
                         self._route_update(msg)
+                    elif method == _COMPACTION_NOTIFICATION_METHOD:
+                        recorder = getattr(self._client, "_record_compaction_notification", None)
+                        if recorder is not None:
+                            recorder(msg.get("params", {}))
                     else:
-                        logger.debug("ACP notification: %s", msg.get("method"))
+                        logger.debug("ACP notification: %s", method)
                     continue
 
                 # Response to one of our calls.

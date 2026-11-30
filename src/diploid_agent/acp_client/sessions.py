@@ -33,7 +33,12 @@ from diploid_agent.acp_client.errors import (
     AcpSessionStaleError,
     _acp_error_from_response,
 )
-from diploid_agent.acp_client.types import AcpPromptResult, _Prompt
+from diploid_agent.acp_client.types import (
+    AcpCompactionResult,
+    AcpPromptResult,
+    _CompactionWaiter,
+    _Prompt,
+)
 from diploid_agent.acp_client.utils import _normalize_model
 
 logger = logging.getLogger(__name__)
@@ -699,6 +704,7 @@ class AcpSessionOps:
         timeout: float | None = None,
         on_chunk: Callable[[str], None] | None = None,
         on_update: Callable[[dict[str, Any]], None] | None = None,
+        capture_output: bool = True,
     ) -> AcpPromptResult:
         """Send `session/prompt` and return the streamed reply."""
         client = self._client
@@ -713,9 +719,14 @@ class AcpSessionOps:
             soft_timeout=soft_timeout,
             on_chunk=on_chunk,
             on_update=on_update,
+            capture_output=capture_output,
         )
         self._state._pending[prompt_id] = prompt.future
         self._state._active_prompts[session_id] = prompt
+        if text.strip() != "/compact":
+            for waiter in self._state._compaction_waiters.get(session_id, []):
+                if not waiter.future.done():
+                    waiter.overlapping_prompt = True
         with self._state._lock:
             client._last_stdout_at = time.monotonic()
             client._last_progress_at = time.monotonic()
@@ -861,6 +872,91 @@ class AcpSessionOps:
                 timeout_task.cancel()
             self._state._active_prompts.pop(session_id, None)
             self._state._pending.pop(prompt_id, None)
+
+    async def _compact_session(
+        self,
+        session_id: str,
+        *,
+        timeout: float | None = None,
+        wait_timeout: float = 30.0,
+    ) -> AcpCompactionResult:
+        """Send literal ``/compact`` and classify post-invocation lifecycle evidence.
+
+        The waiter is registered before invocation and the per-session ring is
+        retained independently, so a fast terminal event cannot be missed. The
+        result deliberately reports observation, not causation.
+        """
+        loop = self._state._loop
+        if loop is None:
+            raise RuntimeError("ACP transport loop is not running")
+        with self._state._lock:
+            baseline_sequence = self._state._compaction_sequence
+            transport_generation = self._state.generation
+            waiter = _CompactionWaiter(
+                session_id=session_id,
+                baseline_sequence=baseline_sequence,
+                transport_generation=transport_generation,
+                future=loop.create_future(),
+            )
+            self._state._compaction_waiters.setdefault(session_id, []).append(waiter)
+
+        try:
+            invocation = await self._client._prompt(
+                session_id,
+                "/compact",
+                timeout=timeout,
+                capture_output=False,
+            )
+
+            outcome: str
+            error: str | None = None
+            terminal_status: str | None = None
+            if self._state.generation != transport_generation:
+                outcome = "evidence_degraded"
+                error = "ACP transport generation changed while waiting for compaction evidence"
+            else:
+                try:
+                    terminal = await asyncio.wait_for(waiter.future, timeout=wait_timeout)
+                    terminal_status = terminal.status
+                except TimeoutError:
+                    if self._state.generation != transport_generation:
+                        outcome = "evidence_degraded"
+                        error = (
+                            "ACP transport generation changed while waiting for compaction evidence"
+                        )
+                    else:
+                        outcome = "timeout_unevaluable"
+                        error = (
+                            "no terminal compaction lifecycle event observed before wait_timeout"
+                        )
+                else:
+                    if terminal_status == "completed":
+                        outcome = "completed"
+                    elif waiter.overlapping_prompt:
+                        outcome = "possible_preemption"
+                    else:
+                        outcome = "failed_or_canceled"
+
+            with self._state._lock:
+                events = [
+                    event
+                    for event in self._state._compaction_events.get(session_id, ())
+                    if event.sequence > baseline_sequence
+                ]
+            return AcpCompactionResult(
+                session_id=session_id,
+                outcome=outcome,
+                invocation_result=invocation,
+                events=events,
+                error=error,
+            )
+        finally:
+            with self._state._lock:
+                waiters = self._state._compaction_waiters.get(session_id)
+                if waiters is not None and waiter in waiters:
+                    waiters.remove(waiter)
+                    if not waiters:
+                        self._state._compaction_waiters.pop(session_id, None)
 
     async def _soft_timeout_canceller(self, prompt: _Prompt, delay: float) -> None:
         """Fire a `session/cancel` notification after `delay` seconds."""

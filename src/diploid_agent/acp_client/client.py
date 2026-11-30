@@ -12,6 +12,8 @@ import atexit
 import concurrent.futures
 import logging
 import os
+import time
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -29,7 +31,12 @@ from diploid_agent.acp_client.sandbox import AcpSandbox
 from diploid_agent.acp_client.sessions import AcpSessionOps
 from diploid_agent.acp_client.state import AcpClientState, _StateAttr
 from diploid_agent.acp_client.transport import AcpTransport
-from diploid_agent.acp_client.types import AcpPromptResult, _Prompt
+from diploid_agent.acp_client.types import (
+    AcpCompactionEvent,
+    AcpCompactionResult,
+    AcpPromptResult,
+    _Prompt,
+)
 from diploid_agent.acp_client.utils import (
     _devin_default_start_args,
     _load_windsurf_api_key,
@@ -308,6 +315,33 @@ class AcpClient:
             with self._lock:
                 self._transport_healthy = False
         return result
+
+    def compact_session(
+        self,
+        session_id: str,
+        *,
+        timeout: float | None = None,
+        wait_timeout: float = 30.0,
+    ) -> AcpCompactionResult:
+        """Request compaction for a session and classify the observed outcome.
+
+        This sends the literal text ``/compact`` as an ordinary
+        ``session/prompt`` request. ``completed`` means a completion lifecycle
+        event was observed after the request, not proof of causation: the
+        current notification wire shape has no trigger or request-correlation
+        field.
+        """
+        self._ensure_started()
+        invoke_timeout = timeout if timeout is not None else self._control_timeout
+        return self._run(
+            self._compact_session(
+                session_id,
+                timeout=invoke_timeout,
+                wait_timeout=wait_timeout,
+            ),
+            timeout=invoke_timeout + wait_timeout + 30.0,
+            background=True,
+        )
 
     def list_models(self) -> list[str]:
         """Return the model IDs advertised by the ACP server."""
@@ -683,6 +717,42 @@ class AcpClient:
         """Route a `session/update` notification to its in-flight prompt."""
         self._transport._route_update(msg)
 
+    def _record_compaction_notification(self, params: dict[str, Any]) -> None:
+        """Record the privacy-safe structural part of a compaction notification.
+
+        Raw params are deliberately not retained: completed notifications can
+        carry large summary bodies. Only status, session id, ordering, timing,
+        and transport generation survive here.
+        """
+        session_id = params.get("sessionId")
+        status = params.get("status")
+        if not isinstance(session_id, str) or not isinstance(status, str):
+            return
+        normalized_status = status.lower()
+        with self._state._lock:
+            self._state._compaction_sequence += 1
+            event = AcpCompactionEvent(
+                session_id=session_id,
+                status=normalized_status,
+                sequence=self._state._compaction_sequence,
+                transport_generation=self._state.generation,
+                observed_at_monotonic=time.monotonic(),
+                observed_at_wall=time.time(),
+            )
+            buf = self._state._compaction_events.get(session_id)
+            if buf is None:
+                buf = deque(maxlen=32)
+                self._state._compaction_events[session_id] = buf
+            buf.append(event)
+            waiters = list(self._state._compaction_waiters.get(session_id, []))
+
+        if normalized_status in {"completed", "failed", "cancelled", "canceled"}:
+            for waiter in waiters:
+                if waiter.transport_generation != event.transport_generation:
+                    continue
+                if event.sequence > waiter.baseline_sequence and not waiter.future.done():
+                    waiter.future.set_result(event)
+
     # ---------------------------------------------------------------- session helpers
 
     @staticmethod
@@ -866,6 +936,7 @@ class AcpClient:
         timeout: float | None = None,
         on_chunk: Callable[[str], None] | None = None,
         on_update: Callable[[dict[str, Any]], None] | None = None,
+        capture_output: bool = True,
     ) -> AcpPromptResult:
         """Send `session/prompt` and return the streamed reply."""
         return await self._sessions._prompt(
@@ -875,6 +946,21 @@ class AcpClient:
             timeout=timeout,
             on_chunk=on_chunk,
             on_update=on_update,
+            capture_output=capture_output,
+        )
+
+    async def _compact_session(
+        self,
+        session_id: str,
+        *,
+        timeout: float | None = None,
+        wait_timeout: float = 30.0,
+    ) -> AcpCompactionResult:
+        """Request compaction and classify the observed lifecycle outcome."""
+        return await self._sessions._compact_session(
+            session_id,
+            timeout=timeout,
+            wait_timeout=wait_timeout,
         )
 
     async def _soft_timeout_canceller(self, prompt: _Prompt, delay: float) -> None:

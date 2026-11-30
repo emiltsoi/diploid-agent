@@ -14,6 +14,7 @@ from typing import Any
 from diploid_agent._compat import subprocess_hidden_kwargs
 from diploid_agent.acp_client import (
     AcpClient,
+    AcpCompactionResult,
     AcpError,
     AcpLifecycleLog,
     AcpMcpError,
@@ -262,6 +263,20 @@ class AcpEngine(AgentEngine):
 
     def set_session_model(self, session_id: str, model: str) -> str:
         return self._client.set_session_model(session_id, model)
+
+    def compact_session(
+        self,
+        session_id: str,
+        *,
+        timeout: float | None = None,
+        wait_timeout: float = 30.0,
+    ) -> AcpCompactionResult:
+        """Request compaction on a live ACP session and classify observed evidence."""
+        return self._client.compact_session(
+            session_id,
+            timeout=timeout,
+            wait_timeout=wait_timeout,
+        )
 
     def set_session_config_option(
         self,

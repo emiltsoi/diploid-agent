@@ -120,12 +120,14 @@ class AcpCallbackPump:
                 logger.debug("Buffered replayed update for session %s", session_id)
                 return
 
-        prompt.updates.append(update)
+        capture_output = getattr(prompt, "capture_output", True)
+        if capture_output:
+            prompt.updates.append(update)
         if prompt.on_update:
             self._dispatch_cb(prompt.on_update, update)
 
         kind = update.get("sessionUpdate")
-        if kind in ("agent_message", "agent_message_chunk"):
+        if capture_output and kind in ("agent_message", "agent_message_chunk"):
             for text in self._text_from_content(update.get("content", {})):
                 if text:
                     prompt.chunks.append(text)

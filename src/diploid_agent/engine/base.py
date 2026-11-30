@@ -103,6 +103,21 @@ class AgentEngine(abc.ABC):
             f"{type(self).__name__} does not support in-place model switching"
         )
 
+    def compact_session(
+        self,
+        session_id: str,
+        *,
+        timeout: float | None = None,
+        wait_timeout: float = 30.0,
+    ) -> Any:
+        """Request compaction on a live session and return classified evidence.
+
+        Engines without a compaction lifecycle primitive raise
+        ``NotImplementedError``. A ``completed`` outcome means completion was
+        observed after the request, not proven causation.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not support compaction requests")
+
     def set_session_config_option(
         self,
         session_id: str,

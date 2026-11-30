@@ -17,6 +17,18 @@ from typing import Any
 _PROMPT_UPDATES_MAXLEN = 256
 
 
+@dataclasses.dataclass(frozen=True)
+class AcpCompactionEvent:
+    """Privacy-safe structural compaction lifecycle event."""
+
+    session_id: str
+    status: str
+    sequence: int
+    transport_generation: int
+    observed_at_monotonic: float
+    observed_at_wall: float
+
+
 @dataclasses.dataclass
 class AcpPromptResult:
     """Result of a single `session/prompt` turn."""
@@ -41,6 +53,33 @@ class AcpPromptResult:
 
 
 @dataclasses.dataclass
+class AcpCompactionResult:
+    """Classified result of one deliberate compaction request.
+
+    ``completed`` means completion was observed after the request, never that
+    the request is proven to have caused it; the wire carries no trigger or
+    request-correlation field.
+    """
+
+    session_id: str
+    outcome: str
+    invocation_result: AcpPromptResult
+    events: list[AcpCompactionEvent] = dataclasses.field(default_factory=list)
+    error: str | None = None
+
+
+@dataclasses.dataclass
+class _CompactionWaiter:
+    """Internal waiter registered before sending a deliberate compaction request."""
+
+    session_id: str
+    baseline_sequence: int
+    transport_generation: int
+    future: asyncio.Future[AcpCompactionEvent]
+    overlapping_prompt: bool = False
+
+
+@dataclasses.dataclass
 class _Prompt:
     """In-flight ACP prompt state."""
 
@@ -57,5 +96,6 @@ class _Prompt:
     )
     on_chunk: Callable[[str], None] | None = None
     on_update: Callable[[dict[str, Any]], None] | None = None
+    capture_output: bool = True
     cancelled: bool = False
     timed_out: bool = False

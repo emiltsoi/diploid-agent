@@ -18,11 +18,12 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import threading
+from collections import deque
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from diploid_agent.acp_client.types import _Prompt
+    from diploid_agent.acp_client.types import AcpCompactionEvent, _CompactionWaiter, _Prompt
 
 
 class _StateAttr:
@@ -66,6 +67,11 @@ class AcpClientState:
     # ``prompt.updates`` instead — reconcile covers custody between resumes,
     # not concurrent custody within one live prompt.
     _session_replay: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    # Privacy-safe compaction lifecycle observations. Raw notification params
+    # are never stored here: completed notifications can carry summary text.
+    _compaction_events: dict[str, deque[AcpCompactionEvent]] = field(default_factory=dict)
+    _compaction_waiters: dict[str, list[_CompactionWaiter]] = field(default_factory=dict)
+    _compaction_sequence: int = 0
     # Sessions that have already logged a replay-buffer overflow (cleared on
     # drain so a later refill warns again).
     _replay_warned: set[str] = field(default_factory=set)

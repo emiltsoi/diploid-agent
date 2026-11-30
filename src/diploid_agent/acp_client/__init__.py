@@ -10,7 +10,12 @@ from diploid_agent.acp_client.errors import (
     _acp_error_from_response,
 )
 from diploid_agent.acp_client.lifecycle import AcpLifecycleLog, AcpRestartHistory
-from diploid_agent.acp_client.types import AcpPromptResult, _Prompt
+from diploid_agent.acp_client.types import (
+    AcpCompactionEvent,
+    AcpCompactionResult,
+    AcpPromptResult,
+    _Prompt,
+)
 from diploid_agent.acp_client.utils import (
     _load_windsurf_api_key,
     _normalize_model,
@@ -19,6 +24,8 @@ from diploid_agent.acp_client.utils import (
 
 __all__ = [
     "AcpClient",
+    "AcpCompactionEvent",
+    "AcpCompactionResult",
     "AcpError",
     "AcpLifecycleLog",
     "AcpMcpError",
