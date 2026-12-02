@@ -1,14 +1,29 @@
 # diploid-agent
 
-A persistent, persona-driven harness around an ACP-compatible agent engine.
+## About
 
-It ships with the `devin acp` engine as the default, but the engine layer is
-pluggable: any binary that speaks ACP v1 JSON-RPC over stdio can be configured
-under `engine` instead. Every Telegram chat or HTTP caller gets a long-running
-agent session, local transcript, per-chat model switching, and optional
-retention to a Hindsight memory server.
+`diploid-agent` is a self-hosted harness for running persistent,
+persona-driven agents on top of an ACP-compatible agent engine. It gives one
+operator long-running chat sessions, transcript and memory continuity,
+Telegram and HTTP ingress, background work, wakes and cron jobs, state
+plugins, and signed agent-to-agent mesh messaging while keeping credentials
+and execution under that operator's own account.
+
+It is not a hosted service, a multi-tenant control plane, or a way to bypass
+engine authentication or usage limits. It is infrastructure for operators who
+already control the engine account, host, and data being automated.
+
+The `devin acp` engine is the default, but the engine layer is pluggable: any
+binary that speaks ACP v1 JSON-RPC over stdio can be configured under
+`engine`. Every Telegram chat or HTTP caller gets a long-running agent
+session, local transcript, per-chat model switching, and optional retention to
+a Hindsight memory server.
 
 ## What it does
+
+The feature list below is the detailed reference. New readers should start
+with **About**, **Quick start**, and the linked documentation rather than
+reading it as a tutorial.
 
 - Runs an ACP agent session with a persona loaded from the configured
   `persona.profile_root` (public examples live in `personas/`).
@@ -262,12 +277,9 @@ See [`docs/mesh.md`](docs/mesh.md) and the [`diploid-mesh` README](https://githu
   starts a new session and re-injects the conversation transcript + memory.
 - The HTTP ingress is intended for a trusted/private network (`127.0.0.1` by
   default). If you expose it externally, set `HARNESS_API_KEY` in
-  `config/secrets.env` and send it in the `X-API-Key` header on all `POST`/`PATCH`
-  requests (including `PATCH /config` and the per-section `/task/config`,
-  `/waker/config`, `/timer/config`, `/notifications/config`). Read-only `GET`s
-  (including `GET /config`, which redacts secrets) and the inbound receiver
-  `POST`s (`/webhook`, `/mesh/receive`, `/plugins/openclaw-mesh/webhook`,
-  `/ingress/{protocol}`) remain open.
+  `config/secrets.env` and send it in the `X-API-Key` header on reads and
+  mutations alike. `GET /health` remains open for uptime probes, and signed
+  mesh receivers rely on mesh envelope authentication rather than the API key.
 - `TELEGRAM_BOT_TOKEN` lives in `config/secrets.env` only; that file is
   gitignored and the poller does not log the token.
 
