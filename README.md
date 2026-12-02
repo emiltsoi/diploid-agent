@@ -263,6 +263,7 @@ Browse the docs as a searchable site: **https://emiltsoi.github.io/diploid-agent
 - Strengthens prompt discipline with a top-of-prompt `SYSTEM — MESH REPLY RULE` CTA that commands the agent to use `mesh_send` for replies and to keep mesh content out of normal assistant text.
 - Can mirror sent mesh messages back to Telegram as `System: [mesh] ...` notices via `harness.notifications.mesh_telegram_float`.
 - Shares the same `mesh-peer-registry` and local vault format with [`hermes-mesh`](https://github.com/emiltsoi/hermes-mesh) and [`openclaw-mesh`](https://github.com/emiltsoi/openclaw-mesh), so a diploid agent can exchange messages with Hermes and OpenClaw agents using the same envelope and signatures.
+- The wider mesh family also includes [`dsh-fleet-mesh`](https://github.com/emiltsoi/dsh-fleet-mesh) for DSH agents. It implements the same wire-envelope/signing family with its own deployment cache and registry client, and is operational and tested.
 
 See [`docs/mesh.md`](docs/mesh.md) and the [`diploid-mesh` README](https://github.com/emiltsoi/diploid-mesh/blob/main/README.md) for install, vault setup, and `harness.yaml` configuration.
 
