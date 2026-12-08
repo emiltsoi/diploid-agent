@@ -38,7 +38,7 @@ reading it as a tutorial.
   the post-tool final segment of each reply, so fact extraction sees cross-turn
   context instead of per-turn working narration
   (`harness.memory.retain_final_segment` / `retain_bundle_turns`).
-- Supports session history: `/new`, `/sessions`, `/resume <n>`, `/branch <n>`.
+- Supports session history: `/new`, `/sessions`, `/resume <n>`, `/branch <n>`, plus operator-invoked harness-managed `/fold` seams (substrate `/compact` is not invoked).
 - Exposes both a FastAPI HTTP ingress and a Telegram long-polling bot.
 - Splits long or pausing Telegram replies into separate intermediate messages so
   tool-call gaps do not mash into one confusing block; each new message shows
@@ -205,6 +205,7 @@ starting a new one.
 - `/models` — list available ACP models.
 - `/model [--in-place] <name>` — switch this chat to a new model. `--in-place` changes the model on the live session instead of starting a new one.
 - `/new` — start a fresh session.
+- `/fold [status|cancel]` — archive the active session and write a deterministic restoration artifact under `sessions/<chat>/manual-folds/`; the next ordinary prompt starts a fresh session with that bundle injected exactly once. `status` is read-only and `cancel` clears only the pending injection. This is harness-managed and does not invoke substrate `/compact`.
 - `/stop` — cancel the current turn and return a partial reply.
 - `/restart` — kill the ACP subprocess and start a fresh transport.
 - `/graceful_restart [service]` — schedule a graceful systemd restart of the named service (default: the current persona's `.service` unit).

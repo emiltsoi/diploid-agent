@@ -11,6 +11,14 @@ from diploid_agent.acp_client.errors import AcpModelError
 from diploid_agent.acp_client.utils import _normalize_model
 from diploid_agent.engine import TurnRequest
 from diploid_agent.locking import locked
+from diploid_agent.manual_fold import (
+    ManualFoldError,
+    cancel_pending_restoration,
+    manual_fold_status,
+    read_pending_restoration,
+    write_manual_fold,
+    write_pending_marker,
+)
 from diploid_agent.models import ChatResult, SessionRecord, WakeEvent
 from diploid_agent.plugins.contexts import (
     RehydrationReason,
@@ -515,6 +523,168 @@ class TurnSession(TurnComponent):
                 reply_prefix="New session started.",
                 clear_active=True,
                 plugin_overrides=plugin_overrides,
+            )
+
+    @staticmethod
+    def _format_manual_fold_status(status: dict[str, Any]) -> str:
+        lines = ["Manual fold status:"]
+        pending = status.get("pending")
+        if pending:
+            lines.append(
+                "- pending restoration: "
+                f"{pending['fold_id']} created {pending['created_at']} "
+                f"(sha256 {pending['restoration_sha256']})"
+            )
+        else:
+            lines.append("- pending restoration: none")
+        last = status.get("last_fold")
+        if last:
+            degradation = last["degradation"]
+            lines.append(
+                "- last fold: "
+                f"{last['fold_id']} from session {last['session_number']} "
+                f"created {last['created_at']}; degradation={degradation['state']} "
+                f"overflow={degradation['overflow']}; next_safe_action={last['next_safe_action']}"
+            )
+            lines.append(f"  artifact: {last['manifest_path']}")
+        else:
+            lines.append("- last fold: none")
+        for error in status.get("errors") or []:
+            lines.append(f"- error: {error}")
+        return "\n".join(lines)
+
+    @locked
+    def manual_fold(self, chat_id: str, action: str = "fold") -> ChatResult:
+        """Operator-invoked harness-managed session fold.
+
+        ``fold`` builds a deterministic restoration artifact, archives the
+        current session, and stages the bundle for exactly one injection into
+        the next user-started session. It never invokes substrate ``/compact``.
+        ``status`` is read-only; ``cancel`` removes only the pending injection
+        marker and deliberately does not reopen or undo an archived fold.
+        """
+        action = (action or "fold").strip().lower()
+        chat_dir = self.runtime.chat_dir(chat_id)
+
+        if action == "status":
+            return ChatResult(reply=self._format_manual_fold_status(manual_fold_status(chat_dir)))
+        if action == "cancel":
+            try:
+                existed = cancel_pending_restoration(chat_dir)
+            except ManualFoldError as exc:
+                return ChatResult(
+                    reply="Could not cancel the pending manual fold.", notice=str(exc)
+                )
+            if existed:
+                return ChatResult(
+                    reply="Pending manual-fold restoration cleared.",
+                    notice="An already-folded session remains archived; cancellation does not undo the fold.",
+                )
+            return ChatResult(reply="No pending manual-fold restoration to cancel.")
+        if action != "fold":
+            return ChatResult(
+                reply="Unknown /fold action.", notice="Use /fold, /fold status, or /fold cancel."
+            )
+
+        if self.runtime._restart_draining.is_set():
+            return ChatResult(
+                reply="Manual fold refused because the service is draining for restart.",
+                notice="No fold state was mutated. Retry after the restart settles.",
+            )
+        if (busy := self._session_op_busy(chat_id, queue=None)) is not None:
+            busy.notice = (busy.notice or "") + " Manual fold is refused rather than queued."
+            return busy
+
+        with self._hold_session_op(chat_id):
+            record = self.runtime.active_record(chat_id)
+            if record is None or not record.session_id:
+                return ChatResult(
+                    reply="Manual fold refused: no active ACP session record is available.",
+                    notice="No fold state was mutated.",
+                )
+            try:
+                if read_pending_restoration(chat_dir) is not None:
+                    return ChatResult(
+                        reply="A manual-fold restoration is already pending.",
+                        notice="Send the next ordinary prompt to consume it, or use /fold cancel.",
+                    )
+                mgr = self.runtime._memory_manager(chat_id)
+                estimator = self.runtime.context_builder._token_estimator
+                artifact = write_manual_fold(
+                    chat_id=chat_id,
+                    chat_dir=chat_dir,
+                    record=record,
+                    self_state_path=chat_dir / "chat_self_state.md",
+                    chat_memory_path=mgr.chat_memory_path or chat_dir / "chat_MEMORY.md",
+                    promoted_memory_path=mgr.promoted_memory_path,
+                    open_items_path=chat_dir / "chat_open_items.jsonl",
+                    persona_memory_path=mgr.persona_memory_path,
+                    config=self.runtime.config.harness.manual_fold,
+                    context_window=estimator.context_window_for(record.model),
+                    chars_per_token=estimator.chars_per_token(record.model, record),
+                )
+                write_pending_marker(chat_dir, artifact)
+            except ManualFoldError as exc:
+                return ChatResult(reply="Manual fold failed closed.", notice=str(exc))
+
+            try:
+                self.runtime._plugins.before_session_archive(
+                    chat_id,
+                    SessionArchiveContext(chat_id=chat_id, old_record=record),
+                )
+                self.runtime.archive_active_session(chat_id, record)
+                self.runtime._plugins.before_session_clear(
+                    chat_id,
+                    SessionClearContext(chat_id=chat_id, old_record=record),
+                )
+                self.runtime.clear_active_session(chat_id)
+                record.manual_folded = True
+                record.updated_at = time.time()
+                self.runtime.append_record(record)
+                if self.runtime.lifecycle_log is not None:
+                    self.runtime.lifecycle_log.write(
+                        "manual_fold",
+                        chat_id=chat_id,
+                        session_id=record.session_id,
+                        model=record.model,
+                        detail={
+                            "fold_id": artifact.fold_id,
+                            "session_number": record.session_number,
+                            "manifest_sha256": artifact.manifest_sha256,
+                            "restoration_sha256": artifact.restoration_sha256,
+                            "degradation": artifact.manifest["degradation"],
+                            "next_safe_action": artifact.manifest["next_safe_action"],
+                            "substrate_compact_invoked": False,
+                        },
+                    )
+            except Exception as exc:  # noqa: BLE001 — fail closed and disarm the pending injection
+                try:
+                    cancel_pending_restoration(chat_dir)
+                except ManualFoldError:
+                    pass
+                return ChatResult(
+                    reply="Manual fold failed while archiving the active session.",
+                    notice=f"Pending restoration was disarmed where possible: {exc}",
+                )
+
+            degradation = artifact.manifest["degradation"]
+            return ChatResult(
+                reply=(
+                    f"Manual fold complete for session {record.session_number}.\n"
+                    f"Fold: {artifact.fold_id}\n"
+                    f"Artifact: {artifact.manifest_path}\n"
+                    f"restoration sha256: {artifact.restoration_sha256}\n"
+                    "Send any ordinary prompt next; the bundle will be injected exactly once."
+                ),
+                notice=(
+                    f"degradation={degradation['state']}; "
+                    f"next_safe_action={artifact.manifest['next_safe_action']}. "
+                    "Substrate /compact was not invoked. /fold status shows state; "
+                    "/fold cancel clears only the pending injection."
+                ),
+                session_id=record.session_id,
+                session_number=record.session_number,
+                turn_number=record.turn_number,
             )
 
     @locked

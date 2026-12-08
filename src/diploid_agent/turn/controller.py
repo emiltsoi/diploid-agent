@@ -276,6 +276,10 @@ class TurnController:
         """Start a fresh ACP session for a chat, clearing the active context."""
         return self.session.new_session(*args, **kwargs)
 
+    def manual_fold(self, *args: Any, **kwargs: Any) -> Any:
+        """Run or inspect a harness-managed manual fold."""
+        return self.session.manual_fold(*args, **kwargs)
+
     def resume_session(self, *args: Any, **kwargs: Any) -> Any:
         """Resume an archived session as the active one."""
         return self.session.resume_session(*args, **kwargs)

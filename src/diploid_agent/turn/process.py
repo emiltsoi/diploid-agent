@@ -5,6 +5,12 @@ from __future__ import annotations
 import logging
 import time
 
+from diploid_agent.manual_fold import (
+    RESTORATION_SENTINEL,
+    ManualFoldError,
+    consume_pending_restoration,
+    read_pending_restoration,
+)
 from diploid_agent.models import (
     ActiveTurn,
     ChatResult,
@@ -75,6 +81,21 @@ class TurnProcess(TurnPipeline):
                 )
 
             record = self.runtime.active_record(chat_id)
+            try:
+                pending_restoration = read_pending_restoration(self.runtime.chat_dir(chat_id))
+            except ManualFoldError as exc:
+                return ChatResult(
+                    reply="Manual-fold restoration state is unsafe; the turn was not started.",
+                    notice=str(exc),
+                )
+            if pending_restoration is not None and record is not None:
+                return ChatResult(
+                    reply="Manual-fold state is inconsistent; the turn was not started.",
+                    notice=(
+                        "A pending restoration exists alongside a live session record. "
+                        "Use /fold status and /fold cancel if you intend to discard the pending injection."
+                    ),
+                )
             current_model = self.runtime._prompts.model(record)
             route = self.runtime._prompts.resolve_model(chat_id, user_message, record)
             if route.budget_exceeded:
@@ -167,8 +188,17 @@ class TurnProcess(TurnPipeline):
                     continuation_anchor=continuation_anchor,
                     wake_event=wake_event,
                     other_instance_running=other_instance_running,
-                    rehydrated=hard_timeout_before,
-                    rehydration_reason=RehydrationReason.TIMEOUT if hard_timeout_before else None,
+                    rehydrated=hard_timeout_before or pending_restoration is not None,
+                    rehydration_reason=(
+                        RehydrationReason.TIMEOUT
+                        if hard_timeout_before
+                        else RehydrationReason.FRESH
+                        if pending_restoration is not None
+                        else None
+                    ),
+                    manual_fold_restoration=(
+                        pending_restoration.restoration_text if pending_restoration else None
+                    ),
                 )
                 if hard_timeout_before and self.runtime.lifecycle_log is not None:
                     self.runtime.lifecycle_log.write(
@@ -180,6 +210,27 @@ class TurnProcess(TurnPipeline):
                 notice = pctx.notice
                 memory_flags = pctx.memory_flags
                 use_model = pctx.model or use_model
+                if pending_restoration is not None:
+                    if (
+                        pending_restoration.restoration_text not in prompt
+                        or prompt.count(RESTORATION_SENTINEL) != 1
+                    ):
+                        return ChatResult(
+                            reply="Manual-fold restoration could not be embedded safely.",
+                            notice=(
+                                "The pending injection was not consumed and no session mutation "
+                                "was performed. Inspect prompt slot policy or use /fold cancel."
+                            ),
+                        )
+                    try:
+                        consume_pending_restoration(
+                            self.runtime.chat_dir(chat_id), pending_restoration.fold_id
+                        )
+                    except ManualFoldError as exc:
+                        return ChatResult(
+                            reply="Manual-fold restoration could not be consumed safely.",
+                            notice=str(exc),
+                        )
                 session_number = self.runtime.next_session_number(chat_id)
                 cwd = self.runtime.chat_dir(chat_id)
                 cwd.mkdir(parents=True, exist_ok=True)

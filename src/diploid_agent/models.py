@@ -53,6 +53,10 @@ class SessionRecord:
     # silent-clamp hole one axis over. The field self-heals the next time
     # truth is actually observed (session create, resume, model switch).
     applied_effort: str | None = None
+    # Harness-managed manual fold boundary. Folded records are never reused
+    # for another model turn; a pending restoration marker owns the seam into
+    # the next user-started session.
+    manual_folded: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

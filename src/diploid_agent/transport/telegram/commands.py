@@ -147,6 +147,7 @@ _BOT_MENU: tuple[tuple[str, str], ...] = (
     ("models", "list ACP models"),
     ("model", "switch model [--in-place] [--effort <level>] <name>"),
     ("new", "fresh session, keep chat memory"),
+    ("fold", "manual fold seam [status|cancel]"),
     ("stop", "cancel the current turn"),
     ("continue", "resume after a partial reply or timeout"),
     ("restart", "restart the ACP transport"),
@@ -596,6 +597,15 @@ class TelegramCommandMixin:
             http_path="/new/{chat_id}",
         )
 
+    def _harness_fold(self, chat_id: int, action: str = "fold") -> dict[str, Any]:
+        return self._harness_call_result(
+            sorry="Sorry, I could not run the manual fold command.",
+            method="manual_fold",
+            chat_id=chat_id,
+            http_path="/fold",
+            action=action,
+        )
+
     def _harness_stop(self, chat_id: int) -> dict[str, Any]:
         return self._harness_call_result(
             sorry="Sorry, I could not stop the current turn.",
@@ -794,7 +804,18 @@ class TelegramCommandMixin:
                     reply = getattr(self, handler)(chat_id, *values, *extra)
             self._send_text(chat_id, reply, reply_to_message_id=chat_input.message_id)
             return True
-        if command == "/state":
+        if command == "/fold":
+            action = arg.strip().lower() or "fold"
+            if action not in {"fold", "status", "cancel"}:
+                self._send_text(
+                    chat_id,
+                    "Usage: /fold [status|cancel]",
+                    reply_to_message_id=chat_input.message_id,
+                )
+            else:
+                result = self._harness_fold(chat_id, action)
+                self._send_result(chat_id, result, reply_to_message_id=chat_input.message_id)
+        elif command == "/state":
             if not arg:
                 reply = "Usage: /state <plugin> <event> [args...]"
             else:

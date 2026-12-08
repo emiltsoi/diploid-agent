@@ -102,6 +102,16 @@ def register_sessions(
             return OutboxResponse(chat_id=chat_id, result=None)
         return _outbox_response(chat_id, raw)
 
+    @app.post("/fold", response_model=ChatResponse, dependencies=[Depends(_require_api_key)])
+    def fold(req: FoldRequest) -> ChatResponse:
+        raw = command_handler.call(
+            method="manual_fold",
+            chat_id=req.chat_id,
+            action=req.action,
+            catch=False,
+        )
+        return _to_response(raw)
+
     @app.post("/resume", response_model=ChatResponse, dependencies=[Depends(_require_api_key)])
     def resume(req: ResumeRequest) -> ChatResponse:
         raw = command_handler.call(

@@ -98,6 +98,10 @@ class RuntimeAPI(abc.ABC):
         """Start a new session."""
 
     @abc.abstractmethod
+    def manual_fold(self, chat_id: str, action: str = "fold") -> Any:
+        """Run or inspect a harness-managed manual fold."""
+
+    @abc.abstractmethod
     def resume_session(self, chat_id: str, session_number: int) -> Any:
         """Resume a session."""
 

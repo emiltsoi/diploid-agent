@@ -35,6 +35,7 @@ _CHAT_DURABLE_FILES = {
     "chat_open_items.jsonl",
     "chat_body_state.json",
     "hindsight-pending-retain.jsonl",
+    "manual-folds",
 }
 
 
@@ -215,7 +216,10 @@ class ChatSessionStore:
             state = self._store.get(chat_id)
             if state is None or not state.sessions:
                 return None
-            return max(state.sessions.values(), key=lambda r: r.updated_at)
+            active = [record for record in state.sessions.values() if not record.manual_folded]
+            if not active:
+                return None
+            return max(active, key=lambda r: r.updated_at)
 
     def next_session_number(self, chat_id: str) -> int:
         state = self.chat_state(chat_id)

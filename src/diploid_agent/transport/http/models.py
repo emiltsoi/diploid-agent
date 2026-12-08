@@ -39,6 +39,7 @@ __all__ = [
     "ChatResponse",
     "ContinueRequest",
     "DispatchRequest",
+    "FoldRequest",
     "GracefulRestartRequest",
     "McpCommandRequest",
     "MeshNotifyRequest",
@@ -137,6 +138,11 @@ class ResumeRequest(BaseModel):
 class BranchRequest(BaseModel):
     chat_id: str
     session_number: int
+
+
+class FoldRequest(BaseModel):
+    chat_id: str
+    action: Literal["fold", "status", "cancel"] = "fold"
 
 
 class StopRequest(BaseModel):

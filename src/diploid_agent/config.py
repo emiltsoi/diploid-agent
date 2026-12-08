@@ -681,6 +681,22 @@ class PromptBlocksConfig(BaseModel):
     caps: dict[str, int] = Field(default_factory=dict)
 
 
+class ManualFoldConfig(BaseModel):
+    """Configurable implementation/test defaults for manual-fold seam budgets."""
+
+    target_ratio: float = Field(default=0.05, gt=0, le=1)
+    hard_max_ratio: float = Field(default=0.10, gt=0, le=1)
+    nominal_window_tokens: int = Field(default=262_144, gt=0)
+    output_reserve_tokens: int = Field(default=1024, ge=0)
+    headroom_factor: float = Field(default=0.8, gt=0, le=1)
+
+    @model_validator(mode="after")
+    def _ratios_ordered(self) -> ManualFoldConfig:
+        if self.hard_max_ratio < self.target_ratio:
+            raise ValueError("manual_fold hard_max_ratio must be >= target_ratio")
+        return self
+
+
 class HarnessConfig(BaseModel):
     sessions_root: Path = Path("sessions")
     session_store_path: Path = Path("sessions.jsonl")
@@ -732,6 +748,7 @@ class HarnessConfig(BaseModel):
     waker: WakerConfig = Field(default_factory=WakerConfig)
     timer: TimerConfig = Field(default_factory=TimerConfig)
     cron: CronConfig = Field(default_factory=CronConfig)
+    manual_fold: ManualFoldConfig = Field(default_factory=ManualFoldConfig)
     # Units an agent-initiated restart may name (the authorship
     # ``restart_enabled`` toggle still gates it). Empty means "own unit
     # only" — the persona's ``<name>.service``.

@@ -1222,6 +1222,10 @@ class AgentRuntime(RuntimeAPI):
         """Start a fresh ACP session for a chat."""
         return self._actions.new_session(chat_id, model=model)
 
+    def manual_fold(self, chat_id: str, action: str = "fold") -> ChatResult:
+        """Run or inspect a harness-managed manual fold."""
+        return self._actions.manual_fold(chat_id, action=action)
+
     def resume_session(self, chat_id: str, session_number: int) -> ChatResult:
         """Resume a previous session for a chat."""
         return self._actions.resume_session(chat_id, session_number)

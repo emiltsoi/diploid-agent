@@ -692,6 +692,7 @@ class ContextBuilder:
         notice: str = "",
         metrics_compact: bool = False,
         wake_budget: int | None = None,
+        manual_fold_restoration: str | None = None,
     ) -> PromptContext:
         """Build a ``PromptContext`` from the loaded prompt components.
 
@@ -762,6 +763,8 @@ class ContextBuilder:
         if metrics_context:
             slots["metrics"].append(metrics_context)
 
+        if manual_fold_restoration:
+            slots["continuation"].append(manual_fold_restoration)
         if build_ctx.continuation_anchor:
             slots["continuation"].append(build_ctx.continuation_anchor)
         if build_ctx.interrupted_turn:
@@ -844,6 +847,7 @@ class ContextBuilder:
         other_instance_running: bool = False,
         rehydrated: bool = False,
         rehydration_reason: RehydrationReason | None = None,
+        manual_fold_restoration: str | None = None,
     ) -> PromptContext:
         """Build a first-turn prompt and any memory truncation notice.
 
@@ -963,6 +967,7 @@ class ContextBuilder:
             notice=notice,
             metrics_compact=is_compact,
             wake_budget=(self.config.harness.wake_context_token_budget if tiered_compact else None),
+            manual_fold_restoration=manual_fold_restoration,
         )
         return self.plugin_manager.after_first_prompt_built(chat_id, pctx)
 

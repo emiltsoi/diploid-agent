@@ -21,6 +21,7 @@ _TELEGRAM_HELP = """Available commands:
 /models - list ACP model names
 /model [--in-place] [--effort <level>] <name> - switch this chat to a new model (--in-place keeps the live session; --effort pins thought_level, e.g. max)
 /new - start a fresh Devin session while keeping chat memory
+/fold [status|cancel] - archive the current session and stage a deterministic restoration bundle for the next prompt (does not use /compact)
 /stop - cancel the current turn and return a partial reply
 /restart - kill the ACP subprocess and start a fresh transport
 /graceful_restart [service] - schedule a graceful restart of the named service
