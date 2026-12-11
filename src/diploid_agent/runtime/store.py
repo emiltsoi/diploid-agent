@@ -69,6 +69,7 @@ class ChatSessionStore:
         config: Config,
         plugins_fn: Callable[[], PluginManager],
         context_builder_fn: Callable[[], ContextBuilder],
+        manual_fold_control_plane_parents: dict[str, tuple[object, SessionRecord]] | None = None,
     ) -> None:
         self.sessions_root = sessions_root
         self.store_path = store_path
@@ -79,6 +80,11 @@ class ChatSessionStore:
         self._plugins_fn = plugins_fn
         self._context_builder_fn = context_builder_fn
         self._store: dict[str, ChatState] = {}
+        self._manual_fold_control_plane_parents = (
+            manual_fold_control_plane_parents
+            if manual_fold_control_plane_parents is not None
+            else {}
+        )
 
     @property
     def _plugins(self) -> Any:
@@ -220,6 +226,37 @@ class ChatSessionStore:
             if not active:
                 return None
             return max(active, key=lambda r: r.updated_at)
+
+    def set_manual_fold_control_plane_parent(self, chat_id: str, record: SessionRecord) -> object:
+        """Scope a folded source record and return this scope's ownership token."""
+        token = object()
+        with self._lock:
+            self._manual_fold_control_plane_parents[chat_id] = (token, record)
+        return token
+
+    def clear_manual_fold_control_plane_parent(self, chat_id: str, token: object) -> None:
+        """Clear a scoped control-plane parent only when the token still owns it."""
+        with self._lock:
+            existing = self._manual_fold_control_plane_parents.get(chat_id)
+            if existing is not None and existing[0] is token:
+                self._manual_fold_control_plane_parents.pop(chat_id, None)
+
+    def manual_fold_control_plane_parent(self, chat_id: str) -> SessionRecord | None:
+        with self._lock:
+            scoped = self._manual_fold_control_plane_parents.get(chat_id)
+            return scoped[1] if scoped is not None else None
+
+    def control_plane_record(self, chat_id: str) -> SessionRecord | None:
+        """Return the record that should supply per-chat control-plane state.
+
+        Ordinary active records win. A folded source record applies only while
+        a validated manual-fold boundary turn explicitly scopes it; it never
+        becomes resumable or active for ordinary session selection.
+        """
+        active = self.active_record(chat_id)
+        if active is not None:
+            return active
+        return self.manual_fold_control_plane_parent(chat_id)
 
     def next_session_number(self, chat_id: str) -> int:
         state = self.chat_state(chat_id)

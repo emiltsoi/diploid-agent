@@ -12,9 +12,13 @@ from diploid_agent.config import (
     DiploidConfig,
     HarnessConfig,
     ManualFoldConfig,
+    McpConfig,
+    McpServerConfig,
     PersonaConfig,
     PlanConfig,
+    PluginConfig,
     Secrets,
+    SkillsConfig,
 )
 from diploid_agent.engine.fake import FakeAgentEngine
 from diploid_agent.manual_fold import (
@@ -48,10 +52,11 @@ def _make_config(tmp_path: Path) -> Config:
     )
 
 
-def _runtime(tmp_path: Path) -> tuple[AgentRuntime, FakeAgentEngine]:
-    runtime = AgentRuntime(_make_config(tmp_path))
+def _runtime(tmp_path: Path, config: Config | None = None) -> tuple[AgentRuntime, FakeAgentEngine]:
+    config = config or _make_config(tmp_path)
+    runtime = AgentRuntime(config)
     runtime.start()
-    fake = FakeAgentEngine(config=_make_config(tmp_path).engine)
+    fake = FakeAgentEngine(config=config.engine)
     runtime.engine = fake
     runtime.task_engine.engine = fake
     return runtime, fake
@@ -384,3 +389,180 @@ def test_manual_fold_pending_restoration_survives_harness_restart(tmp_path: Path
         assert not pending_path(chat_dir).exists()
     finally:
         restarted.shutdown()
+
+
+def _prompt_request_objects(fake: FakeAgentEngine):
+    return [entry[1] for entry in fake.call_log if entry[0] == "prompt"]
+
+
+def test_manual_fold_preserves_mcp_control_plane_across_boundary_and_new(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    config.harness.mcp = McpConfig(
+        servers=[
+            McpServerConfig(name="github", command="npx", args=["-y"], env=[]),
+            McpServerConfig(name="local", command="/bin/echo", args=["local"], env=[]),
+        ],
+        default_enabled=["github"],
+    )
+    runtime, fake = _runtime(tmp_path, config)
+    chat_id = "chat-fold-mcp"
+    try:
+        runtime.process(chat_id, "hello")
+        parent = runtime.active_record(chat_id)
+        assert parent is not None
+        assert parent.enabled_mcp_servers == ["github"]
+        runtime.mcp_enable(chat_id, "local")
+        runtime.mcp_disable(chat_id, "github")
+        assert parent.enabled_mcp_servers == ["local"]
+        assert parent.disabled_mcp_servers == ["github"]
+        chat_dir = runtime.chat_dir(chat_id)
+        _write_fold_inputs(chat_dir)
+        assert "Manual fold complete" in runtime.manual_fold(chat_id).reply
+
+        # Defaults are additive across the boundary: a server added after the
+        # fold joins the inherited effective set, while explicit disables win.
+        config.harness.mcp.servers.append(
+            McpServerConfig(name="fresh", command="/bin/echo", args=["fresh"], env=[])
+        )
+        config.harness.mcp.default_enabled.append("fresh")
+
+        result = runtime.process(chat_id, "post-fold prompt")
+        assert result.reply == "ok"
+        post_request = _prompt_request_objects(fake)[-1]
+        assert {server["name"] for server in post_request.mcp_servers or []} == {
+            "fresh",
+            "local",
+        }
+        new_record = runtime.active_record(chat_id)
+        assert new_record is not None
+        assert new_record.enabled_mcp_servers == ["fresh", "local"]
+        assert new_record.disabled_mcp_servers == ["github"]
+        assert not runtime._mcp_skills._mcp_record_drifted(chat_id, new_record)
+        assert runtime._chat_store.manual_fold_control_plane_parent(chat_id) is None
+
+        # The copied subtractive state is isolated from the archived parent.
+        new_record.disabled_mcp_servers.append("mutation-probe")
+        assert parent.disabled_mcp_servers == ["github"]
+        new_record.disabled_mcp_servers.remove("mutation-probe")
+
+        # The inheritance is not one-boundary-only: /new carries the same
+        # per-chat MCP posture forward instead of re-adding the disable.
+        runtime.new_session(chat_id)
+        second_record = runtime.active_record(chat_id)
+        assert second_record is not None
+        assert second_record.session_number != new_record.session_number
+        assert second_record.disabled_mcp_servers == ["github"]
+        assert second_record.enabled_mcp_servers == ["fresh", "local"]
+        assert not runtime._mcp_skills._mcp_record_drifted(chat_id, second_record)
+    finally:
+        runtime.shutdown()
+
+
+@pytest.mark.parametrize("mode", ["missing", "not-folded", "session-id", "chat-id"])
+def test_manual_fold_control_plane_parent_failure_fails_closed(tmp_path: Path, mode: str) -> None:
+    runtime, fake = _runtime(tmp_path)
+    chat_id = f"chat-fold-parent-{mode}"
+    try:
+        runtime.process(chat_id, "hello")
+        parent = runtime.active_record(chat_id)
+        assert parent is not None
+        chat_dir = runtime.chat_dir(chat_id)
+        _write_fold_inputs(chat_dir)
+        assert "Manual fold complete" in runtime.manual_fold(chat_id).reply
+        state = runtime.chat_state(chat_id)
+        folded = state.sessions[parent.session_number]
+        if mode == "missing":
+            del state.sessions[parent.session_number]
+        elif mode == "not-folded":
+            folded.manual_folded = False
+        elif mode == "session-id":
+            folded.session_id = "not-the-manifest-session"
+        elif mode == "chat-id":
+            folded.chat_id = "another-chat"
+        before = len(_prompt_request_objects(fake))
+        session_numbers_before = set(state.sessions)
+
+        result = runtime.process(chat_id, "must not run")
+        if mode == "not-folded":
+            # Unmarking the fold flag makes the archived record active again,
+            # so the older pending-plus-live inconsistency refusal fires first.
+            assert "state is inconsistent" in result.reply
+        else:
+            assert "control-plane state is unsafe" in result.reply
+            assert "not consumed" in (result.notice or "")
+        assert pending_path(chat_dir).exists()
+        assert len(_prompt_request_objects(fake)) == before
+        assert set(state.sessions) == session_numbers_before
+    finally:
+        runtime.shutdown()
+
+
+def test_manual_fold_preserves_skill_and_plugin_control_plane(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    shared = tmp_path / "personas" / "shared"
+    for name, text in {
+        "review": "Review things.",
+        "manual": "Manual things.",
+    }.items():
+        skill_dir = shared / "skills" / name
+        skill_dir.mkdir(parents=True)
+        skill_dir.joinpath("SKILL.md").write_text(
+            f"---\nname: {name}\n---\n\n{text}\n",
+            encoding="utf-8",
+        )
+    config.harness.skills = SkillsConfig(shared_root=shared, default_enabled=["review"])
+    config.harness.plugins = [
+        PluginConfig(
+            name="authorship",
+            enabled=True,
+            module="diploid_agent.plugins.authorship",
+        )
+    ]
+    runtime, fake = _runtime(tmp_path, config)
+    chat_id = "chat-fold-control-plane"
+    try:
+        runtime.process(chat_id, "hello")
+        parent = runtime.active_record(chat_id)
+        assert parent is not None
+        first_prompt = _prompt_request_objects(fake)[-1].prompt
+        assert "## Authorship toggles" in first_prompt
+        runtime.skill_enable(chat_id, "manual")
+        runtime.skill_disable(chat_id, "review")
+        runtime.plugin_toggle("authorship", enabled=False, chat_id=chat_id)
+        assert parent.enabled_skills == ["manual"]
+        assert parent.disabled_skills == ["review"]
+        assert parent.plugin_overrides == {"authorship": False}
+
+        chat_dir = runtime.chat_dir(chat_id)
+        _write_fold_inputs(chat_dir)
+        assert "Manual fold complete" in runtime.manual_fold(chat_id).reply
+        result = runtime.process(chat_id, "post-fold prompt")
+        assert result.reply == "ok"
+
+        post_prompt = _prompt_request_objects(fake)[-1].prompt
+        assert "## Authorship toggles" not in post_prompt
+        new_record = runtime.active_record(chat_id)
+        assert new_record is not None
+        assert new_record.enabled_skills == ["manual"]
+        assert new_record.disabled_skills == ["review"]
+        assert new_record.plugin_overrides == {"authorship": False}
+        assert (chat_dir / ".devin" / "skills" / "manual" / "SKILL.md").exists()
+        assert not (chat_dir / ".devin" / "skills" / "review" / "SKILL.md").exists()
+
+        # Copied control-plane containers are isolated from the folded parent.
+        new_record.disabled_skills.append("mutation-probe")
+        new_record.plugin_overrides["mutation-probe"] = True
+        assert parent.disabled_skills == ["review"]
+        assert parent.plugin_overrides == {"authorship": False}
+        new_record.disabled_skills.remove("mutation-probe")
+        del new_record.plugin_overrides["mutation-probe"]
+
+        # The second ordinary boundary also preserves the inherited posture.
+        runtime.new_session(chat_id)
+        second_record = runtime.active_record(chat_id)
+        assert second_record is not None
+        assert second_record.enabled_skills == ["manual"]
+        assert second_record.disabled_skills == ["review"]
+        assert second_record.plugin_overrides == {"authorship": False}
+    finally:
+        runtime.shutdown()

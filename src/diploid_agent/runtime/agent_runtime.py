@@ -127,6 +127,10 @@ class AgentRuntime(RuntimeAPI):
         # in mid-flight and corrupt the session record.
         self._session_ops: set[str] = set()
         self._active_chat_skills: dict[str, set[str]] = {}
+        # Validated manual-fold source records scoped only for the post-fold
+        # boundary turn. They supply control-plane inheritance while no new
+        # active record exists yet; they never make the folded session active.
+        self._manual_fold_control_plane_parents: dict[str, tuple[object, SessionRecord]] = {}
         self._memory_managers: dict[str, MemoryManager] = {}
         self._plan_conclusion_enqueued: set[str] = set()
         self._router = ModelRouter(config)
@@ -160,6 +164,7 @@ class AgentRuntime(RuntimeAPI):
             config=config,
             plugins_fn=lambda: self._plugins,
             context_builder_fn=lambda: self.context_builder,
+            manual_fold_control_plane_parents=self._manual_fold_control_plane_parents,
         )
         self._store = self._chat_store.states
         self._runtime_metrics = RuntimeMetrics(
@@ -804,6 +809,21 @@ class AgentRuntime(RuntimeAPI):
 
     def active_record(self, chat_id: str) -> SessionRecord | None:
         return self._chat_store.active_record(chat_id)
+
+    def control_plane_record(self, chat_id: str) -> SessionRecord | None:
+        active = self.active_record(chat_id)
+        if active is not None:
+            return active
+        return self._chat_store.manual_fold_control_plane_parent(chat_id)
+
+    def set_manual_fold_control_plane_parent(self, chat_id: str, record: SessionRecord) -> object:
+        token = self._chat_store.set_manual_fold_control_plane_parent(chat_id, record)
+        self._plugins.control_plane_state_changed()
+        return token
+
+    def clear_manual_fold_control_plane_parent(self, chat_id: str, token: object) -> None:
+        self._chat_store.clear_manual_fold_control_plane_parent(chat_id, token)
+        self._plugins.control_plane_state_changed()
 
     def next_session_number(self, chat_id: str) -> int:
         return self._chat_store.next_session_number(chat_id)

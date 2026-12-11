@@ -328,6 +328,7 @@ class TurnPipeline(TurnComponent):
         turn_start: float,
         force_new_session: bool = False,
         label: str | None = None,
+        inheritance_record: SessionRecord | None = None,
         system_note: str | None = None,
         budget_notice: str | None = None,
         notice: str | None = None,
@@ -401,14 +402,18 @@ class TurnPipeline(TurnComponent):
                 record.applied_effort = result.applied_effort
                 record.enabled_mcp_servers = mcp_names
                 record.enabled_skills = sorted(skill_names)
-                if old_record is not None:
-                    # Per-chat config survives implicit session boundaries —
-                    # otherwise the next turn's default union re-adds a
-                    # disabled MCP and plugin toggles silently reset. Copy
-                    # rather than alias: the old record's containers must not
-                    # be mutated by later writes on the new record.
-                    record.disabled_mcp_servers = list(old_record.disabled_mcp_servers or [])
-                    record.plugin_overrides = dict(old_record.plugin_overrides or {})
+                control_plane_source = old_record if old_record is not None else inheritance_record
+                if control_plane_source is not None:
+                    # Per-chat config survives implicit and manual-fold session
+                    # boundaries — otherwise the next turn's default union
+                    # re-adds a disabled MCP and toggles silently reset. Copy
+                    # rather than alias: the source record's containers must
+                    # not be mutated by later writes on the new record.
+                    record.disabled_mcp_servers = list(
+                        control_plane_source.disabled_mcp_servers or []
+                    )
+                    record.disabled_skills = list(control_plane_source.disabled_skills or [])
+                    record.plugin_overrides = dict(control_plane_source.plugin_overrides or {})
                 self.runtime.chat_state(chat_id).sessions[record.session_number] = record
             else:
                 record = old_record

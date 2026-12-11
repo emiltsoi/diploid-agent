@@ -387,8 +387,18 @@ class PluginManager:
 
         return JsonStatePlugin(config, chat_id, self._sessions_root, self._runtime)
 
+    def control_plane_state_changed(self) -> None:
+        """Invalidate per-chat enabled-plugin caches after control-plane inheritance changes."""
+        self._generation += 1
+
     def _is_enabled_for(self, chat_id: str, config: PluginConfig) -> bool:
-        record = self._runtime.active_record(chat_id) if self._runtime else None
+        record = None
+        if self._runtime is not None:
+            control_plane_record = getattr(self._runtime, "control_plane_record", None)
+            if callable(control_plane_record):
+                record = control_plane_record(chat_id)
+            else:
+                record = self._runtime.active_record(chat_id)
         if record and record.plugin_overrides and config.name in record.plugin_overrides:
             return record.plugin_overrides[config.name]
         return config.enabled

@@ -334,6 +334,7 @@ class TurnSession(TurnComponent):
         # so later writes can't mutate the archived record.
         if record is not None:
             new_record.disabled_mcp_servers = list(record.disabled_mcp_servers or [])
+            new_record.disabled_skills = list(record.disabled_skills or [])
         new_record.enabled_skills = sorted(self.runtime._mcp_skills._active_skill_names(chat_id))
         # The synthetic activation prompt is the first sample of this ACP
         # session's context; stash it so _chars_per_token can calibrate from a

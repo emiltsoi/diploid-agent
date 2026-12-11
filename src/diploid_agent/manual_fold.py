@@ -141,6 +141,8 @@ class PendingRestoration:
     manifest_sha256: str
     restoration_sha256: str
     restoration_text: str
+    source_session_number: int
+    source_session_id: str
 
 
 @dataclass(frozen=True)
@@ -758,9 +760,16 @@ def read_pending_restoration(chat_dir: Path) -> PendingRestoration | None:
     if hashlib.sha256(manifest_bytes).hexdigest() != data["manifest_sha256"]:
         raise ManualFoldError("pending manifest digest mismatch")
     try:
-        validate_manifest(json.loads(manifest_bytes.decode("utf-8")))
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ManualFoldError(f"pending manifest is invalid JSON: {exc}") from exc
+    validate_manifest(manifest)
+    source_session_number = manifest["session"]["session_number"]
+    source_session_id = manifest["session"]["session_id"]
+    if isinstance(source_session_number, bool) or not isinstance(source_session_number, int):
+        raise ManualFoldError("pending manifest source session number is not an integer")
+    if not isinstance(source_session_id, str) or not source_session_id:
+        raise ManualFoldError("pending manifest source session id is not a non-empty string")
     return PendingRestoration(
         fold_id=str(data["fold_id"]),
         created_at=str(data["created_at"]),
@@ -769,6 +778,8 @@ def read_pending_restoration(chat_dir: Path) -> PendingRestoration | None:
         manifest_sha256=str(data["manifest_sha256"]),
         restoration_sha256=str(data["restoration_sha256"]),
         restoration_text=restoration_text,
+        source_session_number=source_session_number,
+        source_session_id=source_session_id,
     )
 
 

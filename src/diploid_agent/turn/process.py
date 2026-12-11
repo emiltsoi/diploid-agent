@@ -8,6 +8,7 @@ import time
 from diploid_agent.manual_fold import (
     RESTORATION_SENTINEL,
     ManualFoldError,
+    PendingRestoration,
     consume_pending_restoration,
     read_pending_restoration,
 )
@@ -41,6 +42,24 @@ class TurnProcess(TurnPipeline):
                 return True
         return False
 
+    def _manual_fold_control_plane_parent(
+        self, chat_id: str, pending: PendingRestoration
+    ) -> tuple[SessionRecord | None, str | None]:
+        """Resolve the folded source record for a validated pending restoration."""
+        parent = self.runtime.chat_state(chat_id).sessions.get(pending.source_session_number)
+        if (
+            parent is not None
+            and parent.manual_folded
+            and parent.chat_id == chat_id
+            and parent.session_id == pending.source_session_id
+        ):
+            return parent, None
+        return None, (
+            "The pending restoration's folded source session is missing, mismatched, "
+            "or not marked manual_folded. The pending injection was not consumed and "
+            "no session was created. Inspect /fold status, repair state, or use /fold cancel."
+        )
+
     def process(
         self,
         chat_id: str,
@@ -53,6 +72,40 @@ class TurnProcess(TurnPipeline):
         wake_event: WakeEvent | None = None,
         other_instance_running: bool = False,
         notify: bool = True,
+    ) -> ChatResult:
+        """Run the turn and clear any manual-fold control-plane scope it owns."""
+        control_plane_scope: dict[str, object] = {}
+        try:
+            return self._process_impl(
+                chat_id,
+                user_message,
+                model=model,
+                reply_to=reply_to,
+                reply_to_is_bot=reply_to_is_bot,
+                reply_to_message_id=reply_to_message_id,
+                wake_event=wake_event,
+                other_instance_running=other_instance_running,
+                notify=notify,
+                control_plane_scope=control_plane_scope,
+            )
+        finally:
+            scoped_token = control_plane_scope.get("token")
+            if scoped_token is not None:
+                self.runtime.clear_manual_fold_control_plane_parent(chat_id, scoped_token)
+
+    def _process_impl(
+        self,
+        chat_id: str,
+        user_message: str,
+        *,
+        model: str | None = None,
+        reply_to: str | None = None,
+        reply_to_is_bot: bool | None = None,
+        reply_to_message_id: int | None = None,
+        wake_event: WakeEvent | None = None,
+        other_instance_running: bool = False,
+        notify: bool = True,
+        control_plane_scope: dict[str, object] | None = None,
     ) -> ChatResult:
         """Send a message to the persona session and return the reply.
 
@@ -96,6 +149,22 @@ class TurnProcess(TurnPipeline):
                         "Use /fold status and /fold cancel if you intend to discard the pending injection."
                     ),
                 )
+            control_plane_parent: SessionRecord | None = None
+            if pending_restoration is not None:
+                control_plane_parent, parent_error = self._manual_fold_control_plane_parent(
+                    chat_id, pending_restoration
+                )
+                if parent_error is not None or control_plane_parent is None:
+                    return ChatResult(
+                        reply="Manual-fold control-plane state is unsafe; the turn was not started.",
+                        notice=parent_error
+                        or "The pending restoration's folded source session could not be resolved.",
+                    )
+                token = self.runtime.set_manual_fold_control_plane_parent(
+                    chat_id, control_plane_parent
+                )
+                if control_plane_scope is not None:
+                    control_plane_scope["token"] = token
             current_model = self.runtime._prompts.model(record)
             route = self.runtime._prompts.resolve_model(chat_id, user_message, record)
             if route.budget_exceeded:
@@ -358,6 +427,7 @@ class TurnProcess(TurnPipeline):
                 continue_word=continue_word,
                 turn_start=turn_start,
                 force_new_session=force_new_session,
+                inheritance_record=control_plane_parent,
                 system_note=resend_system_note,
                 budget_notice=budget_notice,
                 notice=notice,
