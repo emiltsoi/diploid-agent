@@ -105,7 +105,7 @@ class TurnProcess(TurnPipeline):
         wake_event: WakeEvent | None = None,
         other_instance_running: bool = False,
         notify: bool = True,
-        control_plane_scope: dict[str, object] | None = None,
+        control_plane_scope: dict[str, object],
     ) -> ChatResult:
         """Send a message to the persona session and return the reply.
 
@@ -163,8 +163,7 @@ class TurnProcess(TurnPipeline):
                 token = self.runtime.set_manual_fold_control_plane_parent(
                     chat_id, control_plane_parent
                 )
-                if control_plane_scope is not None:
-                    control_plane_scope["token"] = token
+                control_plane_scope["token"] = token
             current_model = self.runtime._prompts.model(record)
             route = self.runtime._prompts.resolve_model(chat_id, user_message, record)
             if route.budget_exceeded:

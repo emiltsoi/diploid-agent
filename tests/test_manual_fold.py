@@ -566,3 +566,30 @@ def test_manual_fold_preserves_skill_and_plugin_control_plane(tmp_path: Path) ->
         assert second_record.plugin_overrides == {"authorship": False}
     finally:
         runtime.shutdown()
+
+
+def test_manual_fold_control_plane_scope_cleared_on_turn_error(tmp_path: Path, monkeypatch) -> None:
+    runtime, fake = _runtime(tmp_path)
+    chat_id = "chat-fold-error-cleanup"
+    try:
+        runtime.process(chat_id, "hello")
+        chat_dir = runtime.chat_dir(chat_id)
+        _write_fold_inputs(chat_dir)
+        assert "Manual fold complete" in runtime.manual_fold(chat_id).reply
+
+        prompt_calls = []
+
+        def failing_prompt(*args, **kwargs):
+            prompt_calls.append((args, kwargs))
+            raise RuntimeError("post-fold engine exploded")
+
+        monkeypatch.setattr(fake, "prompt", failing_prompt)
+        result = runtime.process(chat_id, "post-fold prompt")
+
+        assert prompt_calls
+        assert "Unexpected error: post-fold engine exploded" in result.reply
+        assert runtime._chat_store.manual_fold_control_plane_parent(chat_id) is None
+        assert runtime.active_record(chat_id) is None
+        assert not pending_path(chat_dir).exists()
+    finally:
+        runtime.shutdown()
