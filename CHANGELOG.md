@@ -1,8 +1,22 @@
 # Changelog
 
-## 0.6.16 — 2026-11-29
+## 0.6.16 — 2026-12-12
 
 ### Added
+
+- **Harness-managed manual-fold seam**: operators can archive the active
+  session with `/fold`, write a deterministic restoration artifact under
+  `sessions/<chat>/manual-folds/`, and inject that bundle exactly once into
+  the first prompt of the fresh post-fold session. `/fold status` is read-only
+  and `/fold cancel` clears only the pending injection; substrate `/compact`
+  is not invoked.
+- **Manual-fold control-plane inheritance**: the first post-fold session
+  inherits the folded parent session's per-chat MCP enable/disable posture,
+  skill enable/disable posture, and plugin overrides. MCP resolution unions
+  current defaults with the parent's effective enabled set and then applies
+  the parent's explicit disables; missing, mismatched, or non-folded parent
+  metadata fails closed before pending-marker consumption or fresh-session
+  creation.
 
 - **Restart-continuation contract** for graceful service restarts:
   continuation-capable doors can carry either structured `intent.probes` or
