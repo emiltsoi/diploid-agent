@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.6.17 — 2026-12-15
+
+### Fixed
+
+- **Manual-fold delivery recovery**: pending restoration markers now carry
+  lifecycle truth (`pending` or `uncertain`), transition before the first
+  post-fold engine invocation, and are consumed only after that invocation
+  returns. Post-invocation failures fail closed with durable delivery
+  receipts, ordinary continuation/rehydration suppression, and operator
+  visibility instead of silently zero-delivering the restoration bundle.
+- **Manual-fold operator recovery**: `/fold recover` re-arms a validated
+  uncertain restoration exactly once with explicit operator judgment, while
+  cancellation refuses to erase post-dispatch uncertainty. The HTTP `/fold`
+  schema now accepts `recover`, and Telegram help documents the recovery
+  action.
+
 ## 0.6.16 — 2026-12-12
 
 ### Added
