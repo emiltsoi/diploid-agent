@@ -25,11 +25,14 @@ from diploid_agent.config import ManualFoldConfig
 from diploid_agent.models import SessionRecord
 
 SEAM_SCHEMA = "manual-fold-seam/v1"
-PENDING_SCHEMA = "manual-fold-pending/v1"
+PENDING_SCHEMA_V1 = "manual-fold-pending/v1"
+PENDING_SCHEMA = "manual-fold-pending/v2"
 RESTORATION_SENTINEL = "<!-- manual-fold-restoration:v1 -->"
 MANIFEST_NAME = "manifest.json"
 RESTORATION_NAME = "restoration.md"
 PENDING_NAME = "pending.json"
+DELIVERY_NAME = "delivery.json"
+DELIVERY_SCHEMA = "manual-fold-delivery/v1"
 FOLDS_DIR = "manual-folds"
 
 _COMPRESSIBLE_ORDER = (
@@ -100,7 +103,7 @@ _SOURCE_KEYS = {
 _OPEN_ITEMS_KEYS = {"state", "path", "sha256", "bytes", "line_count", "lines"}
 _OPEN_ITEM_LINE_KEYS = {"index", "sha256", "bytes"}
 _RESTORATION_KEYS = {"path", "sha256", "bytes", "estimated_tokens"}
-_PENDING_KEYS = {
+_PENDING_V1_KEYS = {
     "schema",
     "chat_id",
     "fold_id",
@@ -110,6 +113,13 @@ _PENDING_KEYS = {
     "restoration_path",
     "restoration_sha256",
 }
+_PENDING_KEYS = _PENDING_V1_KEYS | {
+    "lifecycle_state",
+    "state_updated_at",
+    "failure",
+    "rearm_count",
+}
+_PENDING_STATES = {"pending", "uncertain"}
 
 
 class ManualFoldError(ValueError):
@@ -143,6 +153,9 @@ class PendingRestoration:
     restoration_text: str
     source_session_number: int
     source_session_id: str
+    lifecycle_state: str = "pending"
+    failure: str = ""
+    rearm_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -430,12 +443,28 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
 
 
 def validate_pending(data: dict[str, Any]) -> None:
-    """Validate the closed ``manual-fold-pending/v1`` marker shape."""
+    """Validate a v1 or v2 manual-fold pending marker shape."""
     if not isinstance(data, dict):
         raise ManualFoldError("pending marker is not an object")
+    schema = data.get("schema")
+    if schema == PENDING_SCHEMA_V1:
+        _validate_exact_keys(data, _PENDING_V1_KEYS, "pending marker")
+        return
+    if schema != PENDING_SCHEMA:
+        raise ManualFoldError(f"unsupported pending schema {schema!r}")
     _validate_exact_keys(data, _PENDING_KEYS, "pending marker")
-    if data["schema"] != PENDING_SCHEMA:
-        raise ManualFoldError(f"unsupported pending schema {data['schema']!r}")
+    if data["lifecycle_state"] not in _PENDING_STATES:
+        raise ManualFoldError("pending marker lifecycle state is unsupported")
+    if not isinstance(data["state_updated_at"], str) or not data["state_updated_at"]:
+        raise ManualFoldError("pending marker state timestamp is not a non-empty string")
+    if not isinstance(data["failure"], str):
+        raise ManualFoldError("pending marker failure is not a string")
+    if (
+        isinstance(data["rearm_count"], bool)
+        or not isinstance(data["rearm_count"], int)
+        or data["rearm_count"] < 0
+    ):
+        raise ManualFoldError("pending marker rearm count is not a non-negative integer")
 
 
 def manual_fold_root(chat_dir: Path) -> Path:
@@ -708,6 +737,10 @@ def write_pending_marker(
         "manifest_sha256": artifact.manifest_sha256,
         "restoration_path": _relative_to_chat(artifact.restoration_path, chat_dir),
         "restoration_sha256": artifact.restoration_sha256,
+        "lifecycle_state": "pending",
+        "state_updated_at": created,
+        "failure": "",
+        "rearm_count": 0,
     }
     validate_pending(data)
     _write_text_atomic(
@@ -780,6 +813,75 @@ def read_pending_restoration(chat_dir: Path) -> PendingRestoration | None:
         restoration_text=restoration_text,
         source_session_number=source_session_number,
         source_session_id=source_session_id,
+        lifecycle_state=str(data.get("lifecycle_state") or "pending"),
+        failure=str(data.get("failure") or ""),
+        rearm_count=int(data.get("rearm_count") or 0),
+    )
+
+
+def transition_pending_restoration(
+    chat_dir: Path, fold_id: str, state: str, *, failure: str = "", rearm: bool = False
+) -> None:
+    """Transition a validated pending marker state atomically."""
+    if state not in _PENDING_STATES:
+        raise ManualFoldError(f"unsupported manual-fold lifecycle state {state!r}")
+    marker = pending_path(chat_dir)
+    data = _read_json(marker, "pending manual-fold marker")
+    validate_pending(data)
+    if data.get("fold_id") != fold_id:
+        raise ManualFoldError("pending manual-fold marker changed while it was being transitioned")
+    if data.get("schema") == PENDING_SCHEMA_V1:
+        data.update({"schema": PENDING_SCHEMA, "rearm_count": 0})
+    data["lifecycle_state"] = state
+    data["state_updated_at"] = _iso_time(time.time())
+    data["failure"] = failure
+    if rearm:
+        data["rearm_count"] = int(data.get("rearm_count") or 0) + 1
+    validate_pending(data)
+    _write_text_atomic(
+        marker, json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+    )
+
+
+def recover_pending_restoration(chat_dir: Path) -> PendingRestoration:
+    """Explicitly re-arm an uncertain restoration after operator inspection."""
+    pending = read_pending_restoration(chat_dir)
+    if pending is None:
+        raise ManualFoldError("no manual-fold restoration is available to recover")
+    if pending.lifecycle_state != "uncertain":
+        raise ManualFoldError("only an uncertain manual-fold restoration can be recovered")
+    transition_pending_restoration(chat_dir, pending.fold_id, "pending", failure="", rearm=True)
+    recovered = read_pending_restoration(chat_dir)
+    if recovered is None or recovered.lifecycle_state != "pending":
+        raise ManualFoldError("manual-fold restoration recovery did not produce a pending state")
+    return recovered
+
+
+def delivery_receipt_path(chat_dir: Path, manifest_relative: str) -> Path:
+    """Return the delivery-receipt path beside a validated manifest."""
+    return _artifact_path(chat_dir, manifest_relative, "manifest path").parent / DELIVERY_NAME
+
+
+def write_delivery_receipt(
+    chat_dir: Path, marker_data: dict[str, Any], state: str, *, failure: str = ""
+) -> None:
+    """Persist a compact terminal delivery receipt before removing a pending marker."""
+    if state not in {"completed", "cancelled"}:
+        raise ManualFoldError(f"unsupported manual-fold delivery receipt state {state!r}")
+    receipt = {
+        "schema": DELIVERY_SCHEMA,
+        "chat_id": str(marker_data["chat_id"]),
+        "fold_id": str(marker_data["fold_id"]),
+        "created_at": _iso_time(time.time()),
+        "state": state,
+        "failure": failure,
+        "rearm_count": int(marker_data.get("rearm_count") or 0),
+        "manifest_sha256": str(marker_data["manifest_sha256"]),
+        "restoration_sha256": str(marker_data["restoration_sha256"]),
+    }
+    path = delivery_receipt_path(chat_dir, str(marker_data["manifest_path"]))
+    _write_text_atomic(
+        path, json.dumps(receipt, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
     )
 
 
@@ -791,6 +893,11 @@ def consume_pending_restoration(chat_dir: Path, fold_id: str) -> None:
         validate_pending(data)
         if data.get("fold_id") != fold_id:
             raise ManualFoldError("pending manual-fold marker changed while it was being consumed")
+        if str(data.get("lifecycle_state") or "pending") != "uncertain":
+            raise ManualFoldError(
+                "manual-fold completion requires an uncertain post-invocation marker"
+            )
+        write_delivery_receipt(chat_dir, data, "completed")
     try:
         marker.unlink(missing_ok=True)
     except OSError as exc:
@@ -801,6 +908,14 @@ def cancel_pending_restoration(chat_dir: Path) -> bool:
     """Remove any pending marker. Returns True when one existed."""
     marker = pending_path(chat_dir)
     existed = marker.exists()
+    if existed:
+        data = _read_json(marker, "pending manual-fold marker")
+        validate_pending(data)
+        if str(data.get("lifecycle_state") or "pending") != "pending":
+            raise ManualFoldError(
+                "only a not-yet-dispatched pending manual-fold marker can be cancelled"
+            )
+        write_delivery_receipt(chat_dir, data, "cancelled")
     try:
         marker.unlink(missing_ok=True)
     except OSError as exc:
@@ -823,6 +938,9 @@ def manual_fold_status(chat_dir: Path) -> dict[str, Any]:
             "created_at": pending.created_at,
             "restoration_path": str(pending.restoration_path),
             "restoration_sha256": pending.restoration_sha256,
+            "lifecycle_state": pending.lifecycle_state,
+            "failure": pending.failure,
+            "rearm_count": pending.rearm_count,
         }
 
     manifests = sorted(root.glob(f"*/{MANIFEST_NAME}")) if root.exists() else []
@@ -840,6 +958,18 @@ def manual_fold_status(chat_dir: Path) -> dict[str, Any]:
                 "manifest_path": str(latest),
                 "manifest_sha256": hashlib.sha256(latest.read_bytes()).hexdigest(),
             }
+            receipt_path = latest.parent / DELIVERY_NAME
+            if receipt_path.exists():
+                try:
+                    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+                    if receipt.get("schema") == DELIVERY_SCHEMA:
+                        status["delivery"] = receipt
+                    else:
+                        status["errors"].append(
+                            "manual-fold delivery receipt schema is unsupported"
+                        )
+                except (OSError, json.JSONDecodeError) as exc:
+                    status["errors"].append(f"manual-fold delivery receipt is invalid: {exc}")
         except (OSError, json.JSONDecodeError, ManualFoldError) as exc:
             status["errors"].append(f"latest manual-fold manifest is invalid: {exc}")
     return status

@@ -17,6 +17,11 @@ from typing import Any
 
 from diploid_agent.acp_client import AcpSessionStaleError
 from diploid_agent.engine import TurnRequest, TurnResult
+from diploid_agent.manual_fold import (
+    ManualFoldError,
+    consume_pending_restoration,
+    transition_pending_restoration,
+)
 from diploid_agent.models import ActiveTurn, ChatResult, SessionRecord, final_segment_reply
 from diploid_agent.plugins.base import TurnInfo
 from diploid_agent.plugins.contexts import (
@@ -66,6 +71,7 @@ class TurnPipeline(TurnComponent):
         memory_flags: dict[str, bool],
         request_timeout: float | None = None,
         rehydrate_kwargs: dict[str, Any] | None = None,
+        manual_fold_pending: Any | None = None,
     ) -> EngineCallOutcome | ChatResult:
         """Run the engine call with hooks, error classification, and rehydration.
 
@@ -110,6 +116,16 @@ class TurnPipeline(TurnComponent):
                 ),
             )
             if isinstance(call_ctx, ChatResult):
+                if manual_fold_pending is not None:
+                    notice = (
+                        call_ctx.notice
+                        or "A plugin short-circuited the turn before engine invocation."
+                    )
+                    notice += (
+                        " Manual-fold restoration was not delivered and remains pending; "
+                        "no post-fold session was created."
+                    )
+                    return ChatResult(reply=call_ctx.reply, notice=notice)
                 result = TurnResult(
                     reply=call_ctx.reply,
                     session_id=call_ctx.session_id,
@@ -122,12 +138,40 @@ class TurnPipeline(TurnComponent):
             else:
                 is_short_circuit = False
                 if is_new or force_new_session:
+                    if manual_fold_pending is not None:
+                        try:
+                            transition_pending_restoration(
+                                self.runtime.chat_dir(chat_id),
+                                manual_fold_pending.fold_id,
+                                "uncertain",
+                                failure="engine prompt invocation started",
+                            )
+                        except (ManualFoldError, OSError) as exc:
+                            return ChatResult(
+                                reply="Manual-fold restoration could not be armed safely.",
+                                notice=(
+                                    f"{exc}. The prompt was not dispatched; the pending injection remains armed."
+                                ),
+                            )
                     result = self.runtime.call_engine_unlocked(
                         self.runtime.engine.prompt,
                         call_ctx.request,
                         on_chunk=call_ctx.on_chunk,
                         on_update=call_ctx.on_update,
                     )
+                    if manual_fold_pending is not None:
+                        try:
+                            consume_pending_restoration(
+                                self.runtime.chat_dir(chat_id), manual_fold_pending.fold_id
+                            )
+                        except (ManualFoldError, OSError) as exc:
+                            return ChatResult(
+                                reply="Manual-fold delivery evidence could not be completed safely.",
+                                notice=(
+                                    f"{exc}. The engine invocation returned, but completion bookkeeping failed; "
+                                    "the marker remains fail-closed. Inspect /fold status."
+                                ),
+                            )
                     active.session_id = result.session_id
                     session_id = result.session_id
                 else:
@@ -245,6 +289,15 @@ class TurnPipeline(TurnComponent):
                     notice="The turn stopped due to an unexpected error.",
                 )
 
+            if manual_fold_pending is not None:
+                return ChatResult(
+                    reply=f"Could not complete the first post-fold prompt: {exc}",
+                    notice=(
+                        "Manual-fold restoration delivery is uncertain because the engine invocation had begun. "
+                        "Automatic rehydration was suppressed; inspect /fold status and use /fold recover after operator review."
+                    ),
+                )
+
             ret = self.rehydrate._rehydrate(
                 chat_id,
                 user_message,
@@ -267,10 +320,18 @@ class TurnPipeline(TurnComponent):
             active.session_id = result.session_id
             reply = active.final_reply_text(result.reply)
 
+        if manual_fold_pending is not None and not result.reply and not result.partial:
+            rehydrate_notice = join_notices(
+                rehydrate_notice,
+                "The first post-fold engine reply was empty; automatic rehydration was suppressed "
+                "because the restoration invocation already returned and was marked delivered.",
+            )
         # If a prompt came back with a genuinely empty reply, the ACP session is
         # almost certainly stale. Rehydrate once. Use the raw ACP reply so a
-        # thought-only prefix does not look empty.
-        if not result.reply and not result.partial:
+        # thought-only prefix does not look empty. A manual-fold first delivery
+        # must not use that path: rehydrating would orphan the session that
+        # received the restoration bundle after the completed receipt was written.
+        if not result.reply and not result.partial and manual_fold_pending is None:
             empty_id = session_id or (old_record.session_id if old_record else "unknown")
             logger.warning(
                 "ACP session %s returned an empty reply; rehydrating for %s",

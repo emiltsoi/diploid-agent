@@ -16,6 +16,7 @@ from diploid_agent.manual_fold import (
     cancel_pending_restoration,
     manual_fold_status,
     read_pending_restoration,
+    recover_pending_restoration,
     write_manual_fold,
     write_pending_marker,
 )
@@ -531,11 +532,20 @@ class TurnSession(TurnComponent):
         lines = ["Manual fold status:"]
         pending = status.get("pending")
         if pending:
+            state = pending.get("lifecycle_state", "pending")
             lines.append(
                 "- pending restoration: "
                 f"{pending['fold_id']} created {pending['created_at']} "
+                f"state={state} rearm_count={pending.get('rearm_count', 0)} "
                 f"(sha256 {pending['restoration_sha256']})"
             )
+            if pending.get("failure"):
+                lines.append(f"  failure: {pending['failure']}")
+            if state == "uncertain":
+                lines.append(
+                    "  next safe action: inspect the fold artifact/session state, then use "
+                    "/fold recover to re-arm validated delivery; /fold cancel refuses uncertain state"
+                )
         else:
             lines.append("- pending restoration: none")
         last = status.get("last_fold")
@@ -550,6 +560,15 @@ class TurnSession(TurnComponent):
             lines.append(f"  artifact: {last['manifest_path']}")
         else:
             lines.append("- last fold: none")
+        delivery = status.get("delivery")
+        if delivery:
+            lines.append(
+                "- delivery: "
+                f"{delivery['state']} at {delivery['created_at']} "
+                f"rearm_count={delivery.get('rearm_count', 0)}"
+            )
+            if delivery.get("failure"):
+                lines.append(f"  delivery failure: {delivery['failure']}")
         for error in status.get("errors") or []:
             lines.append(f"- error: {error}")
         return "\n".join(lines)
@@ -570,21 +589,62 @@ class TurnSession(TurnComponent):
         if action == "status":
             return ChatResult(reply=self._format_manual_fold_status(manual_fold_status(chat_dir)))
         if action == "cancel":
-            try:
-                existed = cancel_pending_restoration(chat_dir)
-            except ManualFoldError as exc:
-                return ChatResult(
-                    reply="Could not cancel the pending manual fold.", notice=str(exc)
-                )
+            if (busy := self._session_op_busy(chat_id, queue=None)) is not None:
+                return busy
+            with self._hold_session_op(chat_id):
+                try:
+                    pending = read_pending_restoration(chat_dir)
+                    if pending is not None and pending.lifecycle_state == "uncertain":
+                        return ChatResult(
+                            reply="Refusing to cancel an uncertain manual-fold restoration.",
+                            notice=(
+                                "Dispatch already began, so cancellation cannot truthfully erase the uncertainty. "
+                                "Inspect /fold status and use /fold recover to re-arm validated delivery."
+                            ),
+                        )
+                    existed = cancel_pending_restoration(chat_dir)
+                except ManualFoldError as exc:
+                    return ChatResult(
+                        reply="Could not cancel the pending manual fold.", notice=str(exc)
+                    )
             if existed:
                 return ChatResult(
                     reply="Pending manual-fold restoration cleared.",
                     notice="An already-folded session remains archived; cancellation does not undo the fold.",
                 )
             return ChatResult(reply="No pending manual-fold restoration to cancel.")
+        if action == "recover":
+            if self.runtime._restart_draining.is_set():
+                return ChatResult(
+                    reply="Manual-fold recovery refused because the service is draining for restart.",
+                    notice="No recovery state was mutated. Retry after the restart settles.",
+                )
+            if (busy := self._session_op_busy(chat_id, queue=None)) is not None:
+                return busy
+            with self._hold_session_op(chat_id):
+                if self.runtime.active_record(chat_id) is not None:
+                    return ChatResult(
+                        reply="Manual-fold recovery refused while a live session record exists.",
+                        notice=(
+                            "Resolve or archive the live session first; recovery does not undo the original fold "
+                            "or resurrect the archived session."
+                        ),
+                    )
+                try:
+                    recovered = recover_pending_restoration(chat_dir)
+                except ManualFoldError as exc:
+                    return ChatResult(reply="Manual-fold recovery failed closed.", notice=str(exc))
+                return ChatResult(
+                    reply=f"Manual-fold restoration re-armed for fold {recovered.fold_id}.",
+                    notice=(
+                        "The next ordinary prompt will attempt exactly one validated delivery. "
+                        "Recovery does not undo the original fold or resurrect the archived session."
+                    ),
+                )
         if action != "fold":
             return ChatResult(
-                reply="Unknown /fold action.", notice="Use /fold, /fold status, or /fold cancel."
+                reply="Unknown /fold action.",
+                notice="Use /fold, /fold status, /fold cancel, or /fold recover.",
             )
 
         if self.runtime._restart_draining.is_set():
@@ -661,7 +721,7 @@ class TurnSession(TurnComponent):
             except Exception as exc:  # noqa: BLE001 — fail closed and disarm the pending injection
                 try:
                     cancel_pending_restoration(chat_dir)
-                except ManualFoldError:
+                except (ManualFoldError, OSError):
                     pass
                 return ChatResult(
                     reply="Manual fold failed while archiving the active session.",

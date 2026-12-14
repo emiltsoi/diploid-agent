@@ -147,7 +147,7 @@ _BOT_MENU: tuple[tuple[str, str], ...] = (
     ("models", "list ACP models"),
     ("model", "switch model [--in-place] [--effort <level>] <name>"),
     ("new", "fresh session, keep chat memory"),
-    ("fold", "manual fold seam [status|cancel]"),
+    ("fold", "manual fold seam [status|cancel|recover]"),
     ("stop", "cancel the current turn"),
     ("continue", "resume after a partial reply or timeout"),
     ("restart", "restart the ACP transport"),
@@ -806,10 +806,10 @@ class TelegramCommandMixin:
             return True
         if command == "/fold":
             action = arg.strip().lower() or "fold"
-            if action not in {"fold", "status", "cancel"}:
+            if action not in {"fold", "status", "cancel", "recover"}:
                 self._send_text(
                     chat_id,
-                    "Usage: /fold [status|cancel]",
+                    "Usage: /fold [status|cancel|recover]",
                     reply_to_message_id=chat_input.message_id,
                 )
             else:

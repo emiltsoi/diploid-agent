@@ -9,7 +9,6 @@ from diploid_agent.manual_fold import (
     RESTORATION_SENTINEL,
     ManualFoldError,
     PendingRestoration,
-    consume_pending_restoration,
     read_pending_restoration,
 )
 from diploid_agent.models import (
@@ -142,11 +141,30 @@ class TurnProcess(TurnPipeline):
                     notice=str(exc),
                 )
             if pending_restoration is not None and record is not None:
-                return ChatResult(
-                    reply="Manual-fold state is inconsistent; the turn was not started.",
-                    notice=(
+                if pending_restoration.lifecycle_state == "uncertain":
+                    notice = (
+                        "An uncertain manual-fold restoration exists alongside a live session record. "
+                        "Inspect /fold status; resolve the live session before using /fold recover. "
+                        "/fold cancel refuses uncertain delivery state."
+                    )
+                else:
+                    notice = (
                         "A pending restoration exists alongside a live session record. "
                         "Use /fold status and /fold cancel if you intend to discard the pending injection."
+                    )
+                return ChatResult(
+                    reply="Manual-fold state is inconsistent; the turn was not started.",
+                    notice=notice,
+                )
+            if (
+                pending_restoration is not None
+                and pending_restoration.lifecycle_state == "uncertain"
+            ):
+                return ChatResult(
+                    reply="Manual-fold restoration delivery is uncertain; the turn was not started.",
+                    notice=(
+                        "The first post-fold engine invocation started but delivery was not proven. "
+                        "Inspect /fold status; use /fold recover to re-arm the validated bundle after operator inspection."
                     ),
                 )
             control_plane_parent: SessionRecord | None = None
@@ -278,27 +296,17 @@ class TurnProcess(TurnPipeline):
                 notice = pctx.notice
                 memory_flags = pctx.memory_flags
                 use_model = pctx.model or use_model
-                if pending_restoration is not None:
-                    if (
-                        pending_restoration.restoration_text not in prompt
-                        or prompt.count(RESTORATION_SENTINEL) != 1
-                    ):
-                        return ChatResult(
-                            reply="Manual-fold restoration could not be embedded safely.",
-                            notice=(
-                                "The pending injection was not consumed and no session mutation "
-                                "was performed. Inspect prompt slot policy or use /fold cancel."
-                            ),
-                        )
-                    try:
-                        consume_pending_restoration(
-                            self.runtime.chat_dir(chat_id), pending_restoration.fold_id
-                        )
-                    except ManualFoldError as exc:
-                        return ChatResult(
-                            reply="Manual-fold restoration could not be consumed safely.",
-                            notice=str(exc),
-                        )
+                if pending_restoration is not None and (
+                    pending_restoration.restoration_text not in prompt
+                    or prompt.count(RESTORATION_SENTINEL) != 1
+                ):
+                    return ChatResult(
+                        reply="Manual-fold restoration could not be embedded safely.",
+                        notice=(
+                            "The pending injection was not consumed and no session mutation "
+                            "was performed. Inspect prompt slot policy or use /fold cancel."
+                        ),
+                    )
                 session_number = self.runtime.next_session_number(chat_id)
                 cwd = self.runtime.chat_dir(chat_id)
                 cwd.mkdir(parents=True, exist_ok=True)
@@ -400,6 +408,7 @@ class TurnProcess(TurnPipeline):
                 stream=stream,
                 memory_flags=memory_flags,
                 request_timeout=self.runtime.config.engine.timeout,
+                manual_fold_pending=pending_restoration,
                 rehydrate_kwargs={
                     "reply_to": reply_to,
                     "reply_to_is_bot": reply_to_is_bot,

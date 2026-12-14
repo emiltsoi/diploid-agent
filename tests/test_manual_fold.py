@@ -112,6 +112,9 @@ def test_manual_fold_archives_and_injects_restoration_exactly_once(tmp_path: Pat
         assert "stable synthetic state" in prompts[1]
         assert "synthetic open item" in prompts[1]
         assert not pending_path(chat_dir).exists()
+        delivery = manual_fold_status(chat_dir)["delivery"]
+        assert delivery["state"] == "completed"
+        assert delivery["rearm_count"] == 0
 
         fake.replies = ["follow-up reply"]
         follow = runtime.process("chat-fold", "ordinary follow-up")
@@ -141,6 +144,7 @@ def test_manual_fold_cancel_clears_pending_without_reopening_session(tmp_path: P
         cancel = runtime.manual_fold("chat-cancel", action="cancel")
         assert "cleared" in cancel.reply
         assert not pending_path(chat_dir).exists()
+        assert manual_fold_status(chat_dir)["delivery"]["state"] == "cancelled"
         assert runtime.active_record("chat-cancel") is None
         assert runtime.chat_state("chat-cancel").sessions[record.session_number].manual_folded
         again = runtime.manual_fold("chat-cancel", action="cancel")
@@ -355,7 +359,7 @@ def test_telegram_fold_command_forwards_action() -> None:
     assert host.results[0]["reply"] == "fold status"
 
     host._handle_command(ChatInput(chat_id=42, message_id=2, text="/fold nope"), "/fold", "nope")
-    assert host.texts[-1] == "Usage: /fold [status|cancel]"
+    assert host.texts[-1] == "Usage: /fold [status|cancel|recover]"
 
 
 def test_manual_fold_pending_restoration_survives_harness_restart(tmp_path: Path) -> None:
@@ -578,6 +582,7 @@ def test_manual_fold_control_plane_scope_cleared_on_turn_error(tmp_path: Path, m
         assert "Manual fold complete" in runtime.manual_fold(chat_id).reply
 
         prompt_calls = []
+        original_prompt = fake.prompt
 
         def failing_prompt(*args, **kwargs):
             prompt_calls.append((args, kwargs))
@@ -590,6 +595,259 @@ def test_manual_fold_control_plane_scope_cleared_on_turn_error(tmp_path: Path, m
         assert "Unexpected error: post-fold engine exploded" in result.reply
         assert runtime._chat_store.manual_fold_control_plane_parent(chat_id) is None
         assert runtime.active_record(chat_id) is None
+        assert pending_path(chat_dir).exists()
+        status = manual_fold_status(chat_dir)
+        assert status["pending"]["lifecycle_state"] == "uncertain"
+        assert "engine prompt invocation started" in status["pending"]["failure"]
+
+        calls_after_failure = len(prompt_calls)
+        blocked = runtime.process(chat_id, "must not continue automatically")
+        assert "delivery is uncertain" in blocked.reply
+        assert len(prompt_calls) == calls_after_failure
+
+        cancel = runtime.manual_fold(chat_id, action="cancel")
+        assert "Refusing to cancel" in cancel.reply
+        recovered = runtime.manual_fold(chat_id, action="recover")
+        assert "re-armed" in recovered.reply
+        status = manual_fold_status(chat_dir)
+        assert status["pending"]["lifecycle_state"] == "pending"
+        assert status["pending"]["rearm_count"] == 1
+
+        monkeypatch.setattr(fake, "prompt", original_prompt)
+        result = runtime.process(chat_id, "recovered post-fold prompt")
+        assert result.reply == "ok"
         assert not pending_path(chat_dir).exists()
+        delivery = manual_fold_status(chat_dir)["delivery"]
+        assert delivery["state"] == "completed"
+        assert delivery["rearm_count"] == 1
+        prompts = _prompt_entries(fake)
+        assert prompts[-1].count(RESTORATION_SENTINEL) == 1
+    finally:
+        runtime.shutdown()
+
+
+def test_manual_fold_plugin_short_circuit_leaves_pending_armed(tmp_path: Path, monkeypatch) -> None:
+    from diploid_agent.models import ChatResult
+
+    runtime, fake = _runtime(tmp_path)
+    chat_id = "chat-fold-plugin-short-circuit"
+    try:
+        runtime.process(chat_id, "hello")
+        chat_dir = runtime.chat_dir(chat_id)
+        _write_fold_inputs(chat_dir)
+        assert "Manual fold complete" in runtime.manual_fold(chat_id).reply
+        prompt_calls_before = len(_prompt_entries(fake))
+
+        def short_circuit(_chat_id, _ctx):
+            return ChatResult(reply="plugin handled without engine", notice="short-circuit")
+
+        monkeypatch.setattr(runtime._plugins, "before_engine_call", short_circuit)
+        result = runtime.process(chat_id, "post-fold prompt")
+        assert result.reply == "plugin handled without engine"
+        assert "remains pending" in (result.notice or "")
+        assert len(_prompt_entries(fake)) == prompt_calls_before
+        assert runtime.active_record(chat_id) is None
+        status = manual_fold_status(chat_dir)
+        assert status["pending"]["lifecycle_state"] == "pending"
+        assert pending_path(chat_dir).exists()
+    finally:
+        runtime.shutdown()
+
+
+def test_manual_fold_v1_pending_marker_remains_valid_and_delivers(tmp_path: Path) -> None:
+    runtime, fake = _runtime(tmp_path)
+    chat_id = "chat-fold-v1-pending"
+    try:
+        runtime.process(chat_id, "hello")
+        chat_dir = runtime.chat_dir(chat_id)
+        _write_fold_inputs(chat_dir)
+        assert "Manual fold complete" in runtime.manual_fold(chat_id).reply
+        marker = pending_path(chat_dir)
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        assert data["schema"] == "manual-fold-pending/v2"
+        for key in ("lifecycle_state", "state_updated_at", "failure", "rearm_count"):
+            data.pop(key)
+        data["schema"] = "manual-fold-pending/v1"
+        marker.write_text(json.dumps(data, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+        result = runtime.process(chat_id, "post-fold prompt")
+        assert result.reply == "ok"
+        assert _prompt_entries(fake)[-1].count(RESTORATION_SENTINEL) == 1
+        assert not marker.exists()
+    finally:
+        runtime.shutdown()
+
+
+def test_manual_fold_marker_transition_failure_refuses_before_dispatch(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import diploid_agent.turn.pipeline as pipeline_module
+
+    runtime, fake = _runtime(tmp_path)
+    chat_id = "chat-fold-transition-failure"
+    try:
+        runtime.process(chat_id, "hello")
+        chat_dir = runtime.chat_dir(chat_id)
+        _write_fold_inputs(chat_dir)
+        assert "Manual fold complete" in runtime.manual_fold(chat_id).reply
+        prompt_calls_before = len(_prompt_entries(fake))
+
+        def failing_transition(*args, **kwargs):
+            raise ManualFoldError("simulated marker write failure")
+
+        monkeypatch.setattr(pipeline_module, "transition_pending_restoration", failing_transition)
+        result = runtime.process(chat_id, "post-fold prompt")
+        assert "could not be armed safely" in result.reply
+        assert "not dispatched" in (result.notice or "")
+        assert len(_prompt_entries(fake)) == prompt_calls_before
+        assert runtime.active_record(chat_id) is None
+        status = manual_fold_status(chat_dir)
+        assert status["pending"]["lifecycle_state"] == "pending"
+    finally:
+        runtime.shutdown()
+
+
+def test_manual_fold_archive_failure_disarms_pending_and_keeps_live_record(
+    tmp_path: Path, monkeypatch
+) -> None:
+    runtime, _fake = _runtime(tmp_path)
+    chat_id = "chat-fold-archive-failure"
+    try:
+        runtime.process(chat_id, "hello")
+        record = runtime.active_record(chat_id)
+        assert record is not None
+        chat_dir = runtime.chat_dir(chat_id)
+        _write_fold_inputs(chat_dir)
+
+        def failing_archive(*args, **kwargs):
+            raise RuntimeError("simulated archive failure")
+
+        monkeypatch.setattr(runtime, "archive_active_session", failing_archive)
+        result = runtime.manual_fold(chat_id)
+        assert "failed while archiving" in result.reply
+        assert not pending_path(chat_dir).exists()
+        assert runtime.active_record(chat_id) is not None
+        assert not runtime.chat_state(chat_id).sessions[record.session_number].manual_folded
+    finally:
+        runtime.shutdown()
+
+
+def test_manual_fold_uncertain_state_survives_harness_restart(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    runtime = AgentRuntime(config)
+    runtime.start()
+    fake = FakeAgentEngine(config=config.engine)
+    runtime.engine = fake
+    runtime.task_engine.engine = fake
+    chat_id = "chat-fold-uncertain-restart"
+    try:
+        runtime.process(chat_id, "hello")
+        chat_dir = runtime.chat_dir(chat_id)
+        _write_fold_inputs(chat_dir)
+        assert "Manual fold complete" in runtime.manual_fold(chat_id).reply
+
+        def failing_prompt(*args, **kwargs):
+            raise RuntimeError("post-fold engine exploded")
+
+        fake.prompt = failing_prompt
+        result = runtime.process(chat_id, "post-fold prompt")
+        assert "Unexpected error" in result.reply
+        assert manual_fold_status(chat_dir)["pending"]["lifecycle_state"] == "uncertain"
+    finally:
+        runtime.shutdown()
+
+    restarted = AgentRuntime(config)
+    restarted.start()
+    fake2 = FakeAgentEngine(config=config.engine)
+    restarted.engine = fake2
+    restarted.task_engine.engine = fake2
+    try:
+        assert manual_fold_status(chat_dir)["pending"]["lifecycle_state"] == "uncertain"
+        blocked = restarted.process(chat_id, "must not continue automatically")
+        assert "delivery is uncertain" in blocked.reply
+        assert not _prompt_entries(fake2)
+        recovered = restarted.manual_fold(chat_id, action="recover")
+        assert "re-armed" in recovered.reply
+        result = restarted.process(chat_id, "recovered post-fold prompt")
+        assert result.reply == "ok"
+        assert _prompt_entries(fake2)[-1].count(RESTORATION_SENTINEL) == 1
+        assert not pending_path(chat_dir).exists()
+    finally:
+        restarted.shutdown()
+
+
+def test_manual_fold_transport_failure_suppresses_unhydrated_rehydrate(
+    tmp_path: Path, monkeypatch
+) -> None:
+    runtime, fake = _runtime(tmp_path)
+    chat_id = "chat-fold-no-rehydrate"
+    try:
+        runtime.process(chat_id, "hello")
+        chat_dir = runtime.chat_dir(chat_id)
+        _write_fold_inputs(chat_dir)
+        assert "Manual fold complete" in runtime.manual_fold(chat_id).reply
+        timeout_calls = []
+
+        def timing_out_prompt(*args, **kwargs):
+            timeout_calls.append((args, kwargs))
+            raise TimeoutError("post-fold engine timed out")
+
+        monkeypatch.setattr(fake, "prompt", timing_out_prompt)
+        result = runtime.process(chat_id, "post-fold prompt")
+        assert "Could not complete the first post-fold prompt" in result.reply
+        assert "Automatic rehydration was suppressed" in (result.notice or "")
+        assert len(timeout_calls) == 1
+        assert runtime.active_record(chat_id) is None
+        assert manual_fold_status(chat_dir)["pending"]["lifecycle_state"] == "uncertain"
+    finally:
+        runtime.shutdown()
+
+
+def test_manual_fold_empty_reply_does_not_orphan_delivered_session(tmp_path: Path) -> None:
+    runtime, fake = _runtime(tmp_path)
+    chat_id = "chat-fold-empty-reply"
+    try:
+        runtime.process(chat_id, "hello")
+        chat_dir = runtime.chat_dir(chat_id)
+        _write_fold_inputs(chat_dir)
+        assert "Manual fold complete" in runtime.manual_fold(chat_id).reply
+        prompts_before = len(_prompt_entries(fake))
+        fake.replies = [""]
+
+        result = runtime.process(chat_id, "post-fold prompt")
+        assert result.reply == ""
+        assert len(_prompt_entries(fake)) == prompts_before + 1
+        assert not pending_path(chat_dir).exists()
+        assert manual_fold_status(chat_dir)["delivery"]["state"] == "completed"
+        assert runtime.active_record(chat_id) is not None
+        assert "automatic rehydration was suppressed" in (result.notice or "")
+    finally:
+        runtime.shutdown()
+
+
+def test_manual_fold_completion_bookkeeping_failure_is_dedicated_and_fail_closed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import diploid_agent.turn.pipeline as pipeline_module
+
+    runtime, fake = _runtime(tmp_path)
+    chat_id = "chat-fold-consume-failure"
+    try:
+        runtime.process(chat_id, "hello")
+        chat_dir = runtime.chat_dir(chat_id)
+        _write_fold_inputs(chat_dir)
+        assert "Manual fold complete" in runtime.manual_fold(chat_id).reply
+        prompts_before = len(_prompt_entries(fake))
+
+        def failing_consume(*args, **kwargs):
+            raise ManualFoldError("simulated completion receipt failure")
+
+        monkeypatch.setattr(pipeline_module, "consume_pending_restoration", failing_consume)
+        result = runtime.process(chat_id, "post-fold prompt")
+        assert "delivery evidence could not be completed safely" in result.reply
+        assert "completion bookkeeping failed" in (result.notice or "")
+        assert len(_prompt_entries(fake)) == prompts_before + 1
+        assert runtime.active_record(chat_id) is None
+        assert manual_fold_status(chat_dir)["pending"]["lifecycle_state"] == "uncertain"
     finally:
         runtime.shutdown()
