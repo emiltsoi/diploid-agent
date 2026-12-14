@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Self
@@ -3014,6 +3015,7 @@ def test_turn_worker_queued_input_is_processed(tmp_path: Path) -> None:
     slow_poller._edit_message_text = lambda *args, **kwargs: None  # type: ignore[method-assign]
     slow_poller._delete_message = lambda *args, **kwargs: None  # type: ignore[method-assign]
     slow_poller._register_message_ids = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    slow_poller._typing_context = lambda chat_id: nullcontext()  # type: ignore[method-assign]
 
     TurnWorker._harness_turn_status = (  # type: ignore[method-assign]
         lambda self, *args, **kwargs: {"status": "idle"}
@@ -3027,9 +3029,13 @@ def test_turn_worker_queued_input_is_processed(tmp_path: Path) -> None:
     second = ChatInput(chat_id=123, message_id=2, text="second")
     worker.steer(second)
 
-    worker.join(timeout=2.0)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and worker.is_alive():
+        time.sleep(0.05)
+    worker.join(timeout=1.0)
 
     assert slow_calls == ["first", "second"]
+    assert not worker.is_alive()
 
 
 def test_handle_update_starts_worker_and_queues_messages(tmp_path: Path) -> None:
