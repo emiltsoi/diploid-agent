@@ -142,7 +142,7 @@ class BranchRequest(BaseModel):
 
 class FoldRequest(BaseModel):
     chat_id: str
-    action: Literal["fold", "status", "cancel"] = "fold"
+    action: Literal["fold", "status", "cancel", "recover"] = "fold"
 
 
 class StopRequest(BaseModel):

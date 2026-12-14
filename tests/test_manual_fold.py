@@ -319,9 +319,11 @@ def test_fold_http_route_forwards_action(tmp_path: Path) -> None:
     runtime.manual_fold = fake_manual_fold  # type: ignore[method-assign]
     with TestClient(create_app(runtime.config, runtime)) as client:
         response = client.post("/fold", json={"chat_id": "chat-http", "action": "status"})
+        recover = client.post("/fold", json={"chat_id": "chat-http", "action": "recover"})
     assert response.status_code == 200
     assert response.json()["reply"] == "manual fold status"
-    assert calls == [("chat-http", "status")]
+    assert recover.status_code == 200
+    assert calls == [("chat-http", "status"), ("chat-http", "recover")]
 
 
 def test_telegram_fold_command_forwards_action() -> None:
