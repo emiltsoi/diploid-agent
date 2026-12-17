@@ -5,13 +5,24 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from diploid_mesh.receipts import (
-    DELIVERED,
-    TURN_ABORTED,
-    TURN_COMPLETED,
-    TURN_STARTED,
-    make_row,
-)
+import pytest
+
+try:
+    from diploid_mesh.receipts import (
+        DELIVERED,
+        TURN_ABORTED,
+        TURN_COMPLETED,
+        TURN_STARTED,
+        make_row,
+    )
+
+    _HAS_MESH = True
+except ImportError:
+    _HAS_MESH = False
+
+# diploid-mesh is an optional plugin dependency — CI installs diploid-agent
+# alone, so these tests skip where the mesh package is absent.
+pytestmark = pytest.mark.skipif(not _HAS_MESH, reason="diploid-mesh not installed")
 
 from diploid_agent.config import (
     Config,
