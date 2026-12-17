@@ -461,6 +461,15 @@ class WakeQueue:
                 logger.warning("Skipping malformed quarantine line")
         return rows
 
+    def snapshot_events(self) -> list[WakeEvent]:
+        """Read-only copy of every queued event (pending or leased).
+
+        Used by receipt/1 startup reconcile: a ``delivered`` receipt backed
+        by any queued wake stays delivered — only wakeless rows abort.
+        """
+        with self._lock:
+            return list(self._in_memory.values())
+
     def pending_count(self) -> int:
         with self._transaction():
             return sum(

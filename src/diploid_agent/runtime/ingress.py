@@ -183,6 +183,66 @@ class RuntimeIngress:
         finally:
             self._instance_manager.release(chat_id)
 
+    def _receipt_store(self):
+        """Shared receipt/1 store (harness process) or None when disabled."""
+        try:
+            from diploid_agent.runtime.receipt_support import mesh_receipt_store
+
+            return mesh_receipt_store(self._config, self._config.harness.sessions_root)
+        except Exception:  # noqa: BLE001 — receipt support must never break wakes
+            return None
+
+    def _receipt_close_refused(self, store, event, chat_id: str, seq0: int) -> None:
+        """receipt/1 refusal/aborted terminal write for mesh wakes.
+
+        Runs in the ``finally`` around ``TurnController.process``:
+        - ``failure_seq`` advanced during the attempt => a receipt write
+          failed; store state cannot prove refusal => write NOTHING and let
+          the confirmation machinery answer ``unknown`` (v4 U1).
+        - latest row ``delivered`` => the turn never started =>
+          ``turn_aborted`` with ``session=null``.
+        - latest row ``turn_started`` => started but no terminal write =>
+          defensive ``turn_aborted`` with the taking session.
+        """
+        try:
+            if store.failure_seq != seq0:
+                return
+            from diploid_mesh.receipts import (
+                DELIVERED,
+                KIND_MESSAGE,
+                TURN_STARTED,
+                make_row,
+                mesh_message_metas,
+            )
+
+            agent = self._config.harness.mesh.agent_name or "diploid-0"
+            for m in mesh_message_metas(event.payload or {}, event.reason):
+                mid = m.get("message_id")
+                if not mid:
+                    continue
+                latest = store.latest_for(mid)
+                st = latest.get("state") if latest else None
+                if st == DELIVERED:
+                    session = None
+                elif st == TURN_STARTED:
+                    session = chat_id
+                else:
+                    continue
+                store.append(
+                    make_row(
+                        message_id=mid,
+                        target_agent=m.get("recipient") or agent,
+                        state="turn_aborted",
+                        session=session,
+                        sender=m.get("sender") or "",
+                        reply=m.get("reply") or "no",
+                        ref=m.get("ref"),
+                        kind=KIND_MESSAGE,
+                    )
+                )
+        except Exception:
+            logger.exception("receipt refusal-close failed")
+
     def wake(
         self,
         chat_id: str,
@@ -255,17 +315,27 @@ class RuntimeIngress:
                         payload.get("result", dispatch.result or ""),
                     )
 
-            result = self._turn_controller.process(
-                chat_id,
-                user_message,
-                model=model,
-                reply_to=reply_to,
-                reply_to_is_bot=reply_to_is_bot,
-                reply_to_message_id=reply_to_message_id,
-                wake_event=event,
-                notify=wake_notify,
-                other_instance_running=False,
-            )
+            rc_store = None
+            rc_seq0 = -1
+            if event is not None and event.reason in ("mesh", "mesh_digest"):
+                rc_store = self._receipt_store()
+                if rc_store is not None:
+                    rc_seq0 = rc_store.failure_seq
+            try:
+                result = self._turn_controller.process(
+                    chat_id,
+                    user_message,
+                    model=model,
+                    reply_to=reply_to,
+                    reply_to_is_bot=reply_to_is_bot,
+                    reply_to_message_id=reply_to_message_id,
+                    wake_event=event,
+                    notify=wake_notify,
+                    other_instance_running=False,
+                )
+            finally:
+                if rc_store is not None and rc_seq0 >= 0:
+                    self._receipt_close_refused(rc_store, event, chat_id, rc_seq0)
             if result is not None and reply_to_message_id is not None:
                 result.reply_to_message_id = reply_to_message_id
             return result

@@ -631,6 +631,22 @@ class MeshCoalesceConfig(BaseModel):
     max_items: int = Field(default=25, ge=1)
 
 
+class MeshReceiptConfig(BaseModel):
+    """receipt/1 — mesh delivery receipt protocol (SPEC Part A).
+
+    The store lives in the harness process (ingress + turn lifecycle write
+    it); the diploid-mesh MCP subprocess receives these values via
+    ``MESH_RECEIPT_*`` env entries injected at MCP server render time so the
+    send-side block sees the same configuration.
+    """
+
+    enabled: bool = True
+    receipts_dir: Path | None = None
+    predecessor_block_max_age_s: int = Field(default=900, ge=60)
+    query_timeout_s: float = 1.5
+    rate_limit_per_minute: int = 60
+
+
 class MeshConfig(BaseModel):
     """Mesh peer configuration."""
 
@@ -661,6 +677,7 @@ class MeshConfig(BaseModel):
     max_sends_per_turn: int = Field(default=3, ge=0)
     max_message_in_turn_suggestion: int = Field(default=2, ge=0)
     coalesce: MeshCoalesceConfig = Field(default_factory=MeshCoalesceConfig)
+    receipt: MeshReceiptConfig = Field(default_factory=MeshReceiptConfig)
 
     @field_validator("private_key_path", "vault_path", "outbox_dir")
     @classmethod

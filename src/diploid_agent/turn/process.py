@@ -31,6 +31,60 @@ logger = logging.getLogger(__name__)
 class TurnProcess(TurnPipeline):
     """Main per-turn ACP loop for a single chat."""
 
+    def _receipt_store(self):
+        """Shared receipt/1 store (harness process) or None when disabled."""
+        try:
+            from diploid_agent.runtime.receipt_support import mesh_receipt_store
+
+            return mesh_receipt_store(self.runtime.config, self.runtime.sessions_root)
+        except Exception:  # noqa: BLE001 — receipt support must never break turns
+            return None
+
+    def _receipt_metas(self, wake_event) -> list[dict] | None:
+        """Envelope dicts for a mesh/mesh_digest wake — digest fans out (C-5)."""
+        if wake_event is None or getattr(wake_event, "reason", None) not in (
+            "mesh",
+            "mesh_digest",
+        ):
+            return None
+        try:
+            from diploid_mesh.receipts import mesh_message_metas
+
+            metas = mesh_message_metas(wake_event.payload or {}, wake_event.reason)
+            return metas or None
+        except Exception:  # noqa: BLE001 — receipt support must never break turns
+            return None
+
+    def _receipt_write(self, metas, state: str, *, session: str) -> None:
+        """Append one receipt row per carried message. Never raises."""
+        if not metas:
+            return
+        store = self._receipt_store()
+        if store is None:
+            return
+        try:
+            from diploid_mesh.receipts import KIND_MESSAGE, make_row
+
+            agent = self.runtime.config.harness.mesh.agent_name or "diploid-0"
+            for m in metas:
+                mid = m.get("message_id")
+                if not mid:
+                    continue
+                store.append(
+                    make_row(
+                        message_id=mid,
+                        target_agent=m.get("recipient") or agent,
+                        state=state,
+                        session=session,
+                        sender=m.get("sender") or "",
+                        reply=m.get("reply") or "no",
+                        ref=m.get("ref"),
+                        kind=KIND_MESSAGE,
+                    )
+                )
+        except Exception:
+            logger.exception("receipt row write failed")
+
     def _has_pending_continuation(self, chat_id: str, wake_event: WakeEvent | None = None) -> bool:
         """Return True if another auto-continue wake is pending for this chat."""
         exclude_id = wake_event.id if wake_event else None
@@ -370,6 +424,7 @@ class TurnProcess(TurnPipeline):
         stream = TurnStream(self.runtime, chat_id)
 
         turn_start = time.perf_counter()
+        _rc_metas = self._receipt_metas(wake_event)
 
         try:
             # Start inside the try so the finally's _cleanup_turn always
@@ -383,6 +438,10 @@ class TurnProcess(TurnPipeline):
                     "user_message": user_message,
                 },
             )
+            if _rc_metas:
+                # receipt/1: the session is beginning a turn with this mesh
+                # message — write past every refusal gate, pre-_call_engine.
+                self._receipt_write(_rc_metas, "turn_started", session=chat_id)
             if wake_event is not None:
                 self.runtime._typing.on_turn_started(chat_id)
                 # Visible wake turns get a stream display; silent wakes stay
@@ -419,6 +478,10 @@ class TurnProcess(TurnPipeline):
                 },
             )
             if isinstance(outcome, ChatResult):
+                if _rc_metas:
+                    # Engine path aborted before finalize (ACP error,
+                    # transport dead, rehydrate/fold early return).
+                    self._receipt_write(_rc_metas, "turn_aborted", session=chat_id)
                 return outcome
 
             def _set_continuation(cr: ChatResult, _record: SessionRecord) -> None:
@@ -441,6 +504,18 @@ class TurnProcess(TurnPipeline):
                 notice=notice,
                 after_result=_set_continuation,
             )
+            if _rc_metas:
+                # consume_turn_number() ran — record.last_stop_reason is THIS
+                # turn's truth: completed vs stopped/cancelled/timeout/error.
+                self._receipt_write(
+                    _rc_metas,
+                    (
+                        "turn_completed"
+                        if getattr(record, "last_stop_reason", None) == "completed"
+                        else "turn_aborted"
+                    ),
+                    session=chat_id,
+                )
         except Exception as exc:
             self._emit_turn_error(chat_id, record, user_message, exc)
             raise

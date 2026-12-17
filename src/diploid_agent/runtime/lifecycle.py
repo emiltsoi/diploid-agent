@@ -159,6 +159,27 @@ class RuntimeLifecycle:
                     exc_info=exc,
                 )
 
+        # receipt/1 A3: startup reconcile — runs ONCE here, AFTER the durable
+        # wake queue is already loaded (WakeQueue._load ran at init). Rows
+        # backed by a queued wake stay delivered; wakeless rows abort.
+        try:
+            pending_ids: set[str] = set()
+            if self._wake_queue is not None:
+                from diploid_mesh.receipts import mesh_message_metas
+
+                for ev in self._wake_queue.snapshot_events():
+                    for m in mesh_message_metas(ev.payload or {}, ev.reason):
+                        mid = m.get("message_id")
+                        if mid:
+                            pending_ids.add(mid)
+            from diploid_agent.runtime.receipt_support import reconcile_receipts
+
+            n = reconcile_receipts(self._config, self._config.harness.sessions_root, pending_ids)
+            if n:
+                logger.info("receipt reconcile wrote %d turn_aborted row(s)", n)
+        except Exception:
+            logger.warning("receipt startup reconcile failed", exc_info=True)
+
         try:
             self._restart.reconcile_continuation_boot()
         except Exception:

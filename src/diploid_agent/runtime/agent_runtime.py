@@ -1216,6 +1216,24 @@ class AgentRuntime(RuntimeAPI):
             fallback_chat_id=fallback_chat_id,
         )
 
+    def mesh_receipt_store(self) -> Any | None:
+        """Shared receipt/1 store for this harness process (or None)."""
+        from diploid_agent.runtime.receipt_support import mesh_receipt_store
+
+        return mesh_receipt_store(self.config, self.sessions_root)
+
+    def mesh_receipt_status(self) -> dict:
+        """receipt/1 store health for ``GET /mesh/receipt/status``."""
+        from diploid_agent.runtime.receipt_support import mesh_receipt_status
+
+        return mesh_receipt_status(self.config, self.sessions_root)
+
+    def mesh_receipt_clear_failures(self) -> dict:
+        """receipt/1: clear the write-failure marker (durable, then memory)."""
+        from diploid_agent.runtime.receipt_support import mesh_receipt_clear_failures
+
+        return mesh_receipt_clear_failures(self.config, self.sessions_root)
+
     def graceful_service_restart(
         self,
         chat_id: str,

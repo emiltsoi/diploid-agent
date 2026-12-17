@@ -97,6 +97,23 @@ class McpManager:
         harness_api_key = self.config.secrets.harness_api_key if self.config.secrets else None
         if harness_api_key and not any(e.startswith("HARNESS_API_KEY=") for e in env):
             env.append(f"HARNESS_API_KEY={harness_api_key}")
+        # receipt/1: the diploid-mesh stdio subprocess builds its own
+        # MeshConfig from env — propagate harness mesh.receipt so the
+        # send-side block and receipt dir match the YAML config exactly.
+        if server.name == "diploid-mesh":
+            rc = self.config.harness.mesh.receipt
+            receipt_env = {
+                "MESH_RECEIPT_ENABLED": "1" if rc.enabled else "0",
+                "MESH_RECEIPTS_DIR": str(
+                    rc.receipts_dir or (Path(self._sessions_root).parent / "mesh-receipts")
+                ),
+                "MESH_RECEIPT_BLOCK_MAX_AGE_S": str(rc.predecessor_block_max_age_s),
+                "MESH_RECEIPT_QUERY_TIMEOUT_S": str(rc.query_timeout_s),
+                "MESH_RECEIPT_RATE_LIMIT_PER_MIN": str(rc.rate_limit_per_minute),
+            }
+            for key, value in receipt_env.items():
+                if not any(e.startswith(f"{key}=") for e in env):
+                    env.append(f"{key}={value}")
         return {
             "name": server.name,
             "command": fmt.format(server.command),

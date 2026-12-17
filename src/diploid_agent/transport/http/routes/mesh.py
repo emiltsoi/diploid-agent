@@ -32,6 +32,36 @@ def register_mesh(
         """Hermes-compatible mesh receive endpoint."""
         return await runtime.handle_ingress("mesh", request)
 
+    @app.post("/mesh/receipt")
+    async def mesh_receipt_query(request: Request) -> Response:
+        """receipt/1 signed delivery-receipt query endpoint (SPEC A6)."""
+        return await runtime.handle_ingress("mesh", request)
+
+    @app.get(
+        "/mesh/receipt/status",
+        dependencies=[Depends(_require_api_key)],
+    )
+    async def mesh_receipt_status() -> dict:
+        """receipt/1 store health — lives in THIS process (the MCP
+        subprocess cannot see the store's in-memory failure floor)."""
+        return command_handler.call(
+            method="mesh_receipt_status",
+            requires_chat_id=False,
+            catch=False,
+        )
+
+    @app.post(
+        "/mesh/receipt/clear-failures",
+        dependencies=[Depends(_require_api_key)],
+    )
+    async def mesh_receipt_clear() -> dict:
+        """receipt/1: clear the write-failure marker (durable first, then memory)."""
+        return command_handler.call(
+            method="mesh_receipt_clear_failures",
+            requires_chat_id=False,
+            catch=False,
+        )
+
     @app.post("/plugins/openclaw-mesh/webhook")
     async def openclaw_mesh_webhook(request: Request) -> Response:
         """OpenClaw-compatible mesh receive alias."""
