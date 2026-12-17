@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.6.18 — 2026-12-18
+
+### Added
+
+- **receipt/1 (mesh delivery receipts, Part A)**: mesh wake deliveries now
+  write an append-only receipt journal (`delivered` at ingress,
+  `turn_started` once a session takes the turn past every refusal gate,
+  `turn_completed`/`turn_aborted` on the control paths — digest wakes fan
+  out one row per carried message). Write failures are counted durably and
+  never alter a turn: a monotonic `failure_seq` suppresses speculative
+  close-out rows so queries degrade to `unknown` instead of false
+  confirmed aborts.
+- **Receipt query endpoints**: `POST /mesh/receipt` serves signed
+  `latest`/`message_id` queries (401→429→400→unknown-before-403→200),
+  `GET /mesh/receipt/status` reports store health, and `POST
+  /mesh/receipt/clear-failures` clears the durable failure marker.
+- **Startup reconcile**: on boot — strictly after the durable wake queue
+  loads — `delivered` receipts with no backing wake and orphaned
+  `turn_started` rows are closed as `turn_aborted`; DSN rows are exempt.
+- **`mesh.receipt` config** (`enabled`, `receipts_dir`,
+  `predecessor_block_max_age_s`, `query_timeout_s`,
+  `rate_limit_per_minute`) propagated to the diploid-mesh MCP subprocess
+  via `MESH_RECEIPT_*` env entries so the send-side predecessor block sees
+  the same configuration.
+
 ## 0.6.17 — 2026-12-15
 
 ### Fixed

@@ -259,6 +259,7 @@ Browse the docs as a searchable site: **https://emiltsoi.github.io/diploid-agent
 - Wakes the diploid runtime with mesh context so the agent can reply.
 - Exposes MCP tools (`mesh_send`, `mesh_list`, `mesh_register`, `mesh_sync`, `mesh_publish`, `mesh_health`, `mesh_deregister`).
 - Enforces `reply=yes/no/end` semantics: `reply=no` nudges the model to avoid replying, `reply=end` hard-blocks `mesh_send`, and DSNs are recorded without a turn.
+- Implements the `receipt/1` delivery-receipt protocol: an append-only receipt journal tracks each mesh message through `delivered → turn_started → turn_completed|turn_aborted`, `POST /mesh/receipt` answers signed peer queries (`state`/`absent`/`unknown`), and the send side blocks `mesh_send` while a `reply=yes` predecessor is still unprocessed — degrading to `unknown` on write failures rather than false confirmation.
 - Nudges and hard-caps `mesh_send` calls per ACP turn via `harness.mesh.max_sends_per_turn` and `harness.mesh.max_message_in_turn_suggestion`.
 - Surfaces a bounded "Recent mesh" digest of terminal threads in the prompt — sender, summary, relative age — so closed conversations still shape context without forcing a reply.
 - Strengthens prompt discipline with a top-of-prompt `SYSTEM — MESH REPLY RULE` CTA that commands the agent to use `mesh_send` for replies and to keep mesh content out of normal assistant text.
