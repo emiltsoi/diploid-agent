@@ -399,6 +399,11 @@ class AcpSessionOps:
         truthful instead of claiming a model that was never applied.
         """
         call_timeout = timeout or self._client._control.call_timeout()
+        advertised_models = self._extract_model_options(session_result or {})
+        use_model, derived_thought = self._client.substrate.decompose_model_thought(
+            use_model, advertised_models
+        )
+        thought_level = self._client.thought_level or derived_thought
         await self._client._call(
             "session/set_config_option",
             {"sessionId": session_id, "configId": "mode", "value": self._client.acp_mode},
@@ -432,7 +437,7 @@ class AcpSessionOps:
                     detail={"effective_model": effective},
                 )
         applied_effort: str | None = None
-        if self._client.thought_level is not None:
+        if thought_level is not None:
             # Effort is a separate config axis from the model name
             # (devin acp exposes thought_level + speed alongside model). A
             # rejected pin must not brick session start, same as model.
@@ -444,7 +449,7 @@ class AcpSessionOps:
                 applied_effort = await self._set_session_config_option(
                     session_id,
                     "thought_level",
-                    self._client.thought_level,
+                    thought_level,
                     timeout=call_timeout,
                     fallback_to_requested=False,
                 )
@@ -452,7 +457,7 @@ class AcpSessionOps:
                 logger.warning(
                     "thought_level %r rejected by session/set_config_option; "
                     "session %s keeps its default",
-                    self._client.thought_level,
+                    thought_level,
                     session_id,
                 )
         if applied_effort is None:

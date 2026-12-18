@@ -71,6 +71,33 @@ class ConfigFileMcpDelivery:
         return []
 
 
+class UnsupportedMcpDelivery:
+    """Fail-closed MCP delivery for a lane that has not proven MCP support."""
+
+    restart_on_drift = False
+
+    def normalize(self, sandbox: Any, servers: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+        return list(servers or [])
+
+    def prepare_transport(self, sandbox: Any, servers: list[dict[str, Any]]) -> None:
+        return None
+
+    def rewrite_before_session(self, sandbox: Any, servers: list[dict[str, Any]] | None) -> None:
+        return None
+
+    def _reject_nonempty(self, servers: list[dict[str, Any]]) -> None:
+        if servers:
+            raise RuntimeError("agy MCP delivery is not enabled before C4 probe evidence")
+
+    def new_payload(self, servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        self._reject_nonempty(servers)
+        return []
+
+    def resume_payload(self, servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        self._reject_nonempty(servers)
+        return []
+
+
 class SubstrateProfile(Protocol):
     """Provider-specific ACP behavior behind the substrate seam."""
 
@@ -101,6 +128,14 @@ class SubstrateProfile(Protocol):
 
     def load_model_context_windows(self, agent_bin: str | Path) -> dict[str, int | None]:
         """Return the substrate model-id to context-window map."""
+
+    def session_mode(self, permission_mode: str) -> str:
+        """Map diploid permission mode to this substrate's session mode."""
+
+    def decompose_model_thought(
+        self, model: str, advertised_models: list[str] | None = None
+    ) -> tuple[str, str | None]:
+        """Conservatively split a model choice into base model and thought level."""
 
 
 class DevinSubstrateProfile:
@@ -149,6 +184,21 @@ class DevinSubstrateProfile:
     def requires_api_key(self) -> bool:
         return True
 
+    def session_mode(self, permission_mode: str) -> str:
+        return {
+            "auto": "smart",
+            "normal": "accept-edits",
+            "accept-edits": "accept-edits",
+            "smart": "smart",
+            "dangerous": "bypass",
+            "bypass": "bypass",
+        }.get(permission_mode, "bypass")
+
+    def decompose_model_thought(
+        self, model: str, advertised_models: list[str] | None = None
+    ) -> tuple[str, str | None]:
+        return model, None
+
     def load_model_context_windows(self, agent_bin: str | Path) -> dict[str, int | None]:
         """Parse Devin ``models list --format json`` into a uid -> token map."""
         cache: dict[str, int | None] = {}
@@ -179,6 +229,69 @@ class DevinSubstrateProfile:
         except Exception as exc:  # noqa: BLE001
             logger.debug("Could not load model context windows: %s", exc)
         return cache
+
+
+class AgySubstrateProfile:
+    """Initial fail-closed agy substrate profile for lane-gated C2 implementation."""
+
+    name = "agy"
+    default_agent_bin = "~/.local/bin/agy"
+
+    def __init__(self) -> None:
+        self.mcp_delivery = UnsupportedMcpDelivery()
+
+    def resolve_agent_bin(self, agent_bin: str | Path) -> Path:
+        return _resolve_agent_bin(agent_bin)
+
+    def default_start_args(self, model: str) -> list[str]:
+        return ["acp", "--process-per-session", "--sandbox"]
+
+    def normalize_model(self, model: str) -> str:
+        return model.strip()
+
+    def load_api_key(self) -> str | None:
+        return None
+
+    def load_engine_api_key(self) -> str | None:
+        return None
+
+    def auth_environment(self, api_key: str | None) -> dict[str, str]:
+        return {}
+
+    def requires_api_key(self) -> bool:
+        return False
+
+    def load_model_context_windows(self, agent_bin: str | Path) -> dict[str, int | None]:
+        return {}
+
+    def session_mode(self, permission_mode: str) -> str:
+        modes = {
+            "default": "default",
+            "normal": "accept-edits",
+            "accept-edits": "accept-edits",
+            "auto": "auto",
+            "plan": "plan",
+        }
+        if permission_mode not in modes:
+            raise ValueError(
+                f"unsupported agy permission_mode {permission_mode!r}; use default, normal, accept-edits, auto, or plan"
+            )
+        return modes[permission_mode]
+
+    def decompose_model_thought(
+        self, model: str, advertised_models: list[str] | None = None
+    ) -> tuple[str, str | None]:
+        """Split only when the base is explicitly advertised by server truth."""
+        candidate = model.strip()
+        advertised = set(advertised_models or [])
+        for thought in ("xhigh", "medium", "high", "low", "none", "max"):
+            suffix = f"-{thought}"
+            if candidate.endswith(suffix):
+                base = candidate[: -len(suffix)]
+                if base in advertised:
+                    return base, thought
+                return candidate, None
+        return candidate, None
 
 
 def default_substrate_profile() -> DevinSubstrateProfile:

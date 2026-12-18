@@ -91,7 +91,7 @@ class AcpClient:
         self.substrate = substrate or default_substrate_profile()
         self.model = self.substrate.normalize_model(model)
         self.thought_level = thought_level
-        self.acp_mode = _ACP_MODE_MAP.get(permission_mode, "bypass")
+        self.acp_mode = self.substrate.session_mode(permission_mode)
         self.timeout = timeout
         self.agent_bin = self.substrate.resolve_agent_bin(
             agent_bin or self.substrate.default_agent_bin

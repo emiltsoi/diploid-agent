@@ -18,7 +18,11 @@ from diploid_agent.acp_client import (
     AcpSessionStaleError,
     AcpTransportError,
 )
-from diploid_agent.acp_client.substrate import SubstrateProfile, default_substrate_profile
+from diploid_agent.acp_client.substrate import (
+    AgySubstrateProfile,
+    SubstrateProfile,
+    default_substrate_profile,
+)
 from diploid_agent.config import EngineConfig
 from diploid_agent.engine.base import AgentEngine, TurnRequest, TurnResult
 
@@ -45,7 +49,9 @@ class AcpEngine(AgentEngine):
     ) -> None:
         self.config = config
         self.metrics = metrics
-        self.substrate = substrate or default_substrate_profile()
+        self.substrate = substrate or (
+            AgySubstrateProfile() if config.provider == "agy" else default_substrate_profile()
+        )
         self._context_window_cache: dict[str, int | None] | None = None
 
         if api_key is None:

@@ -6,8 +6,10 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from diploid_agent.acp_client import AcpClient, AcpPromptResult, DevinSubstrateProfile
-from diploid_agent.acp_client.substrate import ConfigFileMcpDelivery
+from diploid_agent.acp_client.substrate import AgySubstrateProfile, ConfigFileMcpDelivery
 from diploid_agent.config import EngineConfig
 from diploid_agent.engine.acp import AcpEngine
 
@@ -131,6 +133,14 @@ class InlineSubstrate:
     def load_model_context_windows(self, agent_bin: str | Path) -> dict[str, int | None]:
         return {"custom-model": 64000}
 
+    def session_mode(self, permission_mode: str) -> str:
+        return "default"
+
+    def decompose_model_thought(
+        self, model: str, advertised_models: list[str] | None = None
+    ) -> tuple[str, str | None]:
+        return model, None
+
 
 def test_custom_substrate_controls_model_mcp_payload_and_key_requirement(
     monkeypatch, tmp_path: Path
@@ -174,3 +184,112 @@ def test_acp_engine_delegates_default_start_args_and_context_windows(tmp_path: P
 
     assert engine._client.start_args == ["acp", "--provider-model", "CUSTOM-MODEL"]
     assert engine.model_context_window("custom-model") == 64000
+
+
+def test_agy_profile_start_args_auth_and_fail_closed_modes(tmp_path: Path) -> None:
+    agent_bin = tmp_path / "agy"
+    agent_bin.write_text("#!/bin/sh\n")
+    agent_bin.chmod(0o755)
+    profile = AgySubstrateProfile()
+
+    client = AcpClient(
+        agent_bin=agent_bin,
+        model="gemini-4-neon",
+        permission_mode="default",
+        substrate=profile,
+    )
+
+    assert client.start_args == ["acp", "--process-per-session", "--sandbox"]
+    assert client.acp_mode == "default"
+    assert client._api_key is None
+    with pytest.raises(ValueError, match="unsupported agy permission_mode"):
+        AcpClient(agent_bin=agent_bin, permission_mode="dangerous", substrate=profile)
+
+
+def test_agy_provider_selects_profile_without_changing_devin_default(tmp_path: Path) -> None:
+    agent_bin = tmp_path / "agy"
+    agent_bin.write_text("#!/bin/sh\n")
+    agent_bin.chmod(0o755)
+    config = EngineConfig(
+        provider="agy",
+        kind="acp",
+        bin=str(agent_bin),
+        model="gemini-4-neon",
+        permission_mode="default",
+    )
+
+    engine = AcpEngine(config)
+
+    assert engine.substrate.name == "agy"
+    assert engine._client.start_args == ["acp", "--process-per-session", "--sandbox"]
+
+
+def test_agy_model_decomposition_requires_server_advertised_base() -> None:
+    profile = AgySubstrateProfile()
+    advertised = ["gemini-4-neon", "gemini-4-hydrogen", "gemini-pro-orchestrator"]
+
+    assert profile.decompose_model_thought("gemini-4-neon-high", advertised) == (
+        "gemini-4-neon",
+        "high",
+    )
+    assert profile.decompose_model_thought("claude-opus-5-5-low", advertised) == (
+        "claude-opus-5-5-low",
+        None,
+    )
+    assert profile.decompose_model_thought("gemini-pro-orchestrator", advertised) == (
+        "gemini-pro-orchestrator",
+        None,
+    )
+
+
+def test_agy_mcp_is_fail_closed_until_c4() -> None:
+    delivery = AgySubstrateProfile().mcp_delivery
+    servers = [{"name": "s", "command": "cmd"}]
+
+    assert delivery.new_payload([]) == []
+    with pytest.raises(RuntimeError, match="not enabled before C4"):
+        delivery.new_payload(servers)
+
+
+def test_agy_create_session_decomposes_model_against_server_truth(
+    monkeypatch, tmp_path: Path
+) -> None:
+    agent_bin = tmp_path / "agy"
+    agent_bin.write_text("#!/bin/sh\n")
+    agent_bin.chmod(0o755)
+    client = AcpClient(
+        agent_bin=agent_bin,
+        model="gemini-4-neon-high",
+        permission_mode="default",
+        substrate=AgySubstrateProfile(),
+    )
+    client._loop = asyncio.new_event_loop()
+    calls: list[tuple[str, Any]] = []
+
+    async def fake_call(method: str, params: Any, timeout: float | None = None) -> Any:
+        calls.append((method, params))
+        if method == "session/new":
+            return {
+                "sessionId": "s-1",
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "currentValue": "gemini-4-neon",
+                        "options": [{"value": "gemini-4-neon"}],
+                    }
+                ],
+            }
+        return {}
+
+    async def fake_prompt(*args: Any, **kwargs: Any) -> AcpPromptResult:
+        return AcpPromptResult(reply="ok")
+
+    monkeypatch.setattr(client, "_call", fake_call)
+    monkeypatch.setattr(client, "_prompt", fake_prompt)
+
+    result = client._loop.run_until_complete(client._create_session("hi"))
+
+    assert result.reply == "ok"
+    config_calls = [params for method, params in calls if method == "session/set_config_option"]
+    assert {"sessionId": "s-1", "configId": "model", "value": "gemini-4-neon"} in config_calls
+    assert {"sessionId": "s-1", "configId": "thought_level", "value": "high"} in config_calls
