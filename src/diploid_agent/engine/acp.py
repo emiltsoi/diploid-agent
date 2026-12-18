@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -27,6 +29,31 @@ from diploid_agent.config import EngineConfig
 from diploid_agent.engine.base import AgentEngine, TurnRequest, TurnResult
 
 logger = logging.getLogger(__name__)
+
+
+def _operator_home() -> Path:
+    """Return the operating-system account home, ignoring child-process HOME overrides."""
+    try:
+        import pwd
+
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except (ImportError, KeyError, OSError):
+        return Path.home()
+
+
+def _devin_reference_paths() -> set[Path]:
+    """Resolve known Devin binary locations without trusting ambient HOME alone."""
+    candidates = [EngineConfig.model_fields["bin"].default]
+    candidates.append(str(_operator_home() / ".local" / "bin" / "devin"))
+    resolved: set[Path] = set()
+    for candidate in candidates:
+        path = Path(candidate).expanduser()
+        if path.exists():
+            resolved.add(path.resolve())
+    found = shutil.which("devin")
+    if found:
+        resolved.add(Path(found).resolve())
+    return resolved
 
 
 class AcpEngine(AgentEngine):
@@ -65,49 +92,12 @@ class AcpEngine(AgentEngine):
         if config.provider == "agy":
             raise ValueError("provider=agy is not a substrate selector; use substrate.kind='agy'")
 
+        self.substrate.validate_start_args(start_args or [])
+
         if self.substrate.name == "agy":
-            required = {
-                "--process-per-session",
-                "--sandbox",
-                "--disable-telemetry",
-                "--include-default-customizations=false",
-            }
-            missing = sorted(required.difference(start_args or []))
-            if missing:
-                raise ValueError(
-                    f"agy start_args missing required safety flags: {', '.join(missing)}"
-                )
-            denied = {
-                "--add-dir",
-                "--agent",
-                "--app-data-dir",
-                "--app_data_dir",
-                "--cli_dir_name",
-                "--cli_log_file",
-                "--cloud_code_endpoint",
-                "--dangerously-skip-permissions",
-                "--gemini-dir",
-                "--gemini_dir",
-                "--ide-mcp-port",
-                "--ide_mcp_port",
-                "--is_google3_workspace",
-                "--is_google_internal",
-                "--log-file",
-                "--login",
-                "--override_user_agent_name",
-                "--use_stubby_auth",
-                "--worker",
-            }
-            for arg in start_args or []:
-                flag = arg.split("=", 1)[0]
-                if flag in denied:
-                    raise ValueError(f"agy start_args contain denied early-pilot flag: {flag}")
-                if flag == "--include-default-customizations" and arg != (
-                    "--include-default-customizations=false"
-                ):
-                    raise ValueError("agy default customizations must remain disabled")
-            if config.bin == EngineConfig.model_fields["bin"].default:
-                raise ValueError("agy substrate requires an explicit agy binary path")
+            configured_bin = Path(config.bin).expanduser().resolve()
+            if Path(config.bin).name == "devin" or configured_bin in _devin_reference_paths():
+                raise ValueError("agy substrate requires a binary distinct from the Devin default")
             if config.model == EngineConfig.model_fields["model"].default:
                 raise ValueError("agy substrate requires an explicit agy model")
 

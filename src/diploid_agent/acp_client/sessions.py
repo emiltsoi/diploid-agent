@@ -408,6 +408,10 @@ class AcpSessionOps:
         use_model, derived_thought = self._client.substrate.decompose_model_thought(
             use_model, advertised_models, advertised_thoughts
         )
+        if self._client.thought_level is not None:
+            self._client.substrate.validate_thought_level(
+                self._client.thought_level, advertised_thoughts
+            )
         thought_level = self._client.thought_level or derived_thought
         await self._client._call(
             "session/set_config_option",
@@ -422,6 +426,8 @@ class AcpSessionOps:
                 timeout=call_timeout,
             )
         except AcpModelError:
+            if self._client.substrate.requires_observed_thought_readback():
+                raise
             # The child's advertised picker list is a curated subset of the
             # account catalog — a model the launch flag accepts can be missing
             # from configOptions (e.g. swe-2-max on 3000.11.x). A rejection
@@ -458,7 +464,14 @@ class AcpSessionOps:
                     timeout=call_timeout,
                     fallback_to_requested=False,
                 )
+                if (
+                    applied_effort != thought_level
+                    and self._client.substrate.requires_observed_thought_readback()
+                ):
+                    raise ValueError("agy thought_level application was not server-observed")
             except AcpModelError:
+                if self._client.substrate.requires_observed_thought_readback():
+                    raise
                 logger.warning(
                     "thought_level %r rejected by session/set_config_option; "
                     "session %s keeps its default",
@@ -510,6 +523,11 @@ class AcpSessionOps:
                 timeout=call_timeout,
                 fallback_to_requested=False,
             )
+            if (
+                applied != derived_thought
+                and self._client.substrate.requires_observed_thought_readback()
+            ):
+                raise ValueError("agy thought_level application was not server-observed")
             if applied is not None:
                 self._state._session_efforts[session_id] = applied
             return use_model
@@ -519,13 +537,20 @@ class AcpSessionOps:
             timeout=call_timeout,
         )
         if derived_thought is not None:
-            await self._set_session_config_option(
+            applied = await self._set_session_config_option(
                 session_id,
                 "thought_level",
                 derived_thought,
                 timeout=call_timeout,
                 fallback_to_requested=False,
             )
+            if (
+                applied != derived_thought
+                and self._client.substrate.requires_observed_thought_readback()
+            ):
+                raise ValueError("agy thought_level application was not server-observed")
+            if applied is not None:
+                self._state._session_efforts[session_id] = applied
         self._state._session_models[session_id] = use_model
         return use_model
 
@@ -625,12 +650,11 @@ class AcpSessionOps:
 
         if self._state._model_options is None:
             self._state._model_options = self._extract_model_options(session)
-        self._warn_if_model_unavailable(use_model)
-
         # Honor the requested mode and model for this session.
         effective, applied_effort = await self._client._apply_session_config(
             session_id, use_model, timeout=session_new_timeout, session_result=session
         )
+        self._warn_if_model_unavailable(effective)
 
         result = await self._client._prompt(
             session_id,
@@ -663,6 +687,8 @@ class AcpSessionOps:
             try:
                 await self._client._set_session_model(session_id, use_model)
             except AcpModelError:
+                if self._client.substrate.requires_observed_thought_readback():
+                    raise
                 # The recorded model left the child's curated picker since it
                 # was stored — the turn must not die for an unpinnable model.
                 # The session keeps whatever model it already runs.

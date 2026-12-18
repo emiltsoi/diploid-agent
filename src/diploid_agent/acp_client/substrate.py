@@ -77,9 +77,11 @@ class UnsupportedMcpDelivery:
     restart_on_drift = False
 
     def normalize(self, sandbox: Any, servers: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+        self._reject_nonempty(list(servers or []))
         return list(servers or [])
 
     def prepare_transport(self, sandbox: Any, servers: list[dict[str, Any]]) -> None:
+        self._reject_nonempty(servers)
         sandbox.prepare_isolated_home()
 
     def rewrite_before_session(self, sandbox: Any, servers: list[dict[str, Any]] | None) -> None:
@@ -140,6 +142,20 @@ class SubstrateProfile(Protocol):
 
     def isolate_data_home(self) -> bool:
         """Whether XDG data/cache state must stay inside the isolated home."""
+
+    def validate_start_args(self, start_args: list[str]) -> None:
+        """Validate substrate launch arguments before engine construction."""
+
+    def validate_agent_info(self, agent_info: dict[str, Any]) -> None:
+        """Validate the initialized subprocess identity for this substrate."""
+
+    def validate_thought_level(
+        self, thought_level: str, advertised_thoughts: list[str] | None = None
+    ) -> None:
+        """Validate an explicit thought level against server truth."""
+
+    def requires_observed_thought_readback(self) -> bool:
+        """Whether a thought-level mutation must be observed in server readback."""
 
     def decompose_model_thought(
         self,
@@ -213,6 +229,20 @@ class DevinSubstrateProfile:
         return True
 
     def isolate_data_home(self) -> bool:
+        return False
+
+    def validate_start_args(self, start_args: list[str]) -> None:
+        return None
+
+    def validate_agent_info(self, agent_info: dict[str, Any]) -> None:
+        return None
+
+    def validate_thought_level(
+        self, thought_level: str, advertised_thoughts: list[str] | None = None
+    ) -> None:
+        return None
+
+    def requires_observed_thought_readback(self) -> bool:
         return False
 
     def decompose_model_thought(
@@ -321,6 +351,59 @@ class AgySubstrateProfile:
         return False
 
     def isolate_data_home(self) -> bool:
+        return True
+
+    def validate_start_args(self, start_args: list[str]) -> None:
+        """Fail closed on anything beyond the proven early-pilot launch shape."""
+        if not start_args or start_args[0] != "acp":
+            raise ValueError("agy start_args must begin with the acp subcommand")
+
+        required_true = {"--process-per-session", "--sandbox", "--disable-telemetry"}
+        allowed_true = {*required_true, "--stdio"}
+        customization = "--include-default-customizations"
+        seen: set[str] = set()
+        for arg in start_args[1:]:
+            if not arg.startswith("--"):
+                raise ValueError(f"agy start_args contain unexpected positional argument: {arg}")
+            flag, separator, raw_value = arg.partition("=")
+            if flag in seen:
+                raise ValueError(f"agy start_args duplicate protected flag: {flag}")
+            if flag != customization and flag not in allowed_true:
+                raise ValueError(f"agy start_args contain unapproved early-pilot flag: {flag}")
+            seen.add(flag)
+            if separator:
+                if raw_value not in {"true", "false"}:
+                    raise ValueError(f"agy boolean flag {flag} has invalid value {raw_value!r}")
+                effective = raw_value == "true"
+            else:
+                effective = True
+            if flag == customization:
+                if not separator or effective:
+                    raise ValueError("agy default customizations must remain disabled")
+            elif not effective:
+                raise ValueError(f"agy safety flag {flag} must not be disabled")
+
+        missing = sorted(required_true.difference(seen))
+        if customization not in seen:
+            missing.append(f"{customization}=false")
+        if missing:
+            raise ValueError(f"agy start_args missing required safety flags: {', '.join(missing)}")
+
+    def validate_agent_info(self, agent_info: dict[str, Any]) -> None:
+        identity = " ".join(str(agent_info.get(key, "")) for key in ("name", "title")).lower()
+        if "antigravity" not in identity and "agy" not in identity:
+            raise ValueError(f"agy substrate initialized unexpected agent identity: {agent_info!r}")
+
+    def validate_thought_level(
+        self, thought_level: str, advertised_thoughts: list[str] | None = None
+    ) -> None:
+        thoughts = set(advertised_thoughts or [])
+        if not thoughts:
+            raise ValueError("agy thought_level selection requires server-advertised configOptions")
+        if thought_level not in thoughts:
+            raise ValueError(f"agy thought_level {thought_level!r} is not server-advertised")
+
+    def requires_observed_thought_readback(self) -> bool:
         return True
 
     def session_mode(self, permission_mode: str) -> str:

@@ -12,7 +12,7 @@ import pytest
 from diploid_agent.acp_client.errors import AcpTransportError
 from diploid_agent.acp_client.lifecycle import AcpRestartHistory
 from diploid_agent.acp_client.state import AcpClientState
-from diploid_agent.acp_client.substrate import default_substrate_profile
+from diploid_agent.acp_client.substrate import AgySubstrateProfile, default_substrate_profile
 from diploid_agent.acp_client.transport import AcpTransport
 
 
@@ -312,6 +312,27 @@ def test_start_transport_calls_initialize(monkeypatch: Any) -> None:
     assert called["params"]["protocolVersion"] == 1
     assert called["params"]["clientInfo"]["name"] == "diploid-agent"
     assert called["timeout"] == transport._client._startup_timeout
+
+
+def test_start_transport_rejects_wrong_agy_agent_identity(monkeypatch: Any) -> None:
+    transport = _make_transport()
+    transport._loop = asyncio.new_event_loop()
+    transport._client.substrate = AgySubstrateProfile()
+
+    async def fake_call(method: str, params: Any, timeout: float | None = None) -> Any:
+        return {"agentInfo": {"title": "Devin", "version": "3000.11.205"}}
+
+    monkeypatch.setattr(transport, "call", fake_call)
+    monkeypatch.setattr(transport, "_reader", _noop)
+    monkeypatch.setattr(transport, "_stderr_drain", _noop)
+
+    async def fake_create_subprocess_exec(*args: Any, **kwargs: Any) -> Any:
+        return FakeProcess(returncode=None)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+
+    with pytest.raises(AcpTransportError, match="unexpected agent identity"):
+        asyncio.run(transport._start_transport())
 
 
 def test_call_fails_fast_when_terminated() -> None:

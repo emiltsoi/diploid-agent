@@ -599,6 +599,10 @@ class AcpTransport:
                     },
                 )
             raise
+        try:
+            self._client.substrate.validate_agent_info(init.get("agentInfo") or {})
+        except ValueError as exc:
+            raise AcpTransportError("initialize", msg=str(exc)) from exc
         if lifecycle_log is not None:
             lifecycle_log.write(
                 "transport.initialize.success",
@@ -608,7 +612,7 @@ class AcpTransport:
             )
         logger.info(
             "ACP transport ready: %s v%s",
-            init["agentInfo"].get("title", "Devin"),
+            init["agentInfo"].get("title") or init["agentInfo"].get("name") or "ACP",
             init["agentInfo"].get("version", "?"),
         )
 

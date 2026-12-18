@@ -241,7 +241,7 @@ class AcpClient:
     ) -> AcpPromptResult:
         """Create a new ACP session, send the first prompt, return the result."""
         self._ensure_started(mcp_servers)
-        normalized_mcp_servers = self._sandbox.normalize_mcp_servers(mcp_servers)
+        normalized_mcp_servers = self.substrate.mcp_delivery.normalize(self._sandbox, mcp_servers)
         if cwd is not None:
             cwd = Path(cwd)
         effective_timeout = timeout if timeout is not None else self.timeout

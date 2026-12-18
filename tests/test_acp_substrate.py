@@ -137,6 +137,29 @@ class InlineSubstrate:
     def session_mode(self, permission_mode: str) -> str:
         return "default"
 
+    def scrub_environment(self, env: dict[str, str]) -> dict[str, str]:
+        return env
+
+    def expose_control_channel(self) -> bool:
+        return True
+
+    def isolate_data_home(self) -> bool:
+        return False
+
+    def validate_start_args(self, start_args: list[str]) -> None:
+        return None
+
+    def validate_agent_info(self, agent_info: dict[str, Any]) -> None:
+        return None
+
+    def validate_thought_level(
+        self, thought_level: str, advertised_thoughts: list[str] | None = None
+    ) -> None:
+        return None
+
+    def requires_observed_thought_readback(self) -> bool:
+        return False
+
     def decompose_model_thought(
         self,
         model: str,
@@ -299,6 +322,12 @@ def test_agy_create_session_decomposes_model_against_server_truth(
                     },
                 ],
             }
+        if params.get("configId") == "thought_level":
+            return {
+                "configOptions": [
+                    {"id": "thought_level", "currentValue": params["value"]},
+                ]
+            }
         return {}
 
     async def fake_prompt(*args: Any, **kwargs: Any) -> AcpPromptResult:
@@ -349,6 +378,86 @@ def test_agy_rejects_start_args_missing_required_safety_flags(tmp_path: Path) ->
 
     with pytest.raises(ValueError, match="missing required safety flags"):
         AcpEngine(config)
+
+
+def test_agy_start_args_are_structurally_validated(tmp_path: Path) -> None:
+    agent_bin = tmp_path / "agy"
+    agent_bin.write_text("#!/bin/sh\n")
+    agent_bin.chmod(0o755)
+    base = {
+        "kind": "acp",
+        "bin": str(agent_bin),
+        "model": "gemini-4-neon",
+        "permission_mode": "default",
+        "substrate": {"kind": "agy"},
+    }
+    valid = [
+        "acp",
+        "--process-per-session",
+        "--sandbox",
+        "--disable-telemetry",
+        "--include-default-customizations=false",
+    ]
+
+    AcpEngine(EngineConfig(**base, start_args=valid))
+
+    invalid_shapes = [
+        [
+            "--process-per-session",
+            "--sandbox",
+            "--disable-telemetry",
+            "--include-default-customizations=false",
+        ],
+        [*valid, "--sandbox=false"],
+        [*valid, "--disable_telemetry=false"],
+        [*valid, "--process-per-session=false"],
+        [*valid, "--include-default-customizations"],
+        [*valid, "--include-default-customizations=true"],
+        [*valid, "--sandbox"],
+        [*valid, "false"],
+        [arg for arg in valid if arg != "--sandbox"],
+    ]
+    for start_args in invalid_shapes:
+        with pytest.raises(ValueError, match="agy start_args|customizations|safety flag"):
+            AcpEngine(EngineConfig(**base, start_args=start_args))
+
+
+def test_agy_rejects_expanded_devin_default_path(monkeypatch, tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    devin = home / ".local" / "bin" / "devin"
+    devin.parent.mkdir(parents=True)
+    devin.write_text("#!/bin/sh\n")
+    devin.chmod(0o755)
+    monkeypatch.setattr("diploid_agent.engine.acp._operator_home", lambda: home)
+
+    with pytest.raises(ValueError, match="distinct from the Devin default"):
+        AcpEngine(
+            EngineConfig(
+                kind="acp",
+                bin=str(devin),
+                model="gemini-4-neon",
+                permission_mode="default",
+                substrate={"kind": "agy"},
+            )
+        )
+
+
+def test_agy_agent_info_validation_requires_antigravity_identity() -> None:
+    profile = AgySubstrateProfile()
+
+    profile.validate_agent_info({"name": "Antigravity ACP Server", "version": "1.6.0"})
+    with pytest.raises(ValueError, match="unexpected agent identity"):
+        profile.validate_agent_info({"title": "Devin", "version": "3000.11.205"})
+
+
+def test_agy_explicit_thought_requires_server_truth() -> None:
+    profile = AgySubstrateProfile()
+
+    profile.validate_thought_level("low", ["low", "high"])
+    with pytest.raises(ValueError, match="not server-advertised"):
+        profile.validate_thought_level("max", ["low", "high"])
+    with pytest.raises(ValueError, match="requires server-advertised"):
+        profile.validate_thought_level("low", [])
 
 
 def test_agy_environment_scrubs_provider_conflicting_credentials() -> None:
@@ -441,5 +550,92 @@ def test_agy_rejects_auth_bypass_workspace_and_control_start_flags(tmp_path: Pat
             substrate={"kind": "agy"},
             start_args=[*base_args, denied],
         )
-        with pytest.raises(ValueError, match="denied early-pilot flag"):
+        with pytest.raises(ValueError, match="unapproved early-pilot flag"):
             AcpEngine(config)
+
+
+def _agy_client_for_session_tests(tmp_path: Path, thought_level: str | None = None) -> AcpClient:
+    agent_bin = tmp_path / "agy"
+    agent_bin.write_text("#!/bin/sh\n")
+    agent_bin.chmod(0o755)
+    client = AcpClient(
+        agent_bin=agent_bin,
+        model="gemini-4-neon",
+        thought_level=thought_level,
+        permission_mode="default",
+        substrate=AgySubstrateProfile(),
+    )
+    client._loop = asyncio.new_event_loop()
+    return client
+
+
+def test_agy_explicit_thought_fails_before_session_config_mutation(
+    monkeypatch, tmp_path: Path
+) -> None:
+    client = _agy_client_for_session_tests(tmp_path, thought_level="max")
+    calls: list[tuple[str, Any]] = []
+
+    async def fake_call(method: str, params: Any, timeout: float | None = None) -> Any:
+        calls.append((method, params))
+        return {}
+
+    monkeypatch.setattr(client, "_call", fake_call)
+    session_result = {
+        "configOptions": [
+            {"id": "model", "options": [{"value": "gemini-4-neon"}]},
+            {"id": "thought_level", "options": [{"value": "low"}, {"value": "high"}]},
+        ]
+    }
+
+    with pytest.raises(ValueError, match="thought_level 'max' is not server-advertised"):
+        client._loop.run_until_complete(
+            client._apply_session_config("s-1", "gemini-4-neon", session_result=session_result)
+        )
+    assert calls == []
+
+
+def test_agy_live_suffixed_model_requires_exact_thought_readback(
+    monkeypatch, tmp_path: Path
+) -> None:
+    client = _agy_client_for_session_tests(tmp_path)
+    client._state._model_options = ["gemini-4-neon"]
+    client._state._thought_options = ["low", "high"]
+    client._state._session_models["s-1"] = "gemini-4-hydrogen"
+
+    async def fake_call(method: str, params: Any, timeout: float | None = None) -> Any:
+        if params.get("configId") == "thought_level":
+            return {"configOptions": []}
+        return {}
+
+    monkeypatch.setattr(client, "_call", fake_call)
+
+    with pytest.raises(ValueError, match="thought_level application was not server-observed"):
+        client._loop.run_until_complete(client._set_session_model("s-1", "gemini-4-neon-low"))
+    assert "s-1" not in client._state._session_models or (
+        client._state._session_models["s-1"] == "gemini-4-hydrogen"
+    )
+
+
+def test_agy_live_suffixed_model_accepts_exact_thought_readback(
+    monkeypatch, tmp_path: Path
+) -> None:
+    client = _agy_client_for_session_tests(tmp_path)
+    client._state._model_options = ["gemini-4-neon"]
+    client._state._thought_options = ["low", "high"]
+    client._state._session_models["s-1"] = "gemini-4-hydrogen"
+
+    async def fake_call(method: str, params: Any, timeout: float | None = None) -> Any:
+        if params.get("configId") == "thought_level":
+            return {
+                "configOptions": [
+                    {"id": "thought_level", "currentValue": params["value"]},
+                ]
+            }
+        return {}
+
+    monkeypatch.setattr(client, "_call", fake_call)
+
+    applied = client._loop.run_until_complete(client._set_session_model("s-1", "gemini-4-neon-low"))
+    assert applied == "gemini-4-neon"
+    assert client._state._session_models["s-1"] == "gemini-4-neon"
+    assert client._state._session_efforts["s-1"] == "low"
