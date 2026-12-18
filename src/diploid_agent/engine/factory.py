@@ -12,7 +12,6 @@ from diploid_agent.engine.fake import FakeAgentEngine
 ENGINES: dict[str, type[AgentEngine]] = {
     "diploid": AcpEngine,
     "generic": AcpEngine,
-    "agy": AcpEngine,
     "fake": FakeAgentEngine,
 }
 

@@ -192,6 +192,22 @@ class AcpSandbox:
         self.devin_home: Path | None = None
         self._junctions: list[Path] = []
 
+    def prepare_isolated_home(self) -> None:
+        """Create a generic isolated HOME without Devin-specific config layout.
+
+        This is a fail-closed substrate-home placeholder: it prevents accidental
+        use of the operator's real HOME before a durable per-seat SubstrateHome
+        exists, without writing Devin MCP/config files or sandbox binaries.
+        """
+        if self.devin_home is not None and self.devin_home.exists():
+            return
+        base = _acp_home_base()
+        base.mkdir(parents=True, exist_ok=True)
+        os.chmod(base, 0o700)
+        self._sweep_orphaned_homes(base)
+        self.devin_home = Path(tempfile.mkdtemp(prefix="acp-home-", dir=base))
+        (self.devin_home / ".run").mkdir(parents=True, exist_ok=True)
+
     def prepare(self, mcp_servers: list[dict[str, Any]] | None = None) -> None:
         """Create an isolated HOME for the ACP subprocess and write configs.
 

@@ -50,7 +50,7 @@ class AcpEngine(AgentEngine):
         self.config = config
         self.metrics = metrics
         self.substrate = substrate or (
-            AgySubstrateProfile() if config.provider == "agy" else default_substrate_profile()
+            AgySubstrateProfile() if config.substrate.kind == "agy" else default_substrate_profile()
         )
         self._context_window_cache: dict[str, int | None] | None = None
 
@@ -61,6 +61,55 @@ class AcpEngine(AgentEngine):
             start_args = self.substrate.default_start_args(config.model)
         else:
             start_args = config.start_args
+
+        if config.provider == "agy":
+            raise ValueError("provider=agy is not a substrate selector; use substrate.kind='agy'")
+
+        if self.substrate.name == "agy":
+            required = {
+                "--process-per-session",
+                "--sandbox",
+                "--disable-telemetry",
+                "--include-default-customizations=false",
+            }
+            missing = sorted(required.difference(start_args or []))
+            if missing:
+                raise ValueError(
+                    f"agy start_args missing required safety flags: {', '.join(missing)}"
+                )
+            denied = {
+                "--add-dir",
+                "--agent",
+                "--app-data-dir",
+                "--app_data_dir",
+                "--cli_dir_name",
+                "--cli_log_file",
+                "--cloud_code_endpoint",
+                "--dangerously-skip-permissions",
+                "--gemini-dir",
+                "--gemini_dir",
+                "--ide-mcp-port",
+                "--ide_mcp_port",
+                "--is_google3_workspace",
+                "--is_google_internal",
+                "--log-file",
+                "--login",
+                "--override_user_agent_name",
+                "--use_stubby_auth",
+                "--worker",
+            }
+            for arg in start_args or []:
+                flag = arg.split("=", 1)[0]
+                if flag in denied:
+                    raise ValueError(f"agy start_args contain denied early-pilot flag: {flag}")
+                if flag == "--include-default-customizations" and arg != (
+                    "--include-default-customizations=false"
+                ):
+                    raise ValueError("agy default customizations must remain disabled")
+            if config.bin == EngineConfig.model_fields["bin"].default:
+                raise ValueError("agy substrate requires an explicit agy binary path")
+            if config.model == EngineConfig.model_fields["model"].default:
+                raise ValueError("agy substrate requires an explicit agy model")
 
         self._client = AcpClient(
             model=config.model,

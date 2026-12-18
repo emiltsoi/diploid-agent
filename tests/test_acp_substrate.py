@@ -12,6 +12,7 @@ from diploid_agent.acp_client import AcpClient, AcpPromptResult, DevinSubstrateP
 from diploid_agent.acp_client.substrate import AgySubstrateProfile, ConfigFileMcpDelivery
 from diploid_agent.config import EngineConfig
 from diploid_agent.engine.acp import AcpEngine
+from diploid_agent.engine.factory import build_engine
 
 
 def test_devin_profile_preserves_legacy_start_and_auth_shape(tmp_path: Path) -> None:
@@ -137,7 +138,10 @@ class InlineSubstrate:
         return "default"
 
     def decompose_model_thought(
-        self, model: str, advertised_models: list[str] | None = None
+        self,
+        model: str,
+        advertised_models: list[str] | None = None,
+        advertised_thoughts: list[str] | None = None,
     ) -> tuple[str, str | None]:
         return model, None
 
@@ -199,7 +203,13 @@ def test_agy_profile_start_args_auth_and_fail_closed_modes(tmp_path: Path) -> No
         substrate=profile,
     )
 
-    assert client.start_args == ["acp", "--process-per-session", "--sandbox"]
+    assert client.start_args == [
+        "acp",
+        "--process-per-session",
+        "--sandbox",
+        "--disable-telemetry",
+        "--include-default-customizations=false",
+    ]
     assert client.acp_mode == "default"
     assert client._api_key is None
     with pytest.raises(ValueError, match="unsupported agy permission_mode"):
@@ -211,35 +221,40 @@ def test_agy_provider_selects_profile_without_changing_devin_default(tmp_path: P
     agent_bin.write_text("#!/bin/sh\n")
     agent_bin.chmod(0o755)
     config = EngineConfig(
-        provider="agy",
         kind="acp",
         bin=str(agent_bin),
         model="gemini-4-neon",
         permission_mode="default",
+        substrate={"kind": "agy"},
     )
 
     engine = AcpEngine(config)
 
     assert engine.substrate.name == "agy"
-    assert engine._client.start_args == ["acp", "--process-per-session", "--sandbox"]
+    assert engine._client.start_args == [
+        "acp",
+        "--process-per-session",
+        "--sandbox",
+        "--disable-telemetry",
+        "--include-default-customizations=false",
+    ]
 
 
 def test_agy_model_decomposition_requires_server_advertised_base() -> None:
     profile = AgySubstrateProfile()
     advertised = ["gemini-4-neon", "gemini-4-hydrogen", "gemini-pro-orchestrator"]
 
-    assert profile.decompose_model_thought("gemini-4-neon-high", advertised) == (
+    thoughts = ["low", "medium", "high", "xhigh"]
+    assert profile.decompose_model_thought("gemini-4-neon-high", advertised, thoughts) == (
         "gemini-4-neon",
         "high",
     )
-    assert profile.decompose_model_thought("claude-opus-5-5-low", advertised) == (
-        "claude-opus-5-5-low",
-        None,
-    )
-    assert profile.decompose_model_thought("gemini-pro-orchestrator", advertised) == (
+    assert profile.decompose_model_thought("gemini-pro-orchestrator", advertised, thoughts) == (
         "gemini-pro-orchestrator",
         None,
     )
+    with pytest.raises(ValueError, match="not server-advertised"):
+        profile.decompose_model_thought("claude-opus-5-5-low", advertised, thoughts)
 
 
 def test_agy_mcp_is_fail_closed_until_c4() -> None:
@@ -276,7 +291,12 @@ def test_agy_create_session_decomposes_model_against_server_truth(
                         "id": "model",
                         "currentValue": "gemini-4-neon",
                         "options": [{"value": "gemini-4-neon"}],
-                    }
+                    },
+                    {
+                        "id": "thought_level",
+                        "currentValue": "high",
+                        "options": [{"value": "low"}, {"value": "high"}],
+                    },
                 ],
             }
         return {}
@@ -293,3 +313,133 @@ def test_agy_create_session_decomposes_model_against_server_truth(
     config_calls = [params for method, params in calls if method == "session/set_config_option"]
     assert {"sessionId": "s-1", "configId": "model", "value": "gemini-4-neon"} in config_calls
     assert {"sessionId": "s-1", "configId": "thought_level", "value": "high"} in config_calls
+
+
+def test_agy_selection_requires_substrate_kind_and_explicit_defaults(tmp_path: Path) -> None:
+    agent_bin = tmp_path / "agy"
+    agent_bin.write_text("#!/bin/sh\n")
+    agent_bin.chmod(0o755)
+
+    with pytest.raises(ValueError, match="unknown engine provider"):
+        build_engine(EngineConfig(provider="agy", kind="acp"))
+
+    with pytest.raises(ValueError, match="explicit agy model"):
+        AcpEngine(
+            EngineConfig(
+                kind="acp",
+                bin=str(agent_bin),
+                permission_mode="default",
+                substrate={"kind": "agy"},
+            )
+        )
+
+
+def test_agy_rejects_start_args_missing_required_safety_flags(tmp_path: Path) -> None:
+    agent_bin = tmp_path / "agy"
+    agent_bin.write_text("#!/bin/sh\n")
+    agent_bin.chmod(0o755)
+    config = EngineConfig(
+        kind="acp",
+        bin=str(agent_bin),
+        model="gemini-4-neon",
+        permission_mode="default",
+        substrate={"kind": "agy"},
+        start_args=["acp"],
+    )
+
+    with pytest.raises(ValueError, match="missing required safety flags"):
+        AcpEngine(config)
+
+
+def test_agy_environment_scrubs_provider_conflicting_credentials() -> None:
+    env = {
+        "WINDSURF_API_KEY": "x",
+        "ACP_API_KEY": "x",
+        "DEVIN_API_KEY": "x",
+        "ANTHROPIC_API_KEY": "x",
+        "OPENAI_API_KEY": "x",
+        "GEMINI_API_KEY": "x",
+        "GOOGLE_APPLICATION_CREDENTIALS": "x",
+        "DIPLOID_CONTROL_TOKEN": "x",
+        "DIPLOID_PRIVATE_IDENTITY_PATHS": "1",
+        "HOME": "/tmp/test-home",
+        "PATH": "/bin",
+    }
+
+    clean = AgySubstrateProfile().scrub_environment(env)
+
+    assert clean == {"HOME": "/tmp/test-home", "PATH": "/bin"}
+
+
+def test_agy_provider_direct_construction_is_rejected(tmp_path: Path) -> None:
+    agent_bin = tmp_path / "agy"
+    agent_bin.write_text("#!/bin/sh\n")
+    agent_bin.chmod(0o755)
+
+    with pytest.raises(ValueError, match="provider=agy is not a substrate selector"):
+        AcpEngine(
+            EngineConfig(
+                provider="agy",
+                kind="acp",
+                bin=str(agent_bin),
+                model="gemini-4-neon",
+                permission_mode="default",
+                substrate={"kind": "agy"},
+            )
+        )
+
+
+def test_agy_model_selection_fails_closed_without_or_outside_server_truth() -> None:
+    profile = AgySubstrateProfile()
+    thoughts = ["low", "medium", "high", "xhigh"]
+
+    with pytest.raises(ValueError, match="requires server-advertised"):
+        profile.decompose_model_thought("gemini-4-neon", [], thoughts)
+    with pytest.raises(ValueError, match="not server-advertised"):
+        profile.decompose_model_thought("gemini-4-carbon", ["gemini-4-neon"], thoughts)
+
+
+def test_agy_unsupported_mcp_prepares_generic_isolated_home(tmp_path: Path) -> None:
+    from diploid_agent.acp_client.sandbox import AcpSandbox
+
+    sandbox = AcpSandbox()
+    AgySubstrateProfile().mcp_delivery.prepare_transport(sandbox, [])
+
+    assert sandbox.devin_home is not None
+    assert sandbox.devin_home.exists()
+    assert not (sandbox.devin_home / ".config" / "devin").exists()
+    assert not (sandbox.devin_home / ".codeium" / "windsurf").exists()
+    assert not (sandbox.devin_home / ".local" / "bin").exists()
+    assert AgySubstrateProfile().expose_control_channel() is False
+
+
+def test_agy_rejects_auth_bypass_workspace_and_control_start_flags(tmp_path: Path) -> None:
+    agent_bin = tmp_path / "agy"
+    agent_bin.write_text("#!/bin/sh\n")
+    agent_bin.chmod(0o755)
+    base_args = [
+        "acp",
+        "--process-per-session",
+        "--sandbox",
+        "--disable-telemetry",
+        "--include-default-customizations=false",
+    ]
+    for denied in (
+        "--dangerously-skip-permissions",
+        "--login",
+        "--gemini-dir",
+        "--app-data-dir",
+        "--add-dir",
+        "--worker",
+        "--ide-mcp-port",
+    ):
+        config = EngineConfig(
+            kind="acp",
+            bin=str(agent_bin),
+            model="gemini-4-neon",
+            permission_mode="default",
+            substrate={"kind": "agy"},
+            start_args=[*base_args, denied],
+        )
+        with pytest.raises(ValueError, match="denied early-pilot flag"):
+            AcpEngine(config)

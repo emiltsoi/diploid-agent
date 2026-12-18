@@ -80,7 +80,7 @@ class UnsupportedMcpDelivery:
         return list(servers or [])
 
     def prepare_transport(self, sandbox: Any, servers: list[dict[str, Any]]) -> None:
-        return None
+        sandbox.prepare_isolated_home()
 
     def rewrite_before_session(self, sandbox: Any, servers: list[dict[str, Any]] | None) -> None:
         return None
@@ -132,8 +132,20 @@ class SubstrateProfile(Protocol):
     def session_mode(self, permission_mode: str) -> str:
         """Map diploid permission mode to this substrate's session mode."""
 
+    def scrub_environment(self, env: dict[str, str]) -> dict[str, str]:
+        """Remove provider-conflicting ambient environment before child spawn."""
+
+    def expose_control_channel(self) -> bool:
+        """Whether the child may receive harness control-socket credentials."""
+
+    def isolate_data_home(self) -> bool:
+        """Whether XDG data/cache state must stay inside the isolated home."""
+
     def decompose_model_thought(
-        self, model: str, advertised_models: list[str] | None = None
+        self,
+        model: str,
+        advertised_models: list[str] | None = None,
+        advertised_thoughts: list[str] | None = None,
     ) -> tuple[str, str | None]:
         """Conservatively split a model choice into base model and thought level."""
 
@@ -194,8 +206,20 @@ class DevinSubstrateProfile:
             "bypass": "bypass",
         }.get(permission_mode, "bypass")
 
+    def scrub_environment(self, env: dict[str, str]) -> dict[str, str]:
+        return env
+
+    def expose_control_channel(self) -> bool:
+        return True
+
+    def isolate_data_home(self) -> bool:
+        return False
+
     def decompose_model_thought(
-        self, model: str, advertised_models: list[str] | None = None
+        self,
+        model: str,
+        advertised_models: list[str] | None = None,
+        advertised_thoughts: list[str] | None = None,
     ) -> tuple[str, str | None]:
         return model, None
 
@@ -244,7 +268,13 @@ class AgySubstrateProfile:
         return _resolve_agent_bin(agent_bin)
 
     def default_start_args(self, model: str) -> list[str]:
-        return ["acp", "--process-per-session", "--sandbox"]
+        return [
+            "acp",
+            "--process-per-session",
+            "--sandbox",
+            "--disable-telemetry",
+            "--include-default-customizations=false",
+        ]
 
     def normalize_model(self, model: str) -> str:
         return model.strip()
@@ -264,6 +294,35 @@ class AgySubstrateProfile:
     def load_model_context_windows(self, agent_bin: str | Path) -> dict[str, int | None]:
         return {}
 
+    def scrub_environment(self, env: dict[str, str]) -> dict[str, str]:
+        blocked_exact = {
+            "WINDSURF_API_KEY",
+            "ACP_API_KEY",
+            "DEVIN_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "XAI_API_KEY",
+        }
+        blocked_prefixes = (
+            "GEMINI_",
+            "GOOGLE_",
+            "GCLOUD_",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "DIPLOID_",
+        )
+        return {
+            key: value
+            for key, value in env.items()
+            if key not in blocked_exact and not key.startswith(blocked_prefixes)
+        }
+
+    def expose_control_channel(self) -> bool:
+        return False
+
+    def isolate_data_home(self) -> bool:
+        return True
+
     def session_mode(self, permission_mode: str) -> str:
         modes = {
             "default": "default",
@@ -279,18 +338,28 @@ class AgySubstrateProfile:
         return modes[permission_mode]
 
     def decompose_model_thought(
-        self, model: str, advertised_models: list[str] | None = None
+        self,
+        model: str,
+        advertised_models: list[str] | None = None,
+        advertised_thoughts: list[str] | None = None,
     ) -> tuple[str, str | None]:
         """Split only when the base is explicitly advertised by server truth."""
         candidate = model.strip()
         advertised = set(advertised_models or [])
-        for thought in ("xhigh", "medium", "high", "low", "none", "max"):
+        if not advertised:
+            raise ValueError("agy model selection requires server-advertised configOptions")
+        for thought in ("xhigh", "medium", "high", "low"):
             suffix = f"-{thought}"
             if candidate.endswith(suffix):
                 base = candidate[: -len(suffix)]
-                if base in advertised:
+                thoughts = set(advertised_thoughts or [])
+                if base in advertised and thought in thoughts:
                     return base, thought
-                return candidate, None
+                raise ValueError(
+                    f"agy model/thought combination {candidate!r} is not server-advertised"
+                )
+        if candidate not in advertised:
+            raise ValueError(f"agy model {candidate!r} is not server-advertised")
         return candidate, None
 
 

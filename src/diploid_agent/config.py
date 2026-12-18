@@ -23,10 +23,17 @@ class Secrets(BaseModel):
         return v.strip() if v is not None else None
 
 
+class SubstrateConfig(BaseModel):
+    """ACP substrate selection."""
+
+    kind: Literal["devin", "agy"] = "devin"
+
+
 class EngineConfig(BaseModel):
     """Engine configuration."""
 
     provider: str = "diploid"
+    substrate: SubstrateConfig = Field(default_factory=SubstrateConfig)
     bin: str = "~/.local/bin/devin"
     start_args: list[str] | None = None
     model: str = "swe-1-7"

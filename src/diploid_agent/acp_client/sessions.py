@@ -400,8 +400,13 @@ class AcpSessionOps:
         """
         call_timeout = timeout or self._client._control.call_timeout()
         advertised_models = self._extract_model_options(session_result or {})
+        advertised_thoughts = self._extract_thought_options(session_result or {})
+        if advertised_models:
+            self._state._model_options = advertised_models
+        if advertised_thoughts:
+            self._state._thought_options = advertised_thoughts
         use_model, derived_thought = self._client.substrate.decompose_model_thought(
-            use_model, advertised_models
+            use_model, advertised_models, advertised_thoughts
         )
         thought_level = self._client.thought_level or derived_thought
         await self._client._call(
@@ -486,13 +491,41 @@ class AcpSessionOps:
         session's system prefix and can destabilize the ACP subprocess.
         """
         use_model = self._client.substrate.normalize_model(model)
+        use_model, derived_thought = self._client.substrate.decompose_model_thought(
+            use_model,
+            self._state._model_options,
+            self._state._thought_options,
+        )
+        call_timeout = timeout or self._client._control.call_timeout()
         if self._state._session_models.get(session_id) == use_model:
+            if (
+                derived_thought is None
+                or self._state._session_efforts.get(session_id) == derived_thought
+            ):
+                return use_model
+            applied = await self._set_session_config_option(
+                session_id,
+                "thought_level",
+                derived_thought,
+                timeout=call_timeout,
+                fallback_to_requested=False,
+            )
+            if applied is not None:
+                self._state._session_efforts[session_id] = applied
             return use_model
         await self._client._call(
             "session/set_config_option",
             {"sessionId": session_id, "configId": "model", "value": use_model},
-            timeout=timeout or self._client._control.call_timeout(),
+            timeout=call_timeout,
         )
+        if derived_thought is not None:
+            await self._set_session_config_option(
+                session_id,
+                "thought_level",
+                derived_thought,
+                timeout=call_timeout,
+                fallback_to_requested=False,
+            )
         self._state._session_models[session_id] = use_model
         return use_model
 
@@ -677,6 +710,13 @@ class AcpSessionOps:
     def _extract_model_options(session_result: dict[str, Any]) -> list[str]:
         for opt in session_result.get("configOptions", []):
             if opt.get("id") == "model":
+                return [o["value"] for o in opt.get("options", [])]
+        return []
+
+    @staticmethod
+    def _extract_thought_options(session_result: dict[str, Any]) -> list[str]:
+        for opt in session_result.get("configOptions", []):
+            if opt.get("id") == "thought_level":
                 return [o["value"] for o in opt.get("options", [])]
         return []
 

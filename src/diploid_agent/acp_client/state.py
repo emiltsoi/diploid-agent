@@ -83,6 +83,7 @@ class AcpClientState:
     _pending_cancels: set[str] = field(default_factory=set)
     _model_options: list[str] | None = None
     _mcp_servers: list[dict[str, Any]] = field(default_factory=list)
+    _thought_options: list[str] = field(default_factory=list)
     # Generation of the transport for which transport.stop was last logged.
     _logged_stop_gen: int = -1
 

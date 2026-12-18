@@ -484,7 +484,7 @@ class AcpTransport:
         # misroute the new generation's updates.
         self._state._active_prompts.clear()
 
-        env = os.environ.copy()
+        env = self._client.substrate.scrub_environment(os.environ.copy())
         env.update(self._client.substrate.auth_environment(self._client._api_key))
 
         # A standalone `devin acp` must not believe it is inside the
@@ -506,7 +506,10 @@ class AcpTransport:
                 env["APPDATA"] = str(self._client._sandbox.devin_home / "AppData" / "Roaming")
                 env["LOCALAPPDATA"] = str(self._client._sandbox.devin_home / "AppData" / "Local")
             env["XDG_CONFIG_HOME"] = str(self._client._sandbox.devin_home / ".config")
-            if getattr(self._client, "acp_ephemeral_data_home", False):
+            if (
+                getattr(self._client, "acp_ephemeral_data_home", False)
+                or self._client.substrate.isolate_data_home()
+            ):
                 env["XDG_DATA_HOME"] = str(self._client._sandbox.devin_home / ".local" / "share")
                 env["XDG_CACHE_HOME"] = str(self._client._sandbox.devin_home / ".cache")
             else:
@@ -525,11 +528,14 @@ class AcpTransport:
             env["XDG_RUNTIME_DIR"] = str(self._client._sandbox.devin_home / ".run")
             env.pop("DBUS_SESSION_BUS_ADDRESS", None)
             env.pop("DBUS_SYSTEM_BUS_ADDRESS", None)
-            env.update(self._client._control.env())
+            if self._client.substrate.expose_control_channel():
+                env.update(self._client._control.env())
 
-            # Prepend the fake binary directory to PATH.
-            fake_bin = str(self._client._sandbox.devin_home / ".local" / "bin")
-            env["PATH"] = fake_bin + os.pathsep + env.get("PATH", "")
+            # Prepend the fake binary directory to PATH when the substrate is
+            # allowed to use the harness control channel.
+            if self._client.substrate.expose_control_channel():
+                fake_bin = str(self._client._sandbox.devin_home / ".local" / "bin")
+                env["PATH"] = fake_bin + os.pathsep + env.get("PATH", "")
 
         self._proc = await asyncio.create_subprocess_exec(
             str(self._client.agent_bin),
