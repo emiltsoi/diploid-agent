@@ -39,7 +39,6 @@ from diploid_agent.acp_client.types import (
     _CompactionWaiter,
     _Prompt,
 )
-from diploid_agent.acp_client.utils import _normalize_model
 
 logger = logging.getLogger(__name__)
 
@@ -199,7 +198,10 @@ class AcpSessionOps:
         resolve an empty server map. Rewriting here makes the loss self-heal
         without a transport restart; a ``None`` list is a no-op.
         """
-        self._client._sandbox.write_mcp_configs(self._state._mcp_servers)
+        self._client.substrate.mcp_delivery.rewrite_before_session(
+            self._client._sandbox,
+            self._state._mcp_servers,
+        )
 
     async def _resume_session(
         self,
@@ -218,27 +220,31 @@ class AcpSessionOps:
         ``session/load`` so the harness works with both current and future ACP
         servers.
 
-        The active MCP server list is written to the ACP subprocess's
-        ``mcp_config.json`` by ``AcpSandbox.prepare``; ``devin acp`` 3000.6.7+
-        rejects inline ``mcpServers`` definitions in the resume/load payload, so
-        we pass an empty list just like we do for ``session/new``.
+        The active MCP server list is prepared and translated by the substrate
+        profile. Devin writes it to ``mcp_config.json`` and sends an empty wire
+        payload because ``devin acp`` rejects inline definitions; future
+        substrates may instead return inline payloads from their delivery
+        strategy.
         """
         use_cwd = str(cwd) if cwd else os.getcwd()
-        use_model = _normalize_model(model or self._client.model)
+        use_model = self._client.substrate.normalize_model(model or self._client.model)
         # Keep the client-side MCP list in sync so future transport restarts
         # write the correct mcp_config.json.
         if mcp_servers is not None:
-            self._state._mcp_servers = self._client._sandbox.normalize_mcp_servers(mcp_servers)
+            self._state._mcp_servers = self._client.substrate.mcp_delivery.normalize(
+                self._client._sandbox, mcp_servers
+            )
         self._rewrite_mcp_configs()
+        mcp_payload = self._client.substrate.mcp_delivery.resume_payload(self._state._mcp_servers)
         resume_params: dict[str, Any] = {
             "sessionId": session_id,
             "cwd": use_cwd,
-            "mcpServers": [],
+            "mcpServers": mcp_payload,
         }
         load_params: dict[str, Any] = {
             "sessionId": session_id,
             "cwd": use_cwd,
-            "mcpServers": [],
+            "mcpServers": mcp_payload,
         }
 
         if self._client._lifecycle_log is not None:
@@ -328,11 +334,13 @@ class AcpSessionOps:
         Exposed separately so callers can force the stable load path.
         """
         use_cwd = str(cwd) if cwd else os.getcwd()
-        use_model = _normalize_model(model or self._client.model)
+        use_model = self._client.substrate.normalize_model(model or self._client.model)
         # Keep the client-side MCP list in sync so future transport restarts
         # write the correct mcp_config.json.
         if mcp_servers is not None:
-            self._state._mcp_servers = self._client._sandbox.normalize_mcp_servers(mcp_servers)
+            self._state._mcp_servers = self._client.substrate.mcp_delivery.normalize(
+                self._client._sandbox, mcp_servers
+            )
         self._rewrite_mcp_configs()
         if self._client._lifecycle_log is not None:
             self._client._lifecycle_log.write(
@@ -354,7 +362,9 @@ class AcpSessionOps:
                 {
                     "sessionId": session_id,
                     "cwd": use_cwd,
-                    "mcpServers": [],
+                    "mcpServers": self._client.substrate.mcp_delivery.resume_payload(
+                        self._state._mcp_servers
+                    ),
                 },
                 timeout=call_timeout,
             )
@@ -470,7 +480,7 @@ class AcpSessionOps:
         requested model, because repeated no-op model changes re-render the
         session's system prefix and can destabilize the ACP subprocess.
         """
-        use_model = _normalize_model(model)
+        use_model = self._client.substrate.normalize_model(model)
         if self._state._session_models.get(session_id) == use_model:
             return use_model
         await self._client._call(
@@ -530,7 +540,7 @@ class AcpSessionOps:
         on_chunk: Callable[[str], None] | None = None,
         on_update: Callable[[dict[str, Any]], None] | None = None,
     ) -> AcpPromptResult:
-        use_model = _normalize_model(model or self._client.model)
+        use_model = self._client.substrate.normalize_model(model or self._client.model)
         use_cwd = str(cwd) if cwd else os.getcwd()
         if cwd is not None:
             cwd.mkdir(parents=True, exist_ok=True)
@@ -564,7 +574,12 @@ class AcpSessionOps:
         ) as ctx:
             session = await self._client._call(
                 "session/new",
-                {"cwd": use_cwd, "mcpServers": []},
+                {
+                    "cwd": use_cwd,
+                    "mcpServers": self._client.substrate.mcp_delivery.new_payload(
+                        mcp_servers or []
+                    ),
+                },
                 timeout=session_new_timeout,
             )
             session_id = session["sessionId"]
@@ -602,7 +617,7 @@ class AcpSessionOps:
         on_chunk: Callable[[str], None] | None = None,
         on_update: Callable[[dict[str, Any]], None] | None = None,
     ) -> AcpPromptResult:
-        use_model = _normalize_model(model or self._client.model)
+        use_model = self._client.substrate.normalize_model(model or self._client.model)
         # Only set the session model on follow-up when it has changed. Repeated
         # no-op model changes can re-render the session's system prefix and
         # destabilize the ACP subprocess.
@@ -645,7 +660,10 @@ class AcpSessionOps:
 
         session = await self._client._call(
             "session/new",
-            {"cwd": str(probe_cwd), "mcpServers": []},
+            {
+                "cwd": str(probe_cwd),
+                "mcpServers": self._client.substrate.mcp_delivery.new_payload([]),
+            },
         )
         self._state._model_options = self._extract_model_options(session)
         return self._state._model_options

@@ -1,0 +1,187 @@
+"""Substrate profile seam for ACP-compatible agent binaries.
+
+The profile owns behavior that differs between ACP substrates (Devin, agy,
+future compatible binaries) while the transport/session machinery remains
+generic.  WO-20261218-6 intentionally implements only the Devin-preserving
+half: behavior is extracted behind the seam, not changed.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import subprocess
+import tomllib
+from pathlib import Path
+from typing import Any, Protocol
+
+from diploid_agent._compat import subprocess_hidden_kwargs
+from diploid_agent.acp_client.utils import (
+    _devin_credentials_paths,
+    _devin_default_start_args,
+    _extract_windsurf_key,
+    _load_windsurf_api_key,
+    _normalize_model,
+    _resolve_agent_bin,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class McpDeliveryStrategy(Protocol):
+    """How a substrate expects MCP server definitions to be delivered."""
+
+    restart_on_drift: bool
+
+    def normalize(self, sandbox: Any, servers: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+        """Return the substrate-normalized server list."""
+
+    def prepare_transport(self, sandbox: Any, servers: list[dict[str, Any]]) -> None:
+        """Prepare substrate state before the transport starts."""
+
+    def rewrite_before_session(self, sandbox: Any, servers: list[dict[str, Any]] | None) -> None:
+        """Refresh any substrate state needed before session establishment."""
+
+    def new_payload(self, servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Return the ``mcpServers`` payload for ``session/new``."""
+
+    def resume_payload(self, servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Return the ``mcpServers`` payload for resume/load."""
+
+
+class ConfigFileMcpDelivery:
+    """Devin's file-based MCP delivery behavior, extracted unchanged."""
+
+    restart_on_drift = True
+
+    def normalize(self, sandbox: Any, servers: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+        return sandbox.normalize_mcp_servers(servers)
+
+    def prepare_transport(self, sandbox: Any, servers: list[dict[str, Any]]) -> None:
+        sandbox.prepare(servers)
+
+    def rewrite_before_session(self, sandbox: Any, servers: list[dict[str, Any]] | None) -> None:
+        sandbox.write_mcp_configs(servers)
+
+    def new_payload(self, servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return []
+
+    def resume_payload(self, servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return []
+
+
+class SubstrateProfile(Protocol):
+    """Provider-specific ACP behavior behind the substrate seam."""
+
+    name: str
+    default_agent_bin: str
+    mcp_delivery: McpDeliveryStrategy
+
+    def resolve_agent_bin(self, agent_bin: str | Path) -> Path:
+        """Resolve the configured substrate binary."""
+
+    def default_start_args(self, model: str) -> list[str]:
+        """Return default subprocess arguments for the substrate."""
+
+    def normalize_model(self, model: str) -> str:
+        """Normalize an operator-facing model id for this substrate."""
+
+    def load_api_key(self) -> str | None:
+        """Load the client credential, if one is required."""
+
+    def load_engine_api_key(self) -> str | None:
+        """Load the engine credential using legacy engine precedence."""
+
+    def auth_environment(self, api_key: str | None) -> dict[str, str]:
+        """Return auth environment variables for the child process."""
+
+    def requires_api_key(self) -> bool:
+        """Whether client construction must fail without an API key."""
+
+    def load_model_context_windows(self, agent_bin: str | Path) -> dict[str, int | None]:
+        """Return the substrate model-id to context-window map."""
+
+
+class DevinSubstrateProfile:
+    """Devin ACP behavior extracted unchanged behind the substrate seam."""
+
+    name = "devin"
+    default_agent_bin = "~/.local/bin/devin"
+
+    def __init__(self) -> None:
+        self.mcp_delivery = ConfigFileMcpDelivery()
+
+    def resolve_agent_bin(self, agent_bin: str | Path) -> Path:
+        return _resolve_agent_bin(agent_bin)
+
+    def default_start_args(self, model: str) -> list[str]:
+        # The engine historically dashed dotted aliases before constructing
+        # start args, while the client normalized before calling the same
+        # helper. Preserving the dash conversion here keeps both call paths
+        # byte-compatible.
+        return _devin_default_start_args(model.replace(".", "-"))
+
+    def normalize_model(self, model: str) -> str:
+        return _normalize_model(model)
+
+    def load_api_key(self) -> str | None:
+        return _load_windsurf_api_key() or os.environ.get("ACP_API_KEY")
+
+    def load_engine_api_key(self) -> str | None:
+        """Preserve the engine's legacy credentials-before-environment order."""
+        for creds_path in _devin_credentials_paths():
+            if creds_path.exists():
+                try:
+                    data = tomllib.loads(creds_path.read_text())
+                except (OSError, tomllib.TOMLDecodeError) as exc:
+                    logger.warning("Failed to read credentials from %s: %s", creds_path, exc)
+                    continue
+                if key := _extract_windsurf_key(data):
+                    return key
+        return os.environ.get("WINDSURF_API_KEY") or os.environ.get("ACP_API_KEY")
+
+    def auth_environment(self, api_key: str | None) -> dict[str, str]:
+        if not api_key:
+            return {}
+        return {"WINDSURF_API_KEY": api_key, "ACP_API_KEY": api_key}
+
+    def requires_api_key(self) -> bool:
+        return True
+
+    def load_model_context_windows(self, agent_bin: str | Path) -> dict[str, int | None]:
+        """Parse Devin ``models list --format json`` into a uid -> token map."""
+        cache: dict[str, int | None] = {}
+        bin_path = Path(agent_bin).expanduser()
+        if not bin_path.exists():
+            return cache
+        try:
+            proc = subprocess.run(
+                [str(bin_path), "models", "list", "--format", "json"],
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+                check=False,
+                **subprocess_hidden_kwargs(),
+            )
+            if proc.returncode != 0:
+                logger.debug("Failed to list models: %s", proc.stderr)
+                return cache
+            data = json.loads(proc.stdout)
+            for family in data.get("families", []):
+                for variant in family.get("variants", []):
+                    uid = variant.get("model_uid")
+                    tokens = variant.get("max_context_tokens")
+                    if uid and isinstance(tokens, int):
+                        cache[uid] = tokens
+            dotted_cache = {uid.replace("-", "."): tokens for uid, tokens in cache.items() if uid}
+            cache.update(dotted_cache)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Could not load model context windows: %s", exc)
+        return cache
+
+
+def default_substrate_profile() -> DevinSubstrateProfile:
+    """Return the legacy default substrate profile."""
+
+    return DevinSubstrateProfile()

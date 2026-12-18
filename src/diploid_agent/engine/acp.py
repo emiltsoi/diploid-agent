@@ -2,16 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import logging
-import os
-import subprocess
-import tomllib
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from diploid_agent._compat import subprocess_hidden_kwargs
 from diploid_agent.acp_client import (
     AcpClient,
     AcpCompactionResult,
@@ -23,33 +18,11 @@ from diploid_agent.acp_client import (
     AcpSessionStaleError,
     AcpTransportError,
 )
+from diploid_agent.acp_client.substrate import SubstrateProfile, default_substrate_profile
 from diploid_agent.config import EngineConfig
 from diploid_agent.engine.base import AgentEngine, TurnRequest, TurnResult
 
 logger = logging.getLogger(__name__)
-
-
-def _load_credentials() -> str | None:
-    """Return the Windsurf API key from the ACP binary credentials file."""
-    # Devin CLI writes its credentials here; other ACP-compatible binaries may
-    # use WINDSURF_API_KEY or ACP_API_KEY instead.
-    from diploid_agent.acp_client.utils import _devin_credentials_paths, _extract_windsurf_key
-
-    for creds_path in _devin_credentials_paths():
-        if creds_path.exists():
-            try:
-                data = tomllib.loads(creds_path.read_text())
-            except (OSError, tomllib.TOMLDecodeError) as exc:
-                logger.warning("Failed to read credentials from %s: %s", creds_path, exc)
-                continue
-            if key := _extract_windsurf_key(data):
-                return key
-    return None
-
-
-def _default_start_args(model: str) -> list[str]:
-    """Return the default start arguments for a `devin acp` style ACP binary."""
-    return ["acp", "--model", model.replace(".", "-")]
 
 
 class AcpEngine(AgentEngine):
@@ -68,18 +41,18 @@ class AcpEngine(AgentEngine):
         service_name: str | None = None,
         on_service_restart: Callable[[str, str], None] | None = None,
         lifecycle_log: AcpLifecycleLog | None = None,
+        substrate: SubstrateProfile | None = None,
     ) -> None:
         self.config = config
         self.metrics = metrics
+        self.substrate = substrate or default_substrate_profile()
         self._context_window_cache: dict[str, int | None] | None = None
 
         if api_key is None:
-            api_key = _load_credentials()
-            if not api_key:
-                api_key = os.environ.get("WINDSURF_API_KEY") or os.environ.get("ACP_API_KEY")
+            api_key = self.substrate.load_engine_api_key()
 
         if config.start_args is None:
-            start_args = _default_start_args(config.model)
+            start_args = self.substrate.default_start_args(config.model)
         else:
             start_args = config.start_args
 
@@ -104,6 +77,7 @@ class AcpEngine(AgentEngine):
             agent_bin=config.bin,
             start_args=start_args,
             api_key=api_key,
+            substrate=self.substrate,
             metrics=metrics,
             service_name=service_name,
             on_service_restart=on_service_restart,
@@ -339,36 +313,8 @@ class AcpEngine(AgentEngine):
         return self._context_window_cache.get(canonical)
 
     def _load_model_context_windows(self) -> dict[str, int | None]:
-        """Parse ``<bin> models list --format json`` into a uid -> token map."""
-        cache: dict[str, int | None] = {}
-        bin_path = Path(self.config.bin).expanduser()
-        if not bin_path.exists():
-            return cache
-        try:
-            proc = subprocess.run(
-                [str(bin_path), "models", "list", "--format", "json"],
-                capture_output=True,
-                text=True,
-                timeout=30.0,
-                check=False,
-                **subprocess_hidden_kwargs(),
-            )
-            if proc.returncode != 0:
-                logger.debug("Failed to list models: %s", proc.stderr)
-                return cache
-            data = json.loads(proc.stdout)
-            for family in data.get("families", []):
-                for variant in family.get("variants", []):
-                    uid = variant.get("model_uid")
-                    tokens = variant.get("max_context_tokens")
-                    if uid and isinstance(tokens, int):
-                        cache[uid] = tokens
-            # Allow dotted aliases like ``swe-1.7`` by normalizing to dashed uids.
-            dotted_cache = {uid.replace("-", "."): tokens for uid, tokens in cache.items() if uid}
-            cache.update(dotted_cache)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("Could not load model context windows: %s", exc)
-        return cache
+        """Load the substrate model-id to context-window map."""
+        return self.substrate.load_model_context_windows(self.config.bin)
 
 
 # Backward-compatible alias.

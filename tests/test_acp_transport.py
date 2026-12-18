@@ -12,6 +12,7 @@ import pytest
 from diploid_agent.acp_client.errors import AcpTransportError
 from diploid_agent.acp_client.lifecycle import AcpRestartHistory
 from diploid_agent.acp_client.state import AcpClientState
+from diploid_agent.acp_client.substrate import default_substrate_profile
 from diploid_agent.acp_client.transport import AcpTransport
 
 
@@ -61,6 +62,7 @@ class FakeClient:
     def __init__(self) -> None:
         object.__setattr__(self, "_state", AcpClientState())
         self.metrics = FakeMetrics()
+        self.substrate = default_substrate_profile()
         self._sandbox = FakeSandbox()
         self._max_restarts = 3
         self._restart_backoff_window = 300.0

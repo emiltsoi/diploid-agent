@@ -123,7 +123,9 @@ class AcpTransport:
     async def start(self, mcp_servers: list[dict[str, Any]] | None = None) -> None:
         """Prepare the sandbox and start the ACP transport process."""
         if mcp_servers is not None:
-            self._client._sandbox.prepare(mcp_servers)
+            self._client.substrate.mcp_delivery.prepare_transport(
+                self._client._sandbox, mcp_servers
+            )
         await self._start_transport()
 
     async def restart(self, mcp_servers: list[dict[str, Any]] | None = None) -> None:
@@ -196,8 +198,9 @@ class AcpTransport:
         mcp_servers: list[dict[str, Any]] | None = None,
     ) -> None:
         client = self._client
-        target = client._sandbox.normalize_mcp_servers(
-            mcp_servers if mcp_servers is not None else self._state._mcp_servers
+        target = client.substrate.mcp_delivery.normalize(
+            client._sandbox,
+            mcp_servers if mcp_servers is not None else self._state._mcp_servers,
         )
 
         while True:
@@ -225,7 +228,7 @@ class AcpTransport:
                     self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
                     self._thread.start()
 
-                    client._sandbox.prepare(target)
+                    client.substrate.mcp_delivery.prepare_transport(client._sandbox, target)
 
             if transport_ready:
                 # The transport is fine but the control listener can die on its
@@ -289,7 +292,7 @@ class AcpTransport:
                                 target=self._loop.run_forever, daemon=True
                             )
                             self._thread.start()
-                            client._sandbox.prepare(target)
+                            client.substrate.mcp_delivery.prepare_transport(client._sandbox, target)
                     else:
                         raise last_exc
 
@@ -482,8 +485,7 @@ class AcpTransport:
         self._state._active_prompts.clear()
 
         env = os.environ.copy()
-        env["WINDSURF_API_KEY"] = self._client._api_key
-        env["ACP_API_KEY"] = self._client._api_key
+        env.update(self._client.substrate.auth_environment(self._client._api_key))
 
         # A standalone `devin acp` must not believe it is inside the
         # Windsurf IDE, or it will wait for the IDE to authenticate.

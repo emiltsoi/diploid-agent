@@ -30,18 +30,13 @@ from diploid_agent.acp_client.lifecycle import AcpLifecycleLog, AcpRestartHistor
 from diploid_agent.acp_client.sandbox import AcpSandbox
 from diploid_agent.acp_client.sessions import AcpSessionOps
 from diploid_agent.acp_client.state import AcpClientState, _StateAttr
+from diploid_agent.acp_client.substrate import SubstrateProfile, default_substrate_profile
 from diploid_agent.acp_client.transport import AcpTransport
 from diploid_agent.acp_client.types import (
     AcpCompactionEvent,
     AcpCompactionResult,
     AcpPromptResult,
     _Prompt,
-)
-from diploid_agent.acp_client.utils import (
-    _devin_default_start_args,
-    _load_windsurf_api_key,
-    _normalize_model,
-    _resolve_agent_bin,
 )
 from diploid_agent.acp_client.watchdog import PromptWatchdog
 
@@ -84,33 +79,32 @@ class AcpClient:
         acp_resume_retry_base_seconds: float = 0.5,
         acp_resume_retry_max_seconds: float = 5.0,
         acp_ephemeral_data_home: bool = False,
-        agent_bin: str | Path = "~/.local/bin/devin",
+        agent_bin: str | Path | None = None,
         start_args: list[str] | None = None,
         api_key: str | None = None,
+        substrate: SubstrateProfile | None = None,
         metrics: Any | None = None,
         service_name: str | None = None,
         on_service_restart: Callable[[str, str], None] | None = None,
         lifecycle_log: AcpLifecycleLog | None = None,
     ):
-        self.model = _normalize_model(model)
+        self.substrate = substrate or default_substrate_profile()
+        self.model = self.substrate.normalize_model(model)
         self.thought_level = thought_level
         self.acp_mode = _ACP_MODE_MAP.get(permission_mode, "bypass")
         self.timeout = timeout
-        self.agent_bin = _resolve_agent_bin(agent_bin)
-        self.start_args = start_args or _devin_default_start_args(self.model)
+        self.agent_bin = self.substrate.resolve_agent_bin(
+            agent_bin or self.substrate.default_agent_bin
+        )
+        self.start_args = start_args or self.substrate.default_start_args(self.model)
         self.metrics = metrics
         self.acp_resume_max_retries = max(0, acp_resume_max_retries)
         self.acp_resume_retry_base_seconds = acp_resume_retry_base_seconds
         self.acp_resume_retry_max_seconds = acp_resume_retry_max_seconds
         self.acp_ephemeral_data_home = acp_ephemeral_data_home
 
-        self._api_key = (
-            api_key
-            or _load_windsurf_api_key()
-            or os.environ.get("WINDSURF_API_KEY")
-            or os.environ.get("ACP_API_KEY")
-        )
-        if not self._api_key:
+        self._api_key = api_key or self.substrate.load_api_key()
+        if self.substrate.requires_api_key() and not self._api_key:
             raise RuntimeError(
                 "No api_key provided and no Devin credentials or "
                 "WINDSURF_API_KEY/ACP_API_KEY in environment."

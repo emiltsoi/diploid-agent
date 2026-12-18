@@ -10,6 +10,11 @@ from diploid_agent.acp_client.errors import (
     _acp_error_from_response,
 )
 from diploid_agent.acp_client.lifecycle import AcpLifecycleLog, AcpRestartHistory
+from diploid_agent.acp_client.substrate import (
+    ConfigFileMcpDelivery,
+    DevinSubstrateProfile,
+    SubstrateProfile,
+)
 from diploid_agent.acp_client.types import (
     AcpCompactionEvent,
     AcpCompactionResult,
@@ -34,6 +39,9 @@ __all__ = [
     "AcpRestartHistory",
     "AcpSessionStaleError",
     "AcpTransportError",
+    "ConfigFileMcpDelivery",
+    "DevinSubstrateProfile",
+    "SubstrateProfile",
     "_Prompt",
     "_acp_error_from_response",
     "_load_windsurf_api_key",
