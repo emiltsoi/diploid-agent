@@ -235,8 +235,26 @@ def test_agy_profile_start_args_auth_and_fail_closed_modes(tmp_path: Path) -> No
     ]
     assert client.acp_mode == "default"
     assert client._api_key is None
-    with pytest.raises(ValueError, match="unsupported agy permission_mode"):
-        AcpClient(agent_bin=agent_bin, permission_mode="dangerous", substrate=profile)
+
+    normal_client = AcpClient(
+        agent_bin=agent_bin,
+        model="gemini-4-neon",
+        permission_mode="normal",
+        substrate=profile,
+    )
+    assert normal_client.acp_mode == "default"
+
+    accept_client = AcpClient(
+        agent_bin=agent_bin,
+        model="gemini-4-neon",
+        permission_mode="accept-edits",
+        substrate=profile,
+    )
+    assert accept_client.acp_mode == "accept-edits"
+
+    for blocked_mode in ("auto", "plan", "smart", "dangerous", "bypass"):
+        with pytest.raises(ValueError, match="unsupported agy permission_mode"):
+            AcpClient(agent_bin=agent_bin, permission_mode=blocked_mode, substrate=profile)
 
 
 def test_agy_provider_selects_profile_without_changing_devin_default(tmp_path: Path) -> None:

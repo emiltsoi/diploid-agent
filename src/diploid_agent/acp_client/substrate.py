@@ -409,14 +409,12 @@ class AgySubstrateProfile:
     def session_mode(self, permission_mode: str) -> str:
         modes = {
             "default": "default",
-            "normal": "accept-edits",
+            "normal": "default",
             "accept-edits": "accept-edits",
-            "auto": "auto",
-            "plan": "plan",
         }
         if permission_mode not in modes:
             raise ValueError(
-                f"unsupported agy permission_mode {permission_mode!r}; use default, normal, accept-edits, auto, or plan"
+                f"unsupported agy permission_mode {permission_mode!r}; auto and plan are evidence-blocked, use default, normal, or accept-edits"
             )
         return modes[permission_mode]
 
