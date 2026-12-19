@@ -15,6 +15,7 @@ from diploid_agent.acp_client.substrate import (
     DevinSubstrateProfile,
     SubstrateProfile,
 )
+from diploid_agent.acp_client.substrate_home import SubstrateHome
 from diploid_agent.acp_client.types import (
     AcpCompactionEvent,
     AcpCompactionResult,
@@ -41,6 +42,7 @@ __all__ = [
     "AcpTransportError",
     "ConfigFileMcpDelivery",
     "DevinSubstrateProfile",
+    "SubstrateHome",
     "SubstrateProfile",
     "_Prompt",
     "_acp_error_from_response",

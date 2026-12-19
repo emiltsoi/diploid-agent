@@ -77,7 +77,12 @@ class AcpEngine(AgentEngine):
         self.config = config
         self.metrics = metrics
         self.substrate = substrate or (
-            AgySubstrateProfile() if config.substrate.kind == "agy" else default_substrate_profile()
+            AgySubstrateProfile(
+                home_root=config.substrate.home_root,
+                containment=config.substrate.containment,
+            )
+            if config.substrate.kind == "agy"
+            else default_substrate_profile()
         )
         self._context_window_cache: dict[str, int | None] | None = None
 

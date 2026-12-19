@@ -486,6 +486,10 @@ class AcpTransport:
 
         env = self._client.substrate.scrub_environment(os.environ.copy())
         env.update(self._client.substrate.auth_environment(self._client._api_key))
+        substrate_home_env = getattr(self._client.substrate, "home_environment", lambda: None)()
+        if substrate_home_env is not None:
+            env = dict(substrate_home_env)
+            env.update(self._client.substrate.auth_environment(self._client._api_key))
 
         # A standalone `devin acp` must not believe it is inside the
         # Windsurf IDE, or it will wait for the IDE to authenticate.
@@ -495,7 +499,7 @@ class AcpTransport:
 
         # Use an isolated HOME to avoid loading user/channel default MCP
         # configs that can block `devin acp` startup (e.g. `lean-ctx`).
-        if self._client._sandbox.devin_home is not None:
+        if substrate_home_env is None and self._client._sandbox.devin_home is not None:
             env["HOME"] = str(self._client._sandbox.devin_home)
             if IS_WINDOWS:
                 # Windows devin resolves config/state via %APPDATA% and
@@ -537,9 +541,13 @@ class AcpTransport:
                 fake_bin = str(self._client._sandbox.devin_home / ".local" / "bin")
                 env["PATH"] = fake_bin + os.pathsep + env.get("PATH", "")
 
+        argv = [str(self._client.agent_bin), *self._client.start_args]
+        wrap_launch_argv = getattr(self._client.substrate, "wrap_launch_argv", None)
+        if wrap_launch_argv is not None:
+            argv = wrap_launch_argv(argv)
+
         self._proc = await asyncio.create_subprocess_exec(
-            str(self._client.agent_bin),
-            *self._client.start_args,
+            *argv,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,

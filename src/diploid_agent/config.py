@@ -24,9 +24,16 @@ class Secrets(BaseModel):
 
 
 class SubstrateConfig(BaseModel):
-    """ACP substrate selection."""
+    """ACP substrate selection and optional durable per-seat home plumbing."""
 
     kind: Literal["devin", "agy"] = "devin"
+    home_root: Path | None = None
+    containment: Literal["sandbox-exec", "none"] = "sandbox-exec"
+
+    @field_validator("home_root")
+    @classmethod
+    def expand_home_root(cls, v: Path | None) -> Path | None:
+        return v.expanduser() if v is not None else None
 
 
 class EngineConfig(BaseModel):

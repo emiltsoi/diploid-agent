@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from diploid_agent._compat import subprocess_hidden_kwargs
+from diploid_agent.acp_client.substrate_home import SubstrateHome
 from diploid_agent.acp_client.utils import (
     _devin_credentials_paths,
     _devin_default_start_args,
@@ -76,13 +77,19 @@ class UnsupportedMcpDelivery:
 
     restart_on_drift = False
 
+    def __init__(self, home_preparer: Any | None = None) -> None:
+        self._home_preparer = home_preparer
+
     def normalize(self, sandbox: Any, servers: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
         self._reject_nonempty(list(servers or []))
         return list(servers or [])
 
     def prepare_transport(self, sandbox: Any, servers: list[dict[str, Any]]) -> None:
         self._reject_nonempty(servers)
-        sandbox.prepare_isolated_home()
+        if self._home_preparer is not None:
+            self._home_preparer(sandbox)
+        else:
+            sandbox.prepare_isolated_home()
 
     def rewrite_before_session(self, sandbox: Any, servers: list[dict[str, Any]] | None) -> None:
         return None
@@ -291,8 +298,40 @@ class AgySubstrateProfile:
     name = "agy"
     default_agent_bin = "~/.local/bin/agy"
 
-    def __init__(self) -> None:
-        self.mcp_delivery = UnsupportedMcpDelivery()
+    def __init__(
+        self,
+        home_root: str | Path | None = None,
+        containment: str = "sandbox-exec",
+    ) -> None:
+        self.substrate_home = (
+            SubstrateHome(home_root, containment=containment) if home_root is not None else None
+        )
+        self.mcp_delivery = UnsupportedMcpDelivery(self.prepare_substrate_home)
+
+    def prepare_substrate_home(self, sandbox: Any) -> None:
+        """Prepare durable per-seat state, or retain the older ephemeral fallback."""
+        if self.substrate_home is None:
+            sandbox.prepare_isolated_home()
+        else:
+            sandbox.use_substrate_home(self.substrate_home)
+
+    def home_environment(self) -> dict[str, str] | None:
+        """Return the exact durable-home child environment, when configured."""
+        if self.substrate_home is None:
+            return None
+        return self.substrate_home.environment()
+
+    def default_session_cwd(self) -> Path | None:
+        """Return the durable workspace cwd, when configured."""
+        if self.substrate_home is None:
+            return None
+        return self.substrate_home.workspace_dir
+
+    def wrap_launch_argv(self, argv: list[str]) -> list[str]:
+        """Apply configured external process containment around the agy front process."""
+        if self.substrate_home is None:
+            return list(argv)
+        return self.substrate_home.wrap_launch_argv(argv)
 
     def resolve_agent_bin(self, agent_bin: str | Path) -> Path:
         return _resolve_agent_bin(agent_bin)

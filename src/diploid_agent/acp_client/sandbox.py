@@ -191,6 +191,18 @@ class AcpSandbox:
         self._service_name = service_name
         self.devin_home: Path | None = None
         self._junctions: list[Path] = []
+        self._durable_substrate_home = False
+
+    def use_substrate_home(self, substrate_home: Any) -> None:
+        """Point the child at a durable per-seat substrate home.
+
+        The object is intentionally structural to avoid a module cycle: it must
+        expose ``ensure()`` and ``home_dir``. Unlike ephemeral ACP homes, this
+        directory must never be removed by ``cleanup()``.
+        """
+        substrate_home.ensure()
+        self.devin_home = Path(substrate_home.home_dir)
+        self._durable_substrate_home = True
 
     def prepare_isolated_home(self) -> None:
         """Create a generic isolated HOME without Devin-specific config layout.
@@ -206,6 +218,7 @@ class AcpSandbox:
         os.chmod(base, 0o700)
         self._sweep_orphaned_homes(base)
         self.devin_home = Path(tempfile.mkdtemp(prefix="acp-home-", dir=base))
+        self._durable_substrate_home = False
         (self.devin_home / ".run").mkdir(parents=True, exist_ok=True)
 
     def prepare(self, mcp_servers: list[dict[str, Any]] | None = None) -> None:
@@ -228,6 +241,7 @@ class AcpSandbox:
         os.chmod(base, 0o700)
         self._sweep_orphaned_homes(base)
         self.devin_home = Path(tempfile.mkdtemp(prefix="acp-home-", dir=base))
+        self._durable_substrate_home = False
         if IS_WINDOWS:
             self._prepare_windows_home()
         config_dir = self.devin_home / ".config" / "devin"
@@ -369,7 +383,7 @@ class AcpSandbox:
         """Remove the isolated HOME created for the ACP subprocess."""
         home = self.devin_home
         self.devin_home = None
-        if home is not None and home.exists():
+        if home is not None and home.exists() and not self._durable_substrate_home:
             for junction in self._junctions:
                 try:
                     junction.rmdir()

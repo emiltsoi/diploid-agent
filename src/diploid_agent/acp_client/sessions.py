@@ -43,6 +43,13 @@ from diploid_agent.acp_client.types import (
 logger = logging.getLogger(__name__)
 
 
+def _effective_session_cwd(client: Any, cwd: Path | None) -> str:
+    if cwd is not None:
+        return str(cwd)
+    default_cwd = getattr(client.substrate, "default_session_cwd", lambda: None)()
+    return str(default_cwd or os.getcwd())
+
+
 def _extract_config_current(session_result: dict[str, Any], config_id: str) -> str | None:
     """Return a config option's server-reported currentValue, or None.
 
@@ -226,7 +233,7 @@ class AcpSessionOps:
         substrates may instead return inline payloads from their delivery
         strategy.
         """
-        use_cwd = str(cwd) if cwd else os.getcwd()
+        use_cwd = _effective_session_cwd(self._client, cwd)
         use_model = self._client.substrate.normalize_model(model or self._client.model)
         # Keep the client-side MCP list in sync so future transport restarts
         # write the correct mcp_config.json.
@@ -333,7 +340,7 @@ class AcpSessionOps:
 
         Exposed separately so callers can force the stable load path.
         """
-        use_cwd = str(cwd) if cwd else os.getcwd()
+        use_cwd = _effective_session_cwd(self._client, cwd)
         use_model = self._client.substrate.normalize_model(model or self._client.model)
         # Keep the client-side MCP list in sync so future transport restarts
         # write the correct mcp_config.json.
@@ -604,7 +611,7 @@ class AcpSessionOps:
         on_update: Callable[[dict[str, Any]], None] | None = None,
     ) -> AcpPromptResult:
         use_model = self._client.substrate.normalize_model(model or self._client.model)
-        use_cwd = str(cwd) if cwd else os.getcwd()
+        use_cwd = _effective_session_cwd(self._client, cwd)
         if cwd is not None:
             cwd.mkdir(parents=True, exist_ok=True)
 
