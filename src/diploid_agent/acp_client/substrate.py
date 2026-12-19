@@ -407,6 +407,12 @@ class AgySubstrateProfile:
         return True
 
     def session_mode(self, permission_mode: str) -> str:
+        """Map explicitly supported modes without implying filesystem containment.
+
+        No observed agy mode is a filesystem containment boundary: ``write_file``
+        bypasses client permission mediation in ``default``, ``accept-edits``, and
+        ``plan``. External per-seat home/workspace/OS confinement must supply the boundary.
+        """
         modes = {
             "default": "default",
             "normal": "default",
