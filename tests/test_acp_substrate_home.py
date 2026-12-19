@@ -175,3 +175,17 @@ def test_agy_default_session_new_uses_durable_workspace(monkeypatch, tmp_path: P
     assert calls[0][0] == "session/new"
     assert calls[0][1]["cwd"] == str(home_root.resolve() / "workspace")
     assert calls[0][1]["mcpServers"] == []
+
+
+def test_substrate_home_fields_rejected_for_devin_kind(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="require substrate.kind='agy'"):
+        EngineConfig(
+            kind="acp",
+            substrate={"kind": "devin", "home_root": tmp_path / "seat"},
+        )
+
+    with pytest.raises(ValueError, match="require substrate.kind='agy'"):
+        EngineConfig(
+            kind="acp",
+            substrate={"kind": "devin", "containment": "none"},
+        )

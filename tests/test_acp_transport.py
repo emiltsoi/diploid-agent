@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import time
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -391,3 +392,46 @@ def test_terminated_transport_reports_unhealthy() -> None:
     transport._terminated = True
     assert transport.healthy() is False
     assert transport._is_transport_healthy() is False
+
+
+def test_agy_durable_home_spawn_env_and_argv_are_allowlisted(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    transport = _make_transport()
+    transport._loop = asyncio.new_event_loop()
+    home_root = tmp_path / "seat"
+    transport._client.substrate = AgySubstrateProfile(home_root=home_root)
+    transport._client.agent_bin = "/fake/agy"
+    transport._client._api_key = None
+    monkeypatch.setenv("WINDSURF_API_KEY", "ambient-secret")
+    monkeypatch.setenv("ACP_API_KEY", "ambient-secret")
+    monkeypatch.setenv("DIPLOID_CONTROL_TOKEN", "ambient-secret")
+    spawned: dict[str, Any] = {}
+
+    async def fake_call(method: str, params: Any, timeout: float | None = None) -> Any:
+        return {"agentInfo": {"title": "Antigravity ACP Server", "version": "1.6.1"}}
+
+    monkeypatch.setattr(transport, "call", fake_call)
+    monkeypatch.setattr(transport, "_reader", _noop)
+    monkeypatch.setattr(transport, "_stderr_drain", _noop)
+
+    async def fake_create_subprocess_exec(*args: Any, **kwargs: Any) -> Any:
+        spawned["args"] = list(args)
+        spawned["kwargs"] = kwargs
+        return FakeProcess(returncode=None)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+
+    asyncio.run(transport._start_transport())
+
+    env = spawned["kwargs"]["env"]
+    assert set(env) == {"HOME", "PATH", "TMPDIR"}
+    assert env["HOME"] == str(home_root.resolve() / "home")
+    assert env["TMPDIR"] == str(home_root.resolve() / "tmp")
+    assert "ambient-secret" not in env.values()
+    assert spawned["args"][:3] == [
+        "/usr/bin/sandbox-exec",
+        "-f",
+        str(home_root.resolve() / "profile.sb"),
+    ]
+    assert spawned["args"][3:] == [transport._client.agent_bin, *transport._client.start_args]

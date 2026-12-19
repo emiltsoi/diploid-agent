@@ -47,7 +47,9 @@ class SubstrateHome:
 
     The root is canonicalized with ``Path.resolve()``. The generated profile
     must use that canonical path because Seatbelt does not resolve aliases
-    such as ``/var`` to ``/private/var`` for us.
+    such as ``/var`` to ``/private/var`` for us. Operator-home depth
+    validation is a footgun heuristic only; it is not deployment-root or
+    seat-identity attestation.
     """
 
     root: str | Path

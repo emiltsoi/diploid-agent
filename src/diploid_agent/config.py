@@ -35,6 +35,13 @@ class SubstrateConfig(BaseModel):
     def expand_home_root(cls, v: Path | None) -> Path | None:
         return v.expanduser() if v is not None else None
 
+    @model_validator(mode="after")
+    def home_fields_require_agy(self) -> SubstrateConfig:
+        home_fields = {"home_root", "containment"}.intersection(self.model_fields_set)
+        if self.kind != "agy" and home_fields:
+            raise ValueError("substrate home_root/containment require substrate.kind='agy'")
+        return self
+
 
 class EngineConfig(BaseModel):
     """Engine configuration."""
