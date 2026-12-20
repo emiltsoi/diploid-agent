@@ -144,3 +144,52 @@ def test_mcp_manager_renders_harness_url(tmp_path: Path) -> None:
     enabled = manager.enabled_servers(chat_id="chat-1")
     assert len(enabled) == 1
     assert enabled[0]["args"][5] == "http://127.0.0.1:4003"
+
+
+def test_mcp_manager_renders_http_server_shape(tmp_path: Path) -> None:
+    config = Config(
+        persona={"name": "test-pilot", "profile_root": "/tmp"},
+        harness={
+            "sessions_root": str(tmp_path),
+            "listen_host": "127.0.0.1",
+            "listen_port": 4003,
+            "mcp": McpConfig(
+                servers=[
+                    McpServerConfig(
+                        name="remote-mcp",
+                        type="http",
+                        url="https://mcp.example.test/{chat_id}",
+                        headers=["Authorization=Bearer test-token", "X-Chat={chat_id}"],
+                    ),
+                ],
+                default_enabled=["remote-mcp"],
+            ),
+        },
+    )
+
+    enabled = McpManager(config).enabled_servers(chat_id="chat-1")
+
+    assert enabled == [
+        {
+            "type": "http",
+            "name": "remote-mcp",
+            "url": "https://mcp.example.test/chat-1",
+            "headers": [
+                {"name": "Authorization", "value": "Bearer test-token"},
+                {"name": "X-Chat", "value": "chat-1"},
+            ],
+        }
+    ]
+
+
+def test_mcp_server_config_rejects_mixed_transport_shapes() -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="stdio MCP server requires command"):
+        McpServerConfig(name="bad-stdio")
+
+    with pytest.raises(ValueError, match="http MCP server requires url"):
+        McpServerConfig(name="bad-http", type="http")
+
+    with pytest.raises(ValueError, match="cannot define command/args/env"):
+        McpServerConfig(name="mixed", type="http", url="https://x.test", command="cmd")

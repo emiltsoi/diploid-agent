@@ -211,9 +211,14 @@ class AcpTransport:
                         self._state._mcp_servers
                     ):
                         transport_ready = True
-                    else:
-                        # MCP list changed; restart outside the lock.
+                    elif client.substrate.mcp_delivery.restart_on_drift:
+                        # File-delivered MCP config changed; restart outside the lock.
                         needs_restart = True
+                    else:
+                        # Inline session-delivered substrates can honor the new list on the
+                        # next session/new or resume without killing the front transport.
+                        self._state._mcp_servers = target
+                        transport_ready = True
                 else:
                     needs_restart = False
                     if self._initialized:

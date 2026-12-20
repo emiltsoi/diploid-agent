@@ -174,18 +174,40 @@ class MetricsConfig(BaseModel):
 
 
 class McpServerConfig(BaseModel):
-    """One MCP server definition. Only stdio is validated against the ACP shape."""
+    """One MCP server definition.
+
+    stdio entries are subprocess-shaped. HTTP entries are endpoint-shaped and
+    use ``headers`` as ``Name=Value`` strings; only agy currently consumes the
+    HTTP shape directly.
+    """
 
     name: str
-    command: str
+    type: Literal["stdio", "http"] = "stdio"
+    command: str = ""
     args: list[str] = Field(default_factory=list)
     env: list[str] = Field(default_factory=list)
+    url: str | None = None
+    headers: list[str] = Field(default_factory=list)
     disabled: bool = False
 
-    @field_validator("args", "env", mode="before")
+    @field_validator("args", "env", "headers", mode="before")
     @classmethod
     def _ensure_list(cls, v: Any) -> list[str]:
         return v if isinstance(v, list) else []
+
+    @model_validator(mode="after")
+    def transport_shape_consistent(self) -> McpServerConfig:
+        if self.type == "stdio":
+            if not self.command:
+                raise ValueError("stdio MCP server requires command")
+            if self.url or self.headers:
+                raise ValueError("stdio MCP server cannot define url/headers")
+        else:
+            if not self.url:
+                raise ValueError("http MCP server requires url")
+            if self.command or self.args or self.env:
+                raise ValueError("http MCP server cannot define command/args/env")
+        return self
 
 
 class McpConfig(BaseModel):

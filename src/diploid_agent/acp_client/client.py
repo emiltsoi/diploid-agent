@@ -516,6 +516,12 @@ class AcpClient:
         with self._lifecycle_lock:
             with self._lock:
                 if not self._initialized and self._loop is None and self._proc is None:
+                    close_mcp_delivery = getattr(self.substrate.mcp_delivery, "close", None)
+                    if close_mcp_delivery is not None:
+                        try:
+                            close_mcp_delivery()
+                        except Exception as exc:
+                            logger.warning("Failed to close MCP delivery resources", exc_info=exc)
                     return
                 gen = self._transport.generation
                 if self._lifecycle_log is not None and gen > 0 and gen != self._logged_stop_gen:
@@ -622,6 +628,12 @@ class AcpClient:
                         pass
                 self._sandbox.cleanup()
                 self._control.close()
+                close_mcp_delivery = getattr(self.substrate.mcp_delivery, "close", None)
+                if close_mcp_delivery is not None:
+                    try:
+                        close_mcp_delivery()
+                    except Exception as exc:
+                        logger.warning("Failed to close MCP delivery resources", exc_info=exc)
 
     # ---------------------------------------------------------------- internal
 

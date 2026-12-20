@@ -8,15 +8,19 @@ half: behavior is extracted behind the seam, not changed.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
+import re
 import subprocess
 import tomllib
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 from diploid_agent._compat import subprocess_hidden_kwargs
+from diploid_agent.acp_client.mcp_bridge import McpHttpBridgeManager, stdio_spec_from_server
 from diploid_agent.acp_client.substrate_home import SubstrateHome
 from diploid_agent.acp_client.utils import (
     _devin_credentials_paths,
@@ -72,39 +76,192 @@ class ConfigFileMcpDelivery:
         return []
 
 
-class UnsupportedMcpDelivery:
-    """Fail-closed MCP delivery for a lane that has not proven MCP support."""
+_HTTP_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+
+
+class AgyHttpMcpDelivery:
+    """HTTP-only MCP delivery for agy, with client-supervised stdio bridging.
+
+    B2 evidence showed that inline stdio definitions are accepted but not
+    started, while explicit HTTP MCP servers are initialized and callable.  This
+    delivery therefore sends only HTTP entries on the wire.  Existing stdio
+    definitions are hosted by the harness through a loopback bridge; direct
+    remote/plaintext HTTP endpoints are rejected unless they are loopback.
+    """
 
     restart_on_drift = False
 
-    def __init__(self, home_preparer: Any | None = None) -> None:
+    def __init__(self, home_preparer: Any | None = None, bridge_manager: Any | None = None) -> None:
         self._home_preparer = home_preparer
+        self._bridge_manager = bridge_manager or McpHttpBridgeManager()
 
     def normalize(self, sandbox: Any, servers: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
-        self._reject_nonempty(list(servers or []))
-        return list(servers or [])
+        out: list[dict[str, Any]] = []
+        names: set[str] = set()
+        for server in sandbox.normalize_mcp_servers(servers):
+            if not isinstance(server, dict):
+                raise TypeError("agy MCP server entries must be objects")
+            if server.get("disabled"):
+                continue
+            name = str(server.get("name", ""))
+            if not name:
+                raise RuntimeError("agy MCP server entries require a nonempty name")
+            if name in names:
+                raise RuntimeError("duplicate agy MCP server names are not supported")
+            names.add(name)
+            if server.get("type") == "http" and isinstance(server.get("_diploid_bridge"), dict):
+                # Normalization must be idempotent: transport state stores the
+                # internal bridged shape, while future ensure/resume paths pass
+                # that state back through normalize. Reconstruct rather than
+                # trusting the old URL because the bridge listener may have a
+                # new ephemeral port after close/restart.
+                spec = dict(server["_diploid_bridge"])
+                spec["name"] = name
+                out.append(self._normalize_bridged_stdio(spec))
+                continue
+            kind = server.get("type") or "stdio"
+            if kind == "http":
+                out.append(self._normalize_direct_http(server))
+            elif kind == "stdio":
+                out.append(self._normalize_bridged_stdio(server))
+            else:
+                raise RuntimeError("agy MCP delivery supports only HTTP MCP or bridged stdio MCP")
+        return out
+
+    def _normalize_direct_http(self, server: dict[str, Any]) -> dict[str, Any]:
+        allowed = {"type", "name", "url", "headers", "disabled"}
+        unknown = sorted(set(server) - allowed)
+        if unknown:
+            raise RuntimeError("agy HTTP MCP server contains unsupported fields")
+        if server.get("type") != "http":
+            raise RuntimeError("agy HTTP MCP servers require explicit type='http'")
+        url = str(server.get("url", ""))
+        self._validate_http_url(url)
+        return {
+            "type": "http",
+            "name": str(server["name"]),
+            "url": url,
+            "headers": self._normalize_headers(server.get("headers")),
+        }
+
+    def _normalize_bridged_stdio(self, server: dict[str, Any]) -> dict[str, Any]:
+        allowed = {"type", "name", "command", "args", "env", "cwd", "disabled"}
+        unknown = sorted(set(server) - allowed)
+        if unknown:
+            raise RuntimeError("agy bridged stdio MCP server contains unsupported fields")
+        if not str(server.get("command", "")):
+            raise RuntimeError("agy bridged stdio MCP server requires a command")
+        args = server.get("args", [])
+        if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+            raise RuntimeError("agy bridged stdio MCP args must be a list of strings")
+        name = str(server["name"])
+        spec = stdio_spec_from_server(server)
+        return {
+            "type": "http",
+            "name": name,
+            "url": self._bridge_manager.endpoint(name),
+            "headers": [self._bridge_manager.auth_header],
+            "_diploid_bridge": spec,
+        }
+
+    @staticmethod
+    def _validate_http_url(url: str) -> None:
+        try:
+            parts = urlsplit(url)
+        except ValueError as exc:
+            raise RuntimeError("agy HTTP MCP URL is invalid") from exc
+        if parts.scheme not in {"http", "https"} or not parts.hostname:
+            raise RuntimeError("agy HTTP MCP URL must use http or https with a hostname")
+        if parts.username or parts.password or parts.query or parts.fragment:
+            raise RuntimeError("agy HTTP MCP URL must not contain credentials, query, or fragment")
+        if parts.scheme == "http" and not AgyHttpMcpDelivery._is_loopback_hostname(parts.hostname):
+            raise RuntimeError("agy HTTP MCP allows plaintext http only for loopback endpoints")
+
+    @staticmethod
+    def _is_loopback_hostname(hostname: str) -> bool:
+        host = hostname.rstrip(".").lower()
+        if host == "localhost":
+            return True
+        try:
+            return ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _normalize_headers(headers: Any) -> list[dict[str, str]]:
+        if headers is None:
+            return []
+        items: list[tuple[Any, Any]] = []
+        if isinstance(headers, dict):
+            items = list(headers.items())
+        elif isinstance(headers, list):
+            for entry in headers:
+                if not isinstance(entry, dict) or "name" not in entry or "value" not in entry:
+                    raise RuntimeError("agy HTTP MCP headers must be name/value objects")
+                items.append((entry["name"], entry["value"]))
+        else:
+            raise TypeError("agy HTTP MCP headers must be a mapping or list of objects")
+        out: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for raw_name, raw_value in items:
+            name = str(raw_name)
+            value = str(raw_value)
+            if not name or not _HTTP_HEADER_NAME_RE.fullmatch(name):
+                raise RuntimeError("agy HTTP MCP header name is invalid")
+            if "\r" in value or "\n" in value:
+                raise RuntimeError("agy HTTP MCP header values must not contain newlines")
+            folded = name.lower()
+            if folded in seen:
+                raise RuntimeError("duplicate agy HTTP MCP header names are not supported")
+            seen.add(folded)
+            out.append({"name": name, "value": value})
+        return out
 
     def prepare_transport(self, sandbox: Any, servers: list[dict[str, Any]]) -> None:
-        self._reject_nonempty(servers)
         if self._home_preparer is not None:
             self._home_preparer(sandbox)
         else:
             sandbox.prepare_isolated_home()
+        self._reconcile_bridges(servers)
 
     def rewrite_before_session(self, sandbox: Any, servers: list[dict[str, Any]] | None) -> None:
-        return None
+        if servers is not None:
+            self._reconcile_bridges(servers)
 
-    def _reject_nonempty(self, servers: list[dict[str, Any]]) -> None:
-        if servers:
-            raise RuntimeError("agy MCP delivery is not enabled before C4 probe evidence")
+    def _reconcile_bridges(self, servers: list[dict[str, Any]]) -> None:
+        specs = {
+            str(server["name"]): dict(server["_diploid_bridge"])
+            for server in servers
+            if isinstance(server, dict) and isinstance(server.get("_diploid_bridge"), dict)
+        }
+        self._bridge_manager.reconcile(specs)
+
+    @staticmethod
+    def _public_entries(servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        payload: list[dict[str, Any]] = []
+        for server in servers:
+            if server.get("disabled"):
+                continue
+            if server.get("type") != "http" or not server.get("url"):
+                raise RuntimeError("agy MCP wire payload may contain only normalized HTTP entries")
+            payload.append(
+                {
+                    "type": "http",
+                    "name": str(server["name"]),
+                    "url": str(server["url"]),
+                    "headers": [dict(h) for h in server.get("headers", [])],
+                }
+            )
+        return payload
 
     def new_payload(self, servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        self._reject_nonempty(servers)
-        return []
+        return self._public_entries(servers)
 
     def resume_payload(self, servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        self._reject_nonempty(servers)
-        return []
+        return self._public_entries(servers)
+
+    def close(self) -> None:
+        self._bridge_manager.stop_all()
 
 
 class SubstrateProfile(Protocol):
@@ -306,7 +463,7 @@ class AgySubstrateProfile:
         self.substrate_home = (
             SubstrateHome(home_root, containment=containment) if home_root is not None else None
         )
-        self.mcp_delivery = UnsupportedMcpDelivery(self.prepare_substrate_home)
+        self.mcp_delivery = AgyHttpMcpDelivery(self.prepare_substrate_home)
 
     def prepare_substrate_home(self, sandbox: Any) -> None:
         """Prepare durable per-seat state, or retain the older ephemeral fallback."""

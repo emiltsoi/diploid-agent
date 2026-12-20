@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -200,6 +201,47 @@ def test_custom_substrate_controls_model_mcp_payload_and_key_requirement(
     assert calls[0][1]["mcpServers"] == servers
 
 
+def test_inline_mcp_drift_does_not_restart_transport(monkeypatch, tmp_path: Path) -> None:
+    agent_bin = tmp_path / "agent"
+    agent_bin.write_text("#!/bin/sh\n")
+    substrate = InlineSubstrate()
+    client = AcpClient(agent_bin=agent_bin, model="custom-model", substrate=substrate)
+
+    class Proc:
+        returncode = None
+        pid = 12345
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        def terminate(self) -> None:
+            self.returncode = -15
+
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    client._loop = loop
+    client._thread = thread
+    client._proc = Proc()
+    client._initialized = True
+    client._transport_healthy = True
+    client._mcp_servers = []
+    monkeypatch.setattr(client._control, "ensure_listening", lambda: None)
+    monkeypatch.setattr(client._watchdog, "start", lambda: None)
+    monkeypatch.setattr(client, "close", lambda: (_ for _ in ()).throw(AssertionError("restart")))
+
+    try:
+        changed = [{"name": "new-inline", "type": "http", "url": "https://mcp.example.test"}]
+        client._ensure_started(changed)
+
+        assert client._mcp_servers == changed
+        assert client._initialized is True
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=2)
+        loop.close()
+
+
 def test_acp_engine_delegates_default_start_args_and_context_windows(tmp_path: Path) -> None:
     agent_bin = tmp_path / "agent"
     agent_bin.write_text("#!/bin/sh\n")
@@ -298,13 +340,61 @@ def test_agy_model_decomposition_requires_server_advertised_base() -> None:
         profile.decompose_model_thought("claude-opus-5-5-low", advertised, thoughts)
 
 
-def test_agy_mcp_is_fail_closed_until_c4() -> None:
+def test_agy_mcp_rejects_unnormalized_wire_entries() -> None:
     delivery = AgySubstrateProfile().mcp_delivery
     servers = [{"name": "s", "command": "cmd"}]
 
     assert delivery.new_payload([]) == []
-    with pytest.raises(RuntimeError, match="not enabled before C4"):
+    with pytest.raises(RuntimeError, match="only normalized HTTP entries"):
         delivery.new_payload(servers)
+
+
+def test_agy_create_session_sends_only_http_mcp_wire(monkeypatch, tmp_path: Path) -> None:
+    agent_bin = tmp_path / "agy"
+    agent_bin.write_text("#!/bin/sh\n")
+    agent_bin.chmod(0o755)
+    client = AcpClient(
+        agent_bin=agent_bin,
+        model="gemini-4-neon",
+        permission_mode="default",
+        substrate=AgySubstrateProfile(),
+    )
+    client._loop = asyncio.new_event_loop()
+    calls: list[tuple[str, Any]] = []
+
+    async def fake_call(method: str, params: Any, timeout: float | None = None) -> Any:
+        calls.append((method, params))
+        if method == "session/new":
+            return {"sessionId": "s-1", "configOptions": []}
+        return {}
+
+    async def fake_apply(*args: Any, **kwargs: Any) -> tuple[str, str | None]:
+        return "gemini-4-neon", None
+
+    async def fake_prompt(*args: Any, **kwargs: Any) -> AcpPromptResult:
+        return AcpPromptResult(reply="ok")
+
+    monkeypatch.setattr(client, "_call", fake_call)
+    monkeypatch.setattr(client, "_apply_session_config", fake_apply)
+    monkeypatch.setattr(client, "_prompt", fake_prompt)
+
+    servers = [
+        {
+            "type": "http",
+            "name": "fixture-http",
+            "url": "http://127.0.0.1:8123/mcp",
+            "headers": [{"name": "X-Probe", "value": "nonsecret"}],
+        }
+    ]
+    try:
+        result = client._loop.run_until_complete(client._create_session("hi", mcp_servers=servers))
+    finally:
+        client.substrate.mcp_delivery.close()
+
+    assert result.reply == "ok"
+    wire = calls[0][1]["mcpServers"]
+    assert wire == servers
+    assert "_diploid_bridge" not in wire[0]
 
 
 def test_agy_create_session_decomposes_model_against_server_truth(

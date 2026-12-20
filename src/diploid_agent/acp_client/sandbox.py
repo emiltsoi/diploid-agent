@@ -538,8 +538,9 @@ class AcpSandbox:
 
     def mcp_servers_key(self, mcp_servers: list[dict[str, Any]]) -> str:
         """Return a stable comparison key for a list of MCP server definitions."""
-        simplified = [
-            {
+        simplified = []
+        for s in mcp_servers:
+            entry = {
                 "name": str(s.get("name", "")),
                 "command": str(s.get("command", "")),
                 "args": list(s.get("args", [])),
@@ -547,6 +548,8 @@ class AcpSandbox:
                 if isinstance(s.get("env"), list)
                 else dict(s.get("env", {})),
             }
-            for s in mcp_servers
-        ]
+            for key in ("type", "url", "headers", "cwd", "instructions", "_diploid_bridge"):
+                if key in s:
+                    entry[key] = s[key]
+            simplified.append(entry)
         return json.dumps(simplified, sort_keys=True)

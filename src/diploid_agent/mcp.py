@@ -89,6 +89,20 @@ class McpManager:
             sessions_root=self._sessions_root,
             harness_url=self._harness_url,
         )
+        if server.type == "http":
+            headers: list[dict[str, str]] = []
+            for raw_header in server.headers:
+                rendered = fmt.format(raw_header)
+                if "=" not in rendered:
+                    raise ValueError(f"http MCP server {server.name!r} header must use Name=Value")
+                name, value = rendered.split("=", 1)
+                headers.append({"name": name, "value": value})
+            return {
+                "type": "http",
+                "name": server.name,
+                "url": fmt.format(server.url or ""),
+                "headers": headers,
+            }
         env = [fmt.format(e) for e in server.env]
         # Pass the harness URL and API key to subprocess MCP processes so they can
         # call back even if the server config omits the --harness-url CLI arg.
