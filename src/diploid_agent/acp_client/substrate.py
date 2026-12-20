@@ -16,12 +16,16 @@ import re
 import subprocess
 import tomllib
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
 
 from diploid_agent._compat import subprocess_hidden_kwargs
 from diploid_agent.acp_client.mcp_bridge import McpHttpBridgeManager, stdio_spec_from_server
-from diploid_agent.acp_client.substrate_home import SubstrateHome
+from diploid_agent.acp_client.substrate_home import (
+    AgyStateLayout,
+    AgyWritableRoot,
+    SubstrateHome,
+)
 from diploid_agent.acp_client.utils import (
     _devin_credentials_paths,
     _devin_default_start_args,
@@ -450,44 +454,59 @@ class DevinSubstrateProfile:
 
 
 class AgySubstrateProfile:
-    """Initial fail-closed agy substrate profile for lane-gated C2 implementation."""
+    """Fail-closed agy substrate profile with explicit state-layout policy."""
 
     name = "agy"
     default_agent_bin = "~/.local/bin/agy"
 
     def __init__(
         self,
+        *,
+        seat_root: str | Path | None = None,
         home_root: str | Path | None = None,
-        containment: str = "sandbox-exec",
+        state_layout: AgyStateLayout | None = None,
+        containment: Literal["sandbox-exec", "none"] = "sandbox-exec",
+        writable_roots: list[AgyWritableRoot] | tuple[AgyWritableRoot, ...] | None = None,
+        auth_method: str | None = None,
     ) -> None:
-        self.substrate_home = (
-            SubstrateHome(home_root, containment=containment) if home_root is not None else None
+        if state_layout is None:
+            raise ValueError("agy state_layout is required; there is no implicit default")
+        if seat_root is not None and home_root is not None:
+            seat_path = Path(seat_root).expanduser()
+            legacy_path = Path(home_root).expanduser()
+            if seat_path != legacy_path:
+                raise ValueError("agy seat_root and legacy home_root disagree")
+        effective_root = seat_root if seat_root is not None else home_root
+        if effective_root is None:
+            raise ValueError("agy seat_root is required for the selected state layout")
+        expected_auth = "operator-existing" if state_layout == "shared-operator" else "unmanaged"
+        if auth_method is None:
+            auth_method = expected_auth
+        if auth_method != expected_auth:
+            raise ValueError(f"agy auth_method for {state_layout} must be {expected_auth!r}")
+        self.auth_method = auth_method
+        self.substrate_home = SubstrateHome(
+            effective_root,
+            state_layout=state_layout,
+            containment=containment,
+            writable_roots=writable_roots,
         )
         self.mcp_delivery = AgyHttpMcpDelivery(self.prepare_substrate_home)
 
     def prepare_substrate_home(self, sandbox: Any) -> None:
-        """Prepare durable per-seat state, or retain the older ephemeral fallback."""
-        if self.substrate_home is None:
-            sandbox.prepare_isolated_home()
-        else:
-            sandbox.use_substrate_home(self.substrate_home)
+        """Prepare the explicitly configured durable agy seat layout."""
+        sandbox.use_substrate_home(self.substrate_home)
 
-    def home_environment(self) -> dict[str, str] | None:
-        """Return the exact durable-home child environment, when configured."""
-        if self.substrate_home is None:
-            return None
+    def home_environment(self) -> dict[str, str]:
+        """Return the exact child environment allowlist for the selected layout."""
         return self.substrate_home.environment()
 
-    def default_session_cwd(self) -> Path | None:
-        """Return the durable workspace cwd, when configured."""
-        if self.substrate_home is None:
-            return None
+    def default_session_cwd(self) -> Path:
+        """Return the durable per-seat workspace cwd."""
         return self.substrate_home.workspace_dir
 
     def wrap_launch_argv(self, argv: list[str]) -> list[str]:
         """Apply configured external process containment around the agy front process."""
-        if self.substrate_home is None:
-            return list(argv)
         return self.substrate_home.wrap_launch_argv(argv)
 
     def resolve_agent_bin(self, agent_bin: str | Path) -> Path:

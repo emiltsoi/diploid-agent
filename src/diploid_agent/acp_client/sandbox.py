@@ -194,11 +194,12 @@ class AcpSandbox:
         self._durable_substrate_home = False
 
     def use_substrate_home(self, substrate_home: Any) -> None:
-        """Point the child at a durable per-seat substrate home.
+        """Point the child at the configured durable substrate process home.
 
         The object is intentionally structural to avoid a module cycle: it must
-        expose ``ensure()`` and ``home_dir``. Unlike ephemeral ACP homes, this
-        directory must never be removed by ``cleanup()``.
+        expose ``ensure()`` and ``home_dir``. The process home may be seat-local
+        or operator-shared depending on the substrate state layout. Unlike
+        ephemeral ACP homes, this directory must never be removed by ``cleanup()``.
         """
         substrate_home.ensure()
         self.devin_home = Path(substrate_home.home_dir)
@@ -366,13 +367,14 @@ class AcpSandbox:
                 logger.warning("Failed to sweep orphaned ACP home %s", orphan)
 
     def mark_child_pid(self, pid: int) -> None:
-        """Record the ACP child's pid inside its home.
+        """Record the ACP child's pid inside an ephemeral home.
 
-        The orphan sweep reads this marker to tell a dead home (reapable by
-        age) from a live one (never reapable): heartbeat staleness can only
-        age a home out, a live pid always protects it.
+        The orphan sweep reads this marker to tell a dead ephemeral home
+        (reapable by age) from a live one (never reapable). Durable substrate
+        homes are never swept, and shared-operator process homes must not gain
+        harness marker files outside the operator's agy state tree.
         """
-        if self.devin_home is None:
+        if self.devin_home is None or self._durable_substrate_home:
             return
         try:
             (self.devin_home / ".acp-child-pid").write_text(str(pid))
@@ -411,6 +413,10 @@ class AcpSandbox:
         """
         if self.devin_home is None or mcp_servers is None:
             return
+        if self._durable_substrate_home:
+            raise RuntimeError(
+                "MCP config-file writes are forbidden in durable substrate process homes"
+            )
 
         servers: dict[str, dict[str, Any]] = {}
         for server in self.normalize_mcp_servers(mcp_servers):

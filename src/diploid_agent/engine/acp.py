@@ -78,8 +78,11 @@ class AcpEngine(AgentEngine):
         self.metrics = metrics
         self.substrate = substrate or (
             AgySubstrateProfile(
-                home_root=config.substrate.home_root,
+                seat_root=config.substrate.seat_root,
+                state_layout=config.substrate.state_layout,
                 containment=config.substrate.containment,
+                writable_roots=config.substrate.writable_roots,
+                auth_method=config.substrate.auth_method,
             )
             if config.substrate.kind == "agy"
             else default_substrate_profile()

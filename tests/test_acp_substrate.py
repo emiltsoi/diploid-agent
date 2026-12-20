@@ -16,6 +16,15 @@ from diploid_agent.engine.acp import AcpEngine
 from diploid_agent.engine.factory import build_engine
 
 
+def _agy_test_profile(tmp_path: Path, **kwargs: Any) -> AgySubstrateProfile:
+    values: dict[str, Any] = {
+        "seat_root": tmp_path / "seat",
+        "state_layout": "isolated-seat",
+    }
+    values.update(kwargs)
+    return AgySubstrateProfile(**values)
+
+
 def test_devin_profile_preserves_legacy_start_and_auth_shape(tmp_path: Path) -> None:
     agent_bin = tmp_path / "devin"
     agent_bin.write_text("#!/bin/sh\n")
@@ -259,7 +268,7 @@ def test_agy_profile_start_args_auth_and_fail_closed_modes(tmp_path: Path) -> No
     agent_bin = tmp_path / "agy"
     agent_bin.write_text("#!/bin/sh\n")
     agent_bin.chmod(0o755)
-    profile = AgySubstrateProfile()
+    profile = _agy_test_profile(tmp_path)
 
     client = AcpClient(
         agent_bin=agent_bin,
@@ -308,7 +317,7 @@ def test_agy_provider_selects_profile_without_changing_devin_default(tmp_path: P
         bin=str(agent_bin),
         model="gemini-4-neon",
         permission_mode="default",
-        substrate={"kind": "agy"},
+        substrate={"kind": "agy", "seat_root": tmp_path / "seat", "state_layout": "isolated-seat"},
     )
 
     engine = AcpEngine(config)
@@ -323,8 +332,8 @@ def test_agy_provider_selects_profile_without_changing_devin_default(tmp_path: P
     ]
 
 
-def test_agy_model_decomposition_requires_server_advertised_base() -> None:
-    profile = AgySubstrateProfile()
+def test_agy_model_decomposition_requires_server_advertised_base(tmp_path: Path) -> None:
+    profile = _agy_test_profile(tmp_path)
     advertised = ["gemini-4-neon", "gemini-4-hydrogen", "gemini-pro-orchestrator"]
 
     thoughts = ["low", "medium", "high", "xhigh"]
@@ -340,8 +349,8 @@ def test_agy_model_decomposition_requires_server_advertised_base() -> None:
         profile.decompose_model_thought("claude-opus-5-5-low", advertised, thoughts)
 
 
-def test_agy_mcp_rejects_unnormalized_wire_entries() -> None:
-    delivery = AgySubstrateProfile().mcp_delivery
+def test_agy_mcp_rejects_unnormalized_wire_entries(tmp_path: Path) -> None:
+    delivery = _agy_test_profile(tmp_path).mcp_delivery
     servers = [{"name": "s", "command": "cmd"}]
 
     assert delivery.new_payload([]) == []
@@ -357,7 +366,7 @@ def test_agy_create_session_sends_only_http_mcp_wire(monkeypatch, tmp_path: Path
         agent_bin=agent_bin,
         model="gemini-4-neon",
         permission_mode="default",
-        substrate=AgySubstrateProfile(),
+        substrate=_agy_test_profile(tmp_path),
     )
     client._loop = asyncio.new_event_loop()
     calls: list[tuple[str, Any]] = []
@@ -407,7 +416,7 @@ def test_agy_create_session_decomposes_model_against_server_truth(
         agent_bin=agent_bin,
         model="gemini-4-neon-high",
         permission_mode="default",
-        substrate=AgySubstrateProfile(),
+        substrate=_agy_test_profile(tmp_path),
     )
     client._loop = asyncio.new_event_loop()
     calls: list[tuple[str, Any]] = []
@@ -466,7 +475,11 @@ def test_agy_selection_requires_substrate_kind_and_explicit_defaults(tmp_path: P
                 kind="acp",
                 bin=str(agent_bin),
                 permission_mode="default",
-                substrate={"kind": "agy"},
+                substrate={
+                    "kind": "agy",
+                    "seat_root": tmp_path / "seat",
+                    "state_layout": "isolated-seat",
+                },
             )
         )
 
@@ -480,7 +493,7 @@ def test_agy_rejects_start_args_missing_required_safety_flags(tmp_path: Path) ->
         bin=str(agent_bin),
         model="gemini-4-neon",
         permission_mode="default",
-        substrate={"kind": "agy"},
+        substrate={"kind": "agy", "seat_root": tmp_path / "seat", "state_layout": "isolated-seat"},
         start_args=["acp"],
     )
 
@@ -497,7 +510,11 @@ def test_agy_start_args_are_structurally_validated(tmp_path: Path) -> None:
         "bin": str(agent_bin),
         "model": "gemini-4-neon",
         "permission_mode": "default",
-        "substrate": {"kind": "agy"},
+        "substrate": {
+            "kind": "agy",
+            "seat_root": tmp_path / "seat",
+            "state_layout": "isolated-seat",
+        },
     }
     valid = [
         "acp",
@@ -545,21 +562,25 @@ def test_agy_rejects_expanded_devin_default_path(monkeypatch, tmp_path: Path) ->
                 bin=str(devin),
                 model="gemini-4-neon",
                 permission_mode="default",
-                substrate={"kind": "agy"},
+                substrate={
+                    "kind": "agy",
+                    "seat_root": tmp_path / "seat",
+                    "state_layout": "isolated-seat",
+                },
             )
         )
 
 
-def test_agy_agent_info_validation_requires_antigravity_identity() -> None:
-    profile = AgySubstrateProfile()
+def test_agy_agent_info_validation_requires_antigravity_identity(tmp_path: Path) -> None:
+    profile = _agy_test_profile(tmp_path)
 
     profile.validate_agent_info({"name": "Antigravity ACP Server", "version": "1.6.0"})
     with pytest.raises(ValueError, match="unexpected agent identity"):
         profile.validate_agent_info({"title": "Devin", "version": "3000.11.205"})
 
 
-def test_agy_explicit_thought_requires_server_truth() -> None:
-    profile = AgySubstrateProfile()
+def test_agy_explicit_thought_requires_server_truth(tmp_path: Path) -> None:
+    profile = _agy_test_profile(tmp_path)
 
     profile.validate_thought_level("low", ["low", "high"])
     with pytest.raises(ValueError, match="not server-advertised"):
@@ -568,7 +589,7 @@ def test_agy_explicit_thought_requires_server_truth() -> None:
         profile.validate_thought_level("low", [])
 
 
-def test_agy_environment_scrubs_provider_conflicting_credentials() -> None:
+def test_agy_environment_scrubs_provider_conflicting_credentials(tmp_path: Path) -> None:
     env = {
         "WINDSURF_API_KEY": "x",
         "ACP_API_KEY": "x",
@@ -583,7 +604,7 @@ def test_agy_environment_scrubs_provider_conflicting_credentials() -> None:
         "PATH": "/bin",
     }
 
-    clean = AgySubstrateProfile().scrub_environment(env)
+    clean = _agy_test_profile(tmp_path).scrub_environment(env)
 
     assert clean == {"HOME": "/tmp/test-home", "PATH": "/bin"}
 
@@ -601,13 +622,17 @@ def test_agy_provider_direct_construction_is_rejected(tmp_path: Path) -> None:
                 bin=str(agent_bin),
                 model="gemini-4-neon",
                 permission_mode="default",
-                substrate={"kind": "agy"},
+                substrate={
+                    "kind": "agy",
+                    "seat_root": tmp_path / "seat",
+                    "state_layout": "isolated-seat",
+                },
             )
         )
 
 
-def test_agy_model_selection_fails_closed_without_or_outside_server_truth() -> None:
-    profile = AgySubstrateProfile()
+def test_agy_model_selection_fails_closed_without_or_outside_server_truth(tmp_path: Path) -> None:
+    profile = _agy_test_profile(tmp_path)
     thoughts = ["low", "medium", "high", "xhigh"]
 
     with pytest.raises(ValueError, match="requires server-advertised"):
@@ -616,18 +641,18 @@ def test_agy_model_selection_fails_closed_without_or_outside_server_truth() -> N
         profile.decompose_model_thought("gemini-4-carbon", ["gemini-4-neon"], thoughts)
 
 
-def test_agy_unsupported_mcp_prepares_generic_isolated_home(tmp_path: Path) -> None:
+def test_agy_mcp_prepares_explicit_isolated_seat_home(tmp_path: Path) -> None:
     from diploid_agent.acp_client.sandbox import AcpSandbox
 
     sandbox = AcpSandbox()
-    AgySubstrateProfile().mcp_delivery.prepare_transport(sandbox, [])
+    _agy_test_profile(tmp_path).mcp_delivery.prepare_transport(sandbox, [])
 
     assert sandbox.devin_home is not None
     assert sandbox.devin_home.exists()
     assert not (sandbox.devin_home / ".config" / "devin").exists()
     assert not (sandbox.devin_home / ".codeium" / "windsurf").exists()
     assert not (sandbox.devin_home / ".local" / "bin").exists()
-    assert AgySubstrateProfile().expose_control_channel() is False
+    assert _agy_test_profile(tmp_path).expose_control_channel() is False
 
 
 def test_agy_rejects_auth_bypass_workspace_and_control_start_flags(tmp_path: Path) -> None:
@@ -655,7 +680,11 @@ def test_agy_rejects_auth_bypass_workspace_and_control_start_flags(tmp_path: Pat
             bin=str(agent_bin),
             model="gemini-4-neon",
             permission_mode="default",
-            substrate={"kind": "agy"},
+            substrate={
+                "kind": "agy",
+                "seat_root": tmp_path / "seat",
+                "state_layout": "isolated-seat",
+            },
             start_args=[*base_args, denied],
         )
         with pytest.raises(ValueError, match="unapproved early-pilot flag"):
@@ -671,7 +700,7 @@ def _agy_client_for_session_tests(tmp_path: Path, thought_level: str | None = No
         model="gemini-4-neon",
         thought_level=thought_level,
         permission_mode="default",
-        substrate=AgySubstrateProfile(),
+        substrate=_agy_test_profile(tmp_path),
     )
     client._loop = asyncio.new_event_loop()
     return client

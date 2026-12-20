@@ -315,10 +315,12 @@ def test_start_transport_calls_initialize(monkeypatch: Any) -> None:
     assert called["timeout"] == transport._client._startup_timeout
 
 
-def test_start_transport_rejects_wrong_agy_agent_identity(monkeypatch: Any) -> None:
+def test_start_transport_rejects_wrong_agy_agent_identity(monkeypatch: Any, tmp_path: Path) -> None:
     transport = _make_transport()
     transport._loop = asyncio.new_event_loop()
-    transport._client.substrate = AgySubstrateProfile()
+    transport._client.substrate = AgySubstrateProfile(
+        seat_root=tmp_path / "seat", state_layout="isolated-seat"
+    )
 
     async def fake_call(method: str, params: Any, timeout: float | None = None) -> Any:
         return {"agentInfo": {"title": "Devin", "version": "3000.11.205"}}
@@ -397,10 +399,15 @@ def test_terminated_transport_reports_unhealthy() -> None:
 def test_agy_durable_home_spawn_env_and_argv_are_allowlisted(
     monkeypatch: Any, tmp_path: Path
 ) -> None:
+    monkeypatch.setattr(
+        "diploid_agent.acp_client.substrate_home._supports_sandbox_exec", lambda: True
+    )
     transport = _make_transport()
     transport._loop = asyncio.new_event_loop()
     home_root = tmp_path / "seat"
-    transport._client.substrate = AgySubstrateProfile(home_root=home_root)
+    transport._client.substrate = AgySubstrateProfile(
+        seat_root=home_root, state_layout="isolated-seat"
+    )
     transport._client.agent_bin = "/fake/agy"
     transport._client._api_key = None
     monkeypatch.setenv("WINDSURF_API_KEY", "ambient-secret")
@@ -435,3 +442,62 @@ def test_agy_durable_home_spawn_env_and_argv_are_allowlisted(
         str(home_root.resolve() / "profile.sb"),
     ]
     assert spawned["args"][3:] == [transport._client.agent_bin, *transport._client.start_args]
+
+
+def test_agy_shared_operator_spawn_env_and_argv_are_allowlisted(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(
+        "diploid_agent.acp_client.substrate_home._supports_sandbox_exec", lambda: True
+    )
+    transport = _make_transport()
+    transport._loop = asyncio.new_event_loop()
+    operator_home = tmp_path / "operator-home"
+    operator_home.mkdir()
+    monkeypatch.setattr(
+        "diploid_agent.acp_client.substrate_home._operator_home",
+        lambda: operator_home.resolve(),
+    )
+    monkeypatch.setenv("HOME", str(tmp_path / "poisoned-home"))
+    seat_root = tmp_path / "seat"
+    transport._client.substrate = AgySubstrateProfile(
+        seat_root=seat_root, state_layout="shared-operator"
+    )
+    transport._client.agent_bin = "/fake/agy"
+    transport._client._api_key = None
+    monkeypatch.setenv("WINDSURF_API_KEY", "ambient-secret")
+    monkeypatch.setenv("GEMINI_API_KEY", "ambient-secret")
+    monkeypatch.setenv("DIPLOID_CONTROL_TOKEN", "ambient-secret")
+    spawned: dict[str, Any] = {}
+
+    async def fake_call(method: str, params: Any, timeout: float | None = None) -> Any:
+        return {"agentInfo": {"title": "Antigravity ACP Server", "version": "1.6.1"}}
+
+    monkeypatch.setattr(transport, "call", fake_call)
+    monkeypatch.setattr(transport, "_reader", _noop)
+    monkeypatch.setattr(transport, "_stderr_drain", _noop)
+
+    async def fake_create_subprocess_exec(*args: Any, **kwargs: Any) -> Any:
+        spawned["args"] = list(args)
+        spawned["kwargs"] = kwargs
+        return FakeProcess(returncode=None)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+
+    asyncio.run(transport._start_transport())
+
+    env = spawned["kwargs"]["env"]
+    assert set(env) == {"HOME", "PATH", "TMPDIR"}
+    assert env["HOME"] == str(operator_home.resolve())
+    assert env["TMPDIR"] == str(seat_root.resolve() / "tmp")
+    assert "ambient-secret" not in env.values()
+    assert spawned["args"][:3] == [
+        "/usr/bin/sandbox-exec",
+        "-f",
+        str(seat_root.resolve() / "profile.sb"),
+    ]
+    assert spawned["args"][3:] == [transport._client.agent_bin, *transport._client.start_args]
+
+    profile = (seat_root.resolve() / "profile.sb").read_text()
+    assert f'(subpath "{operator_home.resolve() / ".gemini"}")' in profile
+    assert not (seat_root.resolve() / "home").exists()

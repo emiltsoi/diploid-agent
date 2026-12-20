@@ -15,6 +15,10 @@ from diploid_agent.acp_client.sandbox import AcpSandbox
 from diploid_agent.acp_client.substrate import AgySubstrateProfile
 
 
+def _agy_test_profile(tmp_path: Path) -> AgySubstrateProfile:
+    return AgySubstrateProfile(seat_root=tmp_path / "seat", state_layout="isolated-seat")
+
+
 def _post(url: str, payload: dict, token: str | None = None) -> tuple[int, dict]:
     body = json.dumps(payload).encode()
     req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
@@ -88,8 +92,8 @@ def test_stdio_bridge_requires_auth_token() -> None:
         manager.stop_all()
 
 
-def test_agy_stdio_mcp_normalizes_to_http_wire_without_process_details() -> None:
-    profile = AgySubstrateProfile()
+def test_agy_stdio_mcp_normalizes_to_http_wire_without_process_details(tmp_path: Path) -> None:
+    profile = _agy_test_profile(tmp_path)
     delivery = profile.mcp_delivery
     sandbox = AcpSandbox()
     secret = "stdio-env-secret"
@@ -121,8 +125,8 @@ def test_agy_stdio_mcp_normalizes_to_http_wire_without_process_details() -> None
         delivery.close()
 
 
-def test_agy_direct_http_validation_and_header_shape() -> None:
-    delivery = AgySubstrateProfile().mcp_delivery
+def test_agy_direct_http_validation_and_header_shape(tmp_path: Path) -> None:
+    delivery = _agy_test_profile(tmp_path).mcp_delivery
     sandbox = AcpSandbox()
     try:
         normalized = delivery.normalize(
@@ -168,8 +172,8 @@ def test_agy_direct_http_validation_and_header_shape() -> None:
         delivery.close()
 
 
-def test_agy_rejects_unsupported_mcp_shapes_fail_closed() -> None:
-    delivery = AgySubstrateProfile().mcp_delivery
+def test_agy_rejects_unsupported_mcp_shapes_fail_closed(tmp_path: Path) -> None:
+    delivery = _agy_test_profile(tmp_path).mcp_delivery
     sandbox = AcpSandbox()
     try:
         with pytest.raises(RuntimeError, match="only HTTP MCP or bridged stdio"):
@@ -213,8 +217,8 @@ def test_mcp_servers_key_detects_http_and_bridge_drift() -> None:
     assert sandbox.mcp_servers_key(bridged) != sandbox.mcp_servers_key(bridged_changed)
 
 
-def test_delivery_prepare_starts_bridged_stdio_child_and_close_stops_it() -> None:
-    profile = AgySubstrateProfile()
+def test_delivery_prepare_starts_bridged_stdio_child_and_close_stops_it(tmp_path: Path) -> None:
+    profile = _agy_test_profile(tmp_path)
     delivery = profile.mcp_delivery
     sandbox = AcpSandbox()
     fixture = Path(__file__).parents[1] / "probes" / "synthetic_mcp_server.py"
@@ -241,8 +245,8 @@ def test_delivery_prepare_starts_bridged_stdio_child_and_close_stops_it() -> Non
     assert delivery._bridge_manager.child_count() == 0
 
 
-def test_header_validation_error_does_not_echo_secret_value() -> None:
-    delivery = AgySubstrateProfile().mcp_delivery
+def test_header_validation_error_does_not_echo_secret_value(tmp_path: Path) -> None:
+    delivery = _agy_test_profile(tmp_path).mcp_delivery
     sandbox = AcpSandbox()
     secret = "header-secret-value"
     try:
@@ -263,8 +267,8 @@ def test_header_validation_error_does_not_echo_secret_value() -> None:
         delivery.close()
 
 
-def test_agy_mcp_normalize_is_idempotent_for_bridged_state() -> None:
-    delivery = AgySubstrateProfile().mcp_delivery
+def test_agy_mcp_normalize_is_idempotent_for_bridged_state(tmp_path: Path) -> None:
+    delivery = _agy_test_profile(tmp_path).mcp_delivery
     sandbox = AcpSandbox()
     try:
         raw = [{"name": "fixture", "command": sys.executable, "args": ["server.py"], "env": []}]

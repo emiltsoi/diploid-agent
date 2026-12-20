@@ -24,22 +24,69 @@ class Secrets(BaseModel):
 
 
 class SubstrateConfig(BaseModel):
-    """ACP substrate selection and optional durable per-seat home plumbing."""
+    """ACP substrate selection and explicit agy state-layout plumbing."""
 
     kind: Literal["devin", "agy"] = "devin"
-    home_root: Path | None = None
+    seat_root: Path | None = None
+    home_root: Path | None = None  # deprecated alias for seat_root
+    state_layout: Literal["isolated-seat", "shared-operator"] | None = None
     containment: Literal["sandbox-exec", "none"] = "sandbox-exec"
+    writable_roots: list[Literal["seat", "operator-gemini"]] | None = None
+    auth_method: Literal["operator-existing", "unmanaged"] | None = None
 
-    @field_validator("home_root")
+    @field_validator("seat_root", "home_root")
     @classmethod
-    def expand_home_root(cls, v: Path | None) -> Path | None:
+    def expand_seat_root(cls, v: Path | None) -> Path | None:
         return v.expanduser() if v is not None else None
 
     @model_validator(mode="after")
-    def home_fields_require_agy(self) -> SubstrateConfig:
-        home_fields = {"home_root", "containment"}.intersection(self.model_fields_set)
-        if self.kind != "agy" and home_fields:
-            raise ValueError("substrate home_root/containment require substrate.kind='agy'")
+    def agy_fields_are_explicit_and_consistent(self) -> SubstrateConfig:
+        if self.home_root is not None:
+            if self.seat_root is not None and self.seat_root != self.home_root:
+                raise ValueError("substrate seat_root and legacy home_root disagree")
+            self.seat_root = self.home_root
+
+        agy_fields = {
+            "seat_root",
+            "home_root",
+            "state_layout",
+            "containment",
+            "writable_roots",
+            "auth_method",
+        }.intersection(self.model_fields_set)
+        if self.kind != "agy" and agy_fields:
+            raise ValueError(
+                "substrate agy state/auth/containment fields require substrate.kind='agy'"
+            )
+        if self.kind != "agy":
+            return self
+
+        if self.state_layout is None:
+            raise ValueError(
+                "substrate.state_layout is required for agy; there is no implicit default"
+            )
+        if self.seat_root is None:
+            raise ValueError("substrate.seat_root is required for agy state layout")
+        expected_auth = (
+            "operator-existing" if self.state_layout == "shared-operator" else "unmanaged"
+        )
+        if self.auth_method is None:
+            self.auth_method = expected_auth
+        elif self.auth_method != expected_auth:
+            raise ValueError(
+                f"substrate.auth_method for {self.state_layout} must be {expected_auth!r}"
+            )
+        if self.writable_roots is not None:
+            if len(set(self.writable_roots)) != len(self.writable_roots):
+                raise ValueError("substrate.writable_roots must not contain duplicates")
+            required = (
+                {"seat", "operator-gemini"} if self.state_layout == "shared-operator" else {"seat"}
+            )
+            if set(self.writable_roots) != required:
+                required_text = ", ".join(sorted(required))
+                raise ValueError(
+                    f"substrate.writable_roots for {self.state_layout} must be exactly: {required_text}"
+                )
         return self
 
 
