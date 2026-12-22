@@ -41,7 +41,11 @@ class AgyMcpChildContainmentConfig(BaseModel):
     exact operator escape hatch and is valid only together with the grant-level
     ``accept_unsandboxed_child=true`` acknowledgement. Network/filesystem
     fields are exact additive classes; they never imply method, tool, memory,
-    mesh, or other capability permission.
+    mesh, or other capability permission. strict-v1 currently accepts only
+    literal ``localhost:port`` endpoint entries. ``localhost`` is the dual-stack
+    loopback host name, not a single numeric IP; numeric and other hostname
+    endpoints fail closed because this macOS endpoint grammar cannot represent
+    them exactly.
     """
 
     model_config = ConfigDict(extra="forbid")

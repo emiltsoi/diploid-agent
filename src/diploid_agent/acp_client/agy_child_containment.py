@@ -5,12 +5,16 @@ for offline machinery. It deliberately fails closed when launch shape, path
 canonicalization, or network policy cannot be represented exactly. The profile
 is not a hard same-user security boundary: the macOS compatibility baseline
 retains Mach/XPC and metadata residuals documented in the design artifact.
+
+strict-v1 network endpoints are deliberately narrower than numeric host:port
+filtering: only literal ``localhost:port`` is representable honestly by the
+platform grammar. That name denotes the dual-stack loopback host rather than
+one numeric IP; numeric IPs and other hostnames fail closed.
 """
 
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 import json
 import os
 import re
@@ -26,6 +30,7 @@ from urllib.parse import urlsplit
 from diploid_agent.config import AgyMcpChildContainmentConfig
 
 PROFILE_BUILDER_VERSION = 1
+SANDBOX_EXEC_PATH = "/usr/bin/sandbox-exec"
 _SAFE_POSIX_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 _SAFE_SERVER_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -95,27 +100,22 @@ def _server_key(name: str) -> str:
     return f"{slug}-{digest}"
 
 
-def _parse_numeric_endpoint(value: str, label: str) -> str:
+def _parse_loopback_endpoint(value: str, label: str) -> str:
     host, sep, port_text = value.rpartition(":")
     if not sep or not host or not port_text:
-        raise ValueError(f"{label} must be exact numeric host:port entries")
-    if host.startswith("[") and host.endswith("]"):
-        host = host[1:-1]
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError as exc:
-        raise ValueError(f"{label} host must be numeric IP text") from exc
+        raise ValueError(f"{label} must be exact host:port entries")
+    if host != "localhost":
+        raise ValueError(
+            f"{label} currently supports only literal localhost:port entries; numeric or "
+            "hostname endpoints cannot be represented exactly by this macOS sandbox-exec "
+            "endpoint grammar"
+        )
     try:
         port = int(port_text)
     except ValueError as exc:
         raise ValueError(f"{label} port must be numeric") from exc
     if not 1 <= port <= 65535:
         raise ValueError(f"{label} port must be in 1..65535")
-    if not ip.is_loopback:
-        raise ValueError(
-            f"{label} non-loopback numeric endpoints are unsupported by strict-v1 "
-            "because this macOS sandbox-exec endpoint grammar admits only localhost or *"
-        )
     return f"localhost:{port}"
 
 
@@ -136,19 +136,16 @@ def _endpoint_from_url(url: str) -> str:
         raise ValueError(
             "HARNESS_URL must be an origin without credentials, path, query, or fragment"
         )
-    try:
-        ip = ipaddress.ip_address(parts.hostname)
-    except ValueError as exc:
-        raise ValueError("strict-v1 currently supports only numeric HARNESS_URL hosts") from exc
+    if parts.hostname != "localhost":
+        raise ValueError(
+            "strict-v1 currently supports only HARNESS_URL host exactly 'localhost'; numeric "
+            "IP and other hostname endpoints cannot be represented exactly by this macOS "
+            "sandbox-exec endpoint grammar"
+        )
     try:
         port = parts.port or (443 if parts.scheme == "https" else 80)
     except ValueError as exc:
         raise ValueError("HARNESS_URL port is invalid") from exc
-    if not ip.is_loopback:
-        raise ValueError(
-            "strict-v1 supports only loopback numeric HARNESS_URL hosts; this macOS "
-            "sandbox-exec endpoint grammar cannot express exact non-loopback numeric IPs"
-        )
     return f"localhost:{port}"
 
 
@@ -296,7 +293,7 @@ class AgyMcpChildContainmentBuilder:
             )
         if sys.platform != "darwin":
             raise ValueError("seatbelt agy MCP child containment is macOS-only")
-        if not Path("/usr/bin/sandbox-exec").exists():
+        if not Path(SANDBOX_EXEC_PATH).exists():
             raise ValueError("seatbelt agy MCP child containment requires /usr/bin/sandbox-exec")
         if config.profile != "strict-v1":
             raise ValueError("unsupported agy MCP child containment profile")
@@ -317,7 +314,7 @@ class AgyMcpChildContainmentBuilder:
             endpoints = [_endpoint_from_url(env["HARNESS_URL"])]
         elif config.network == "endpoints":
             endpoints = [
-                _parse_numeric_endpoint(value, "child containment endpoints")
+                _parse_loopback_endpoint(value, "child containment endpoints")
                 for value in config.endpoints
             ]
         elif config.network == "https-outbound":
@@ -405,16 +402,7 @@ class AgyMcpChildContainmentBuilder:
             lines.append(")")
         profile_text = "\n".join(lines) + "\n"
         self._atomic_write_profile(profile_path, profile_text)
-        digest = hashlib.sha256(
-            json.dumps(
-                {
-                    "builder_version": PROFILE_BUILDER_VERSION,
-                    "profile": profile_text,
-                },
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode()
-        ).hexdigest()
+        digest = profile_digest(profile_text)
 
         child_env = dict(env)
         child_env["HOME"] = str(home)
@@ -440,6 +428,17 @@ class AgyMcpChildContainmentBuilder:
         )
 
 
+def profile_digest(profile_text: str, builder_version: int = PROFILE_BUILDER_VERSION) -> str:
+    """Return the spec-key digest for rendered profile bytes."""
+    return hashlib.sha256(
+        json.dumps(
+            {"builder_version": builder_version, "profile": profile_text},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
+
+
 def wrap_contained_argv(command: str, args: list[str], containment: dict[str, Any]) -> list[str]:
     """Return launch argv for a child spec containment entry."""
     if containment.get("backend") != "seatbelt":
@@ -453,4 +452,11 @@ def wrap_contained_argv(command: str, args: list[str], containment: dict[str, An
     mode = stat.S_IMODE(path.stat().st_mode)
     if mode != 0o600:
         raise RuntimeError("seatbelt containment profile must have mode 0600")
-    return ["/usr/bin/sandbox-exec", "-f", profile, command, *args]
+    expected_digest = str(containment.get("profile_sha256") or "")
+    builder_version = int(containment.get("builder_version") or 0)
+    if not expected_digest or not builder_version:
+        raise RuntimeError("seatbelt containment profile digest metadata is missing")
+    actual_digest = profile_digest(path.read_text(), builder_version)
+    if actual_digest != expected_digest:
+        raise RuntimeError("seatbelt containment profile digest mismatch")
+    return [SANDBOX_EXEC_PATH, "-f", profile, command, *args]

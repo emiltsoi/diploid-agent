@@ -7,6 +7,7 @@ operator credential/state paths.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import socket
@@ -19,6 +20,7 @@ from typing import Any
 
 import pytest
 
+import diploid_agent.acp_client.agy_child_containment as child_containment
 from diploid_agent.acp_client.agy_child_containment import (
     AgyMcpChildContainmentBuilder,
     wrap_contained_argv,
@@ -71,14 +73,45 @@ def _run_rendered(
     )
 
 
-def _python_probe(tmp_path: Path, code: str, config: AgyMcpChildContainmentConfig | None = None):
+def _python_probe(
+    tmp_path: Path,
+    code: str,
+    config: AgyMcpChildContainmentConfig | None = None,
+    env: dict[str, str] | None = None,
+):
     rendered_builder, rendered = _render(
         tmp_path,
         args=["-c", code],
         config=config or AgyMcpChildContainmentConfig(python_runtime=True),
+        env=env,
     )
     proc = _run_rendered(rendered, sys.executable, ["-c", code])
     return rendered_builder, rendered, proc
+
+
+def _non_loopback_local_ipv4() -> str | None:
+    """Discover a bindable local non-loopback IPv4 address without emitting traffic."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("192.0.2.1", 80))  # documentation prefix; UDP connect only selects a route
+        host = probe.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        probe.close()
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            return None
+    except ValueError:
+        return None
+    binder = socket.socket()
+    try:
+        binder.bind((host, 0))
+    except OSError:
+        return None
+    finally:
+        binder.close()
+    return host
 
 
 def test_render_creates_harness_owned_layout_and_digest(tmp_path: Path) -> None:
@@ -122,6 +155,17 @@ def test_python_mcp_fixture_initializes_inside_strict_profile(tmp_path: Path) ->
         child.start()
         response = child.request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         assert response["result"]["serverInfo"]["name"] == "synthetic-probe-mcp"
+        listed = child.request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        assert any(tool["name"] == "probe.echo" for tool in listed["result"]["tools"])
+        called = child.request(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "probe.echo", "arguments": {"text": "contained"}},
+            }
+        )
+        assert called["result"]["content"][0]["text"] == "contained"
     finally:
         child.stop()
 
@@ -130,15 +174,15 @@ def test_generated_tmp_writable_and_unapproved_write_fails(tmp_path: Path) -> No
     code = (
         "import json, os\n"
         "out={}\n"
-        "for key,path in [('tmp',os.environ['TMPDIR']+'/ok'),('outside',os.environ['HOME']+'/../outside-ok')]:\n"
+        "for key,path in [('tmp',os.environ['TMPDIR']+'/ok'),('home',os.environ['HOME']+'/ok'),('outside',os.environ['HOME']+'/../outside-ok')]:\n"
         " try:\n"
-        "  open(path,'w').write('x'); out[key]='ok'\n"
+        "  open(path,'w').write('x'); out[key]=open(path).read()\n"
         " except Exception as e: out[key]=type(e).__name__\n"
         "print(json.dumps(out))"
     )
     _, _, proc = _python_probe(tmp_path, code)
     assert proc.returncode == 0, proc.stderr
-    assert json.loads(proc.stdout) == {"tmp": "ok", "outside": "PermissionError"}
+    assert json.loads(proc.stdout) == {"tmp": "x", "home": "x", "outside": "PermissionError"}
 
 
 def test_operator_home_overlap_precedence_private_denied_declared_read_allowed(
@@ -171,7 +215,7 @@ def test_operator_home_overlap_precedence_private_denied_declared_read_allowed(
     assert json.loads(proc.stdout) == {"private": "PermissionError", "approved": "data"}
 
 
-def test_network_none_denies_loopback_and_exact_loopback_endpoint_allows(tmp_path: Path) -> None:
+def test_network_none_denies_loopback_and_literal_localhost_endpoint_allows(tmp_path: Path) -> None:
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
@@ -199,7 +243,7 @@ def test_network_none_denies_loopback_and_exact_loopback_endpoint_allows(tmp_pat
         assert denied.stdout.strip() == "PermissionError"
 
         endpoint_config = AgyMcpChildContainmentConfig(
-            python_runtime=True, network="endpoints", endpoints=[f"127.0.0.1:{port}"]
+            python_runtime=True, network="endpoints", endpoints=[f"localhost:{port}"]
         )
         _, _, allowed = _python_probe(tmp_path / "allowed", code, endpoint_config)
         assert allowed.stdout.strip() == "open"
@@ -209,14 +253,15 @@ def test_network_none_denies_loopback_and_exact_loopback_endpoint_allows(tmp_pat
         thread.join(timeout=1)
 
 
-def test_non_loopback_numeric_endpoint_fails_closed(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="non-loopback numeric endpoints"):
-        _render(
-            tmp_path,
-            config=AgyMcpChildContainmentConfig(
-                python_runtime=True, network="endpoints", endpoints=["192.0.2.1:443"]
-            ),
-        )
+def test_numeric_and_non_loopback_endpoints_fail_closed(tmp_path: Path) -> None:
+    for endpoint in ("127.0.0.1:443", "192.0.2.1:443", "example.test:443"):
+        with pytest.raises(ValueError, match="only literal localhost"):
+            _render(
+                tmp_path / endpoint.replace(":", "-").replace(".", "-"),
+                config=AgyMcpChildContainmentConfig(
+                    python_runtime=True, network="endpoints", endpoints=[endpoint]
+                ),
+            )
 
 
 def test_harness_env_network_coherence_fails_closed(tmp_path: Path) -> None:
@@ -225,6 +270,12 @@ def test_harness_env_network_coherence_fails_closed(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="requires sanitized HARNESS_URL"):
         _render(
             tmp_path,
+            config=AgyMcpChildContainmentConfig(python_runtime=True, network="harness"),
+        )
+    with pytest.raises(ValueError, match="host exactly 'localhost'"):
+        _render(
+            tmp_path / "numeric-harness",
+            env={"HARNESS_URL": "http://127.0.0.1:1"},
             config=AgyMcpChildContainmentConfig(python_runtime=True, network="harness"),
         )
 
@@ -337,12 +388,488 @@ def test_end_to_end_bridged_contained_python_fixture(
 
 
 def test_cleanup_removes_only_harness_generated_runtime(tmp_path: Path) -> None:
-    builder, rendered = _render(tmp_path)
-    runtime = Path(rendered.spec_entry["profile_path"]).parent
     declared = tmp_path / "declared-write"
     declared.mkdir()
     (declared / "keep.txt").write_text("keep")
+    builder, rendered = _render(
+        tmp_path,
+        config=AgyMcpChildContainmentConfig(python_runtime=True, write_roots=[declared]),
+    )
+    runtime = Path(rendered.spec_entry["profile_path"]).parent
     assert builder.cleanup_server("fixture") is True
     assert not runtime.exists()
     assert (declared / "keep.txt").read_text() == "keep"
     assert builder.cleanup_server("fixture") is False
+
+
+def test_profile_digest_tampering_fails_launch(tmp_path: Path) -> None:
+    _, rendered = _render(tmp_path)
+    profile = Path(rendered.spec_entry["profile_path"])
+    profile.write_text(profile.read_text() + "\n;; tampered\n")
+    profile.chmod(0o600)
+    with pytest.raises(RuntimeError, match="digest mismatch"):
+        wrap_contained_argv(sys.executable, [], rendered.spec_entry)
+
+
+def test_child_cannot_write_profile_bytes(tmp_path: Path) -> None:
+    _, rendered = _render(tmp_path)
+    profile = rendered.spec_entry["profile_path"]
+    code = (
+        "import json\n"
+        f"path={profile!r}\n"
+        "try:\n open(path,'a').write('tamper'); print('ok')\n"
+        "except Exception as e: print(type(e).__name__)"
+    )
+    proc = _run_rendered(rendered, sys.executable, ["-c", code])
+    assert proc.stdout.strip() == "PermissionError"
+    assert Path(profile).read_text().endswith(")\n")
+
+
+def test_var_alias_write_maps_to_canonical_private_var_path(tmp_path: Path) -> None:
+    _, rendered = _render(tmp_path)
+    tmpdir = rendered.env["TMPDIR"]
+    if not tmpdir.startswith("/private/var/"):
+        pytest.skip("host temporary directory is not under /private/var")
+    alias = tmpdir.replace("/private/var/", "/var/", 1)
+    code = (
+        "import os\n"
+        f"path={alias + '/alias-ok'!r}\n"
+        "try:\n open(path,'w').write('x'); print('ok')\n"
+        "except Exception as e: print(type(e).__name__)"
+    )
+    proc = _run_rendered(rendered, sys.executable, ["-c", code])
+    assert proc.stdout.strip() == "ok"
+    assert (Path(tmpdir) / "alias-ok").read_text() == "x"
+
+
+def test_stdio_child_does_not_inherit_unrelated_open_file_descriptor(tmp_path: Path) -> None:
+    _, rendered = _render(tmp_path)
+    secret = tmp_path / "fd-secret"
+    secret.write_text("secret")
+    fd = os.open(secret, os.O_RDONLY)
+    result_path = Path(rendered.env["TMPDIR"]) / "fd-result"
+    code = (
+        "import os\n"
+        f"fd={fd}\n"
+        f"out={str(result_path)!r}\n"
+        "try:\n os.read(fd,1); result='inherited'\n"
+        "except OSError: result='closed'\n"
+        "open(out,'w').write(result)\n"
+    )
+    spec = {
+        "command": sys.executable,
+        "args": ["-c", code],
+        "env": rendered.env,
+        "containment": rendered.spec_entry,
+    }
+    child = StdioMcpChild("fd-fixture", spec, request_timeout=1.0)
+    try:
+        child.start()
+        assert child._proc is not None
+        child._proc.wait(timeout=3)
+    finally:
+        child.stop()
+        os.close(fd)
+    assert result_path.read_text() == "closed"
+
+
+def test_signal_self_allowed_and_cross_process_signal_denied(tmp_path: Path) -> None:
+    target = subprocess.Popen(["/bin/sleep", "30"])
+    code = (
+        "import json, os\n"
+        "out={}\n"
+        f"for key,pid in [('self',os.getpid()),('other',{target.pid})]:\n"
+        " try:\n  os.kill(pid,0); out[key]='ok'\n"
+        " except Exception as e: out[key]=type(e).__name__\n"
+        "print(json.dumps(out))"
+    )
+    try:
+        _, _, proc = _python_probe(tmp_path, code)
+        assert proc.returncode == 0, proc.stderr
+        assert json.loads(proc.stdout) == {"self": "ok", "other": "PermissionError"}
+    finally:
+        target.terminate()
+        target.wait(timeout=2)
+
+
+def test_shebang_launcher_is_rejected_before_render(tmp_path: Path) -> None:
+    script = tmp_path / "script-server"
+    script.write_text("#!/bin/sh\nexit 0\n")
+    script.chmod(0o755)
+    with pytest.raises(ValueError, match="script/shebang"):
+        _render(tmp_path / "render", command=str(script), config=AgyMcpChildContainmentConfig())
+
+
+def test_missing_sandbox_exec_and_non_darwin_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        child_containment, "SANDBOX_EXEC_PATH", str(tmp_path / "missing-sandbox-exec")
+    )
+    with pytest.raises(ValueError, match="requires /usr/bin/sandbox-exec"):
+        _render(tmp_path / "missing")
+    monkeypatch.setattr(child_containment, "SANDBOX_EXEC_PATH", "/usr/bin/sandbox-exec")
+    monkeypatch.setattr(sys, "platform", "linux")
+    with pytest.raises(ValueError, match="macOS-only"):
+        _render(tmp_path / "platform")
+
+
+def test_prune_inactive_servers_removes_only_inactive_runtime(tmp_path: Path) -> None:
+    builder = _builder(tmp_path)
+    config = AgyMcpChildContainmentConfig(python_runtime=True)
+    one = builder.render(server_name="one", command=sys.executable, args=[], env={}, config=config)
+    two = builder.render(server_name="two", command=sys.executable, args=[], env={}, config=config)
+    builder.prune_inactive_servers({"one"})
+    assert Path(one.spec_entry["profile_path"]).exists()
+    assert not Path(two.spec_entry["profile_path"]).parent.exists()
+
+
+def test_harness_loopback_positive_and_cross_port_negative(tmp_path: Path) -> None:
+    listeners: list[socket.socket] = []
+    threads: list[threading.Thread] = []
+    stopping = False
+
+    def listen() -> int:
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listeners.append(listener)
+
+        def accept() -> None:
+            while not stopping:
+                try:
+                    listener.settimeout(0.2)
+                    conn, _ = listener.accept()
+                    conn.close()
+                except OSError:
+                    pass
+
+        thread = threading.Thread(target=accept, daemon=True)
+        thread.start()
+        threads.append(thread)
+        return int(listener.getsockname()[1])
+
+    allowed_port = listen()
+    other_port = listen()
+    harness_url = f"http://localhost:{allowed_port}"
+    code = (
+        "import json, socket\n"
+        "out={}\n"
+        f"for key,port in [('allowed',{allowed_port}),('other',{other_port})]:\n"
+        " try:\n  s=socket.create_connection(('127.0.0.1',port),timeout=1); out[key]='open'; s.close()\n"
+        " except Exception as e: out[key]=type(e).__name__\n"
+        "print(json.dumps(out))"
+    )
+    config = AgyMcpChildContainmentConfig(python_runtime=True, network="harness")
+    try:
+        _, _, proc = _python_probe(tmp_path, code, config=config, env={"HARNESS_URL": harness_url})
+        assert proc.returncode == 0, proc.stderr
+        assert json.loads(proc.stdout) == {"allowed": "open", "other": "PermissionError"}
+    finally:
+        stopping = True
+        for listener in listeners:
+            listener.close()
+        for thread in threads:
+            thread.join(timeout=1)
+
+
+def test_containment_policy_tightening_restart_and_invalid_replacement_stops_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from diploid_agent.acp_client.sandbox import AcpSandbox
+    from diploid_agent.acp_client.substrate import AgySubstrateProfile
+    from diploid_agent.config import AgyMcpPolicyConfig, AgyMcpServerGrantConfig
+
+    monkeypatch.setenv("DIPLOID_AGY_MCP_CHILD_ROOT", str(tmp_path / "child-state"))
+    fixture = (Path(__file__).parents[1] / "probes" / "synthetic_mcp_server.py").resolve()
+    write_root = tmp_path / "declared-write"
+    write_root.mkdir()
+
+    def policy(*, roots: list[Path] | None = None) -> AgyMcpPolicyConfig:
+        containment: dict[str, Any] = {"python_runtime": True}
+        if roots is not None:
+            containment["write_roots"] = roots
+        return AgyMcpPolicyConfig(
+            grants=[
+                AgyMcpServerGrantConfig(
+                    name="fixture",
+                    purpose="offline containment restart fixture",
+                    methods=["tools/list", "tools/call"],
+                    tools=["probe.echo"],
+                    child_containment=containment,
+                )
+            ]
+        )
+
+    profile = AgySubstrateProfile(
+        seat_root=tmp_path / "seat",
+        state_layout="isolated-seat",
+        mcp_policy=policy(),
+    )
+    sandbox = AcpSandbox()
+    try:
+        normalized = profile.mcp_delivery.normalize(
+            sandbox,
+            [{"name": "fixture", "command": sys.executable, "args": [str(fixture)], "env": []}],
+        )
+        profile.mcp_delivery.prepare_transport(sandbox, normalized)
+        first = profile.mcp_delivery._bridge_manager._children["fixture"]
+        assert first._proc is not None
+        first_pid = first._proc.pid
+
+        profile.mcp_delivery.update_policy(policy(roots=[write_root]))
+        second = profile.mcp_delivery._bridge_manager._children["fixture"]
+        assert second._proc is not None
+        assert second._proc.pid != first_pid
+
+        profile.mcp_delivery.update_policy(policy(roots=[tmp_path / "missing-write-root"]))
+        assert "fixture" not in profile.mcp_delivery._bridge_manager._children
+    finally:
+        profile.mcp_delivery.close()
+
+
+def test_declared_root_var_alias_is_canonicalized_in_profile(tmp_path: Path) -> None:
+    if not Path("/var/tmp").exists():
+        pytest.skip("/var/tmp is unavailable")
+    _, rendered = _render(
+        tmp_path,
+        config=AgyMcpChildContainmentConfig(python_runtime=True, read_roots=[Path("/var/tmp")]),
+    )
+    profile = Path(rendered.spec_entry["profile_path"]).read_text()
+    assert '(subpath "/private/var/tmp")' in profile
+    assert '(subpath "/var/tmp")' not in profile
+
+
+def test_grandchild_inherits_filesystem_restrictions(tmp_path: Path) -> None:
+    outside = tmp_path / "grandchild-outside-write"
+    nested_code = (
+        "try:\n"
+        f" open({str(outside)!r},'w').write('x'); print('ok')\n"
+        "except Exception as e: print(type(e).__name__)"
+    )
+    code = (
+        "import subprocess, sys\n"
+        f"nested={nested_code!r}\n"
+        "p=subprocess.run([sys.executable,'-c',nested],capture_output=True,text=True)\n"
+        "print(p.stdout.strip())"
+    )
+    config = AgyMcpChildContainmentConfig(
+        python_runtime=True, additional_executables=[Path(sys.executable)]
+    )
+    _, _, proc = _python_probe(tmp_path, code, config)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "PermissionError"
+    assert not outside.exists()
+
+
+def test_operator_home_approved_subpath_is_denied_when_not_declared(tmp_path: Path) -> None:
+    fake_home = tmp_path / "fake-operator-home"
+    approved = fake_home / "approved"
+    approved.mkdir(parents=True)
+    (approved / "data.txt").write_text("data")
+    builder = _builder(tmp_path)
+    builder.operator_home = fake_home.resolve()
+    code = (
+        "import json\n"
+        f"path={str(approved / 'data.txt')!r}\n"
+        "try: print(open(path).read())\n"
+        "except Exception as e: print(type(e).__name__)"
+    )
+    rendered = builder.render(
+        server_name="fixture",
+        command=sys.executable,
+        args=["-c", code],
+        env={},
+        config=AgyMcpChildContainmentConfig(python_runtime=True),
+    )
+    proc = _run_rendered(rendered, sys.executable, ["-c", code])
+    assert proc.stdout.strip() == "PermissionError"
+
+
+def test_network_none_denies_non_loopback_local_interface_fixture(tmp_path: Path) -> None:
+    host = _non_loopback_local_ipv4()
+    if host is None:
+        pytest.skip("no non-loopback local interface fixture address is available")
+
+    listener = socket.socket()
+    listener.bind((host, 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    stopping = False
+
+    def accept() -> None:
+        while not stopping:
+            try:
+                listener.settimeout(0.2)
+                conn, _ = listener.accept()
+                conn.close()
+            except OSError:
+                pass
+
+    thread = threading.Thread(target=accept, daemon=True)
+    thread.start()
+    code = (
+        "import socket\n"
+        f"try:\n s=socket.create_connection(({host!r},{port}),timeout=1); print('open'); s.close()\n"
+        "except Exception as e: print(type(e).__name__)"
+    )
+    try:
+        _, _, proc = _python_probe(tmp_path, code)
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.strip() == "PermissionError"
+    finally:
+        stopping = True
+        listener.close()
+        thread.join(timeout=1)
+
+
+def test_localhost_endpoint_blocks_non_loopback_local_interface(tmp_path: Path) -> None:
+    host = _non_loopback_local_ipv4()
+    if host is None:
+        pytest.skip("no non-loopback local interface fixture address is available")
+    listener = socket.socket()
+    listener.bind((host, 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    code = (
+        "import socket\n"
+        f"try:\n s=socket.create_connection(({host!r},{port}),timeout=1); print('open'); s.close()\n"
+        "except Exception as e: print(type(e).__name__)"
+    )
+    config = AgyMcpChildContainmentConfig(
+        python_runtime=True, network="endpoints", endpoints=["localhost:1"]
+    )
+    try:
+        _, _, proc = _python_probe(tmp_path, code, config)
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.strip() == "PermissionError"
+    finally:
+        listener.close()
+
+
+def test_literal_localhost_endpoint_is_explicitly_dual_stack_loopback(tmp_path: Path) -> None:
+    v4 = socket.socket()
+    v4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    v4.bind(("127.0.0.1", 0))
+    v4.listen(1)
+    port = int(v4.getsockname()[1])
+    v6 = socket.socket(socket.AF_INET6)
+    try:
+        v6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            v6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        except OSError:
+            pass
+        v6.bind(("::1", port))
+        v6.listen(1)
+    except OSError:
+        v6.close()
+        v4.close()
+        pytest.skip("loopback IPv6 same-port fixture is unavailable")
+
+    stopping = False
+
+    def accept(listener: socket.socket) -> None:
+        while not stopping:
+            try:
+                listener.settimeout(0.2)
+                conn, _ = listener.accept()
+                conn.close()
+            except OSError:
+                pass
+
+    threads = [
+        threading.Thread(target=accept, args=(listener,), daemon=True) for listener in (v4, v6)
+    ]
+    for thread in threads:
+        thread.start()
+    code = (
+        "import json, socket\n"
+        "out={}\n"
+        f"for key,fam,addr in [('v4',socket.AF_INET,('127.0.0.1',{port})),('v6',socket.AF_INET6,('::1',{port},0,0))]:\n"
+        " try:\n"
+        "  s=socket.socket(fam); s.settimeout(1); s.connect(addr); out[key]='open'; s.close()\n"
+        " except Exception as e: out[key]=type(e).__name__\n"
+        "print(json.dumps(out))"
+    )
+    config = AgyMcpChildContainmentConfig(
+        python_runtime=True, network="endpoints", endpoints=[f"localhost:{port}"]
+    )
+    try:
+        _, _, proc = _python_probe(tmp_path, code, config)
+        assert proc.returncode == 0, proc.stderr
+        assert json.loads(proc.stdout) == {"v4": "open", "v6": "open"}
+    finally:
+        stopping = True
+        v4.close()
+        v6.close()
+        for thread in threads:
+            thread.join(timeout=1)
+
+
+def test_server_write_and_network_grants_do_not_leak_across_servers(tmp_path: Path) -> None:
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = int(listener.getsockname()[1])
+    stopping = False
+
+    def accept() -> None:
+        while not stopping:
+            try:
+                listener.settimeout(0.2)
+                conn, _ = listener.accept()
+                conn.close()
+            except OSError:
+                pass
+
+    thread = threading.Thread(target=accept, daemon=True)
+    thread.start()
+    write_root = tmp_path / "server-one-write-root"
+    write_root.mkdir()
+    target = write_root / "written.txt"
+    code = (
+        "import json, socket\n"
+        "out={}\n"
+        f"try:\n open({str(target)!r},'w').write('x'); out['write']='ok'\n"
+        "except Exception as e: out['write']=type(e).__name__\n"
+        f"try:\n s=socket.create_connection(('127.0.0.1',{port}),timeout=1); out['network']='open'; s.close()\n"
+        "except Exception as e: out['network']=type(e).__name__\n"
+        "print(json.dumps(out))"
+    )
+    builder = _builder(tmp_path)
+    granted_config = AgyMcpChildContainmentConfig(
+        python_runtime=True,
+        write_roots=[write_root],
+        network="endpoints",
+        endpoints=[f"localhost:{port}"],
+    )
+    ungranted_config = AgyMcpChildContainmentConfig(python_runtime=True)
+    granted = builder.render(
+        server_name="granted",
+        command=sys.executable,
+        args=["-c", code],
+        env={},
+        config=granted_config,
+    )
+    ungranted = builder.render(
+        server_name="ungranted",
+        command=sys.executable,
+        args=["-c", code],
+        env={},
+        config=ungranted_config,
+    )
+    try:
+        granted_proc = _run_rendered(granted, sys.executable, ["-c", code])
+        assert json.loads(granted_proc.stdout) == {"write": "ok", "network": "open"}
+        target.unlink()
+        ungranted_proc = _run_rendered(ungranted, sys.executable, ["-c", code])
+        assert json.loads(ungranted_proc.stdout) == {
+            "write": "PermissionError",
+            "network": "PermissionError",
+        }
+        assert not target.exists()
+    finally:
+        stopping = True
+        listener.close()
+        thread.join(timeout=1)

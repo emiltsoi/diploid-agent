@@ -417,6 +417,74 @@ def test_agy_mcp_stdio_grant_seatbelt_rejects_unsandboxed_acceptance() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "containment",
+    [
+        {"backend": "none", "network": "endpoints", "endpoints": ["localhost:8900"]},
+        {"backend": "none", "read_roots": ["/tmp"]},
+        {"backend": "none", "write_roots": ["/tmp"]},
+        {"backend": "none", "python_runtime": True},
+        {"backend": "none", "additional_executables": ["/bin/sh"]},
+    ],
+)
+def test_agy_mcp_stdio_grant_backend_none_rejects_containment_restrictions(
+    containment: dict[str, Any],
+) -> None:
+    with pytest.raises(ValueError, match="cannot carry containment restrictions"):
+        AgyMcpServerGrantConfig(
+            name="fixture",
+            purpose="offline containment test",
+            accept_unsandboxed_child=True,
+            child_containment=containment,
+        )
+
+
+def test_agy_mcp_stdio_grant_https_outbound_requires_grant_level_acknowledgement() -> None:
+    with pytest.raises(ValueError, match="requires grant-level allow_child_https_outbound"):
+        AgyMcpServerGrantConfig(
+            name="fixture",
+            purpose="offline containment test",
+            child_containment={"backend": "seatbelt", "network": "https-outbound"},
+        )
+
+    grant = AgyMcpServerGrantConfig(
+        name="fixture",
+        purpose="offline containment test",
+        allow_child_https_outbound=True,
+        child_containment={"backend": "seatbelt", "network": "https-outbound"},
+    )
+    assert grant.child_containment.network == "https-outbound"
+
+
+def test_agy_mcp_stdio_grant_https_outbound_acknowledgement_is_inert_elsewhere() -> None:
+    with pytest.raises(ValueError, match="meaningful only with network=https-outbound"):
+        AgyMcpServerGrantConfig(
+            name="fixture",
+            purpose="offline containment test",
+            allow_child_https_outbound=True,
+            child_containment={"backend": "seatbelt", "network": "none"},
+        )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"child_containment": {"backend": "seatbelt"}},
+        {"allow_child_https_outbound": True},
+    ],
+)
+def test_agy_mcp_http_grant_rejects_stdio_child_containment(overrides: dict[str, Any]) -> None:
+    values: dict[str, Any] = {
+        "name": "remote",
+        "purpose": "test",
+        "transport": "http",
+        "allow_unfiltered_http": True,
+    }
+    values.update(overrides)
+    with pytest.raises(ValueError, match="stdio child containment"):
+        AgyMcpServerGrantConfig(**values)
+
+
 def test_agy_mcp_http_grant_requires_unfiltered_acceptance() -> None:
     with pytest.raises(ValueError, match="allow_unfiltered_http"):
         AgyMcpServerGrantConfig(name="remote", purpose="test", transport="http")
