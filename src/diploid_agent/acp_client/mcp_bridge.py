@@ -11,13 +11,17 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import queue
 import secrets
 import signal
 import subprocess
 import threading
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import MappingProxyType
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
@@ -25,6 +29,96 @@ from diploid_agent._compat import kill_process_tree, subprocess_session_kwargs
 
 BRIDGE_AUTH_HEADER = "X-Diploid-Mcp-Bridge-Token"
 _MAX_POST_BYTES = 8 * 1024 * 1024
+_POLICY_DENY_CODE = -32040
+_LIFECYCLE_REQUEST_METHODS = {"initialize", "ping"}
+_LIFECYCLE_NOTIFICATION_METHODS = {"notifications/initialized", "notifications/cancelled"}
+
+
+class DuplicateMcpRequestIdError(RuntimeError):
+    """A second in-flight request attempted to reuse a pending JSON-RPC id."""
+
+
+@dataclass(frozen=True)
+class BridgeServerPolicy:
+    """Runtime invocation policy for one bridged MCP server.
+
+    ``methods`` and ``tools`` contain exact names. The string ``"*"`` is the
+    explicit wildcard internal used by the legacy/permissive test helper; agy
+    production policy construction validates method names as exact-only and
+    only permits the tool wildcard when the operator wrote it explicitly.
+    """
+
+    methods: frozenset[str] = field(default_factory=frozenset)
+    tools: frozenset[str] = field(default_factory=frozenset)
+    request_timeout_s: float | None = None
+    tool_timeouts: Mapping[str, float] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        methods = frozenset(str(method) for method in self.methods)
+        tools = frozenset(str(tool) for tool in self.tools)
+        object.__setattr__(self, "methods", methods)
+        object.__setattr__(self, "tools", tools)
+        if self.request_timeout_s is not None:
+            _validate_positive_finite(self.request_timeout_s, "bridge request timeout")
+        timeouts = {str(tool): float(timeout) for tool, timeout in self.tool_timeouts.items()}
+        for tool, timeout in timeouts.items():
+            if not tool or tool == "*":
+                raise ValueError("bridge tool timeout keys must be exact nonempty tool names")
+            _validate_positive_finite(timeout, "bridge tool timeout")
+        object.__setattr__(self, "tool_timeouts", MappingProxyType(timeouts))
+
+    @classmethod
+    def exact(
+        cls,
+        *,
+        methods: Iterable[str],
+        tools: Iterable[str],
+        request_timeout_s: float | None = None,
+        tool_timeouts: Mapping[str, float] | None = None,
+    ) -> BridgeServerPolicy:
+        """Build an exact-name restrictive policy."""
+        return cls(
+            methods=frozenset(methods),
+            tools=frozenset(tools),
+            request_timeout_s=request_timeout_s,
+            tool_timeouts=MappingProxyType(dict(tool_timeouts or {})),
+        )
+
+    @classmethod
+    def permissive(cls, request_timeout_s: float | None = None) -> BridgeServerPolicy:
+        """Explicit open policy for legacy direct bridge tests only."""
+        return cls(
+            methods=frozenset({"*"}),
+            tools=frozenset({"*"}),
+            request_timeout_s=request_timeout_s,
+        )
+
+    def allows_method(self, method: str) -> bool:
+        return "*" in self.methods or method in self.methods
+
+    def allows_tool(self, tool: str | None) -> bool:
+        if "*" in self.tools:
+            return True
+        return tool is not None and tool in self.tools
+
+    def timeout_for_tool(self, tool: str | None = None) -> float | None:
+        if tool is not None and tool in self.tool_timeouts:
+            return self.tool_timeouts[tool]
+        return self.request_timeout_s
+
+
+def _validate_positive_finite(value: float, field_name: str) -> None:
+    if value <= 0 or not math.isfinite(value):
+        raise ValueError(f"{field_name} must be a positive finite number of seconds")
+
+
+def _empty_policy_counter() -> dict[str, Any]:
+    return {
+        "methods": {"allowed": 0, "denied": 0},
+        "tools": {"allowed": 0, "denied": 0},
+        "notifications": {"allowed": 0, "denied": 0},
+        "timeouts": 0,
+    }
 
 
 def _json_key(value: Any) -> str:
@@ -200,6 +294,10 @@ class StdioMcpChild:
         key = _json_key(req_id)
         waiter: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
         with self._pending_lock:
+            if key in self._pending:
+                raise DuplicateMcpRequestIdError(
+                    f"stdio MCP server {self.name!r} already has an in-flight request with this id"
+                )
             self._pending[key] = waiter
         try:
             self._write(message)
@@ -264,7 +362,9 @@ class McpHttpBridgeManager:
         self._httpd: ThreadingHTTPServer | None = None
         self._http_thread: threading.Thread | None = None
         self._children: dict[str, StdioMcpChild] = {}
-        self._lock = threading.Lock()
+        self._policies: dict[str, BridgeServerPolicy] = {}
+        self._policy_counters: dict[str, dict[str, Any]] = {}
+        self._lock = threading.RLock()
 
     @property
     def auth_header(self) -> dict[str, str]:
@@ -324,6 +424,58 @@ class McpHttpBridgeManager:
         port = self.ensure_listener()
         return f"http://127.0.0.1:{port}/mcp/{quote(name, safe='')}"
 
+    def _increment_policy_counter(
+        self, name: str, category: str, outcome: str | None = None
+    ) -> None:
+        with self._lock:
+            counter = self._policy_counters.setdefault(name, _empty_policy_counter())
+            if category == "timeouts":
+                counter["timeouts"] += 1
+            elif outcome is not None:
+                counter[category][outcome] += 1
+
+    @staticmethod
+    def _tool_name(request: dict[str, Any]) -> str | None:
+        params = request.get("params")
+        if not isinstance(params, dict):
+            return None
+        tool = params.get("name")
+        return tool if isinstance(tool, str) and tool else None
+
+    @staticmethod
+    def _policy_denial(
+        request: dict[str, Any], *, notification: bool
+    ) -> tuple[int, dict[str, Any]]:
+        payload = {
+            "jsonrpc": "2.0",
+            "id": None if notification else request.get("id"),
+            "error": {
+                "code": _POLICY_DENY_CODE,
+                "message": "MCP request denied by containment policy",
+                "data": {"diploid_policy_deny": True},
+            },
+        }
+        return (403 if notification else 200), payload
+
+    @staticmethod
+    def _filter_tools_list_response(
+        response: dict[str, Any], policy: BridgeServerPolicy
+    ) -> dict[str, Any]:
+        if "*" in policy.tools:
+            return response
+        result = response.get("result")
+        if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
+            return response
+        filtered = copy.deepcopy(response)
+        filtered_result = copy.deepcopy(result)
+        filtered_result["tools"] = [
+            tool
+            for tool in result["tools"]
+            if isinstance(tool, dict) and tool.get("name") in policy.tools
+        ]
+        filtered["result"] = filtered_result
+        return filtered
+
     def handle_post(self, path: str, raw: bytes) -> tuple[int, dict[str, Any]]:
         parts = urlsplit(path).path.strip("/").split("/", 1)
         if len(parts) != 2 or parts[0] != "mcp":
@@ -335,6 +487,7 @@ class McpHttpBridgeManager:
         name = unquote(parts[1])
         with self._lock:
             child = self._children.get(name)
+            policy = self._policies.get(name)
         try:
             request = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -349,13 +502,46 @@ class McpHttpBridgeManager:
                 "id": None,
                 "error": {"code": -32600, "message": "batch or non-object JSON-RPC is unsupported"},
             }
-        if child is None or not child.is_alive():
+        if child is None or policy is None or not child.is_alive():
             return 404, {
                 "jsonrpc": "2.0",
                 "id": request.get("id"),
                 "error": {"code": -32000, "message": "stdio MCP server is not running"},
             }
-        if "id" not in request:
+
+        notification = "id" not in request
+        raw_method = request.get("method")
+        method = raw_method if isinstance(raw_method, str) else ""
+        if notification:
+            method_allowed = method in _LIFECYCLE_NOTIFICATION_METHODS or (
+                bool(method) and policy.allows_method(method)
+            )
+        else:
+            method_allowed = method in _LIFECYCLE_REQUEST_METHODS or (
+                bool(method) and policy.allows_method(method)
+            )
+
+        if not notification:
+            self._increment_policy_counter(
+                name, "methods", "allowed" if method_allowed else "denied"
+            )
+        if not method_allowed:
+            if notification:
+                self._increment_policy_counter(name, "notifications", "denied")
+            return self._policy_denial(request, notification=notification)
+
+        tool_name: str | None = None
+        if method == "tools/call":
+            tool_name = self._tool_name(request)
+            tool_allowed = policy.allows_tool(tool_name)
+            self._increment_policy_counter(name, "tools", "allowed" if tool_allowed else "denied")
+            if not tool_allowed:
+                if notification:
+                    self._increment_policy_counter(name, "notifications", "denied")
+                return self._policy_denial(request, notification=notification)
+
+        if notification:
+            self._increment_policy_counter(name, "notifications", "allowed")
             try:
                 child.notify(request)
             except RuntimeError as exc:
@@ -365,13 +551,28 @@ class McpHttpBridgeManager:
                     "error": {"code": -32000, "message": str(exc)},
                 }
             return 202, {}
+
+        timeout = policy.timeout_for_tool(tool_name if method == "tools/call" else None)
         try:
-            response = child.request(request, timeout=self.request_timeout)
+            response = child.request(
+                request, timeout=timeout if timeout is not None else self.request_timeout
+            )
         except TimeoutError:
+            self._increment_policy_counter(name, "timeouts")
             return 504, {
                 "jsonrpc": "2.0",
                 "id": request.get("id"),
                 "error": {"code": -32000, "message": "stdio MCP request timed out"},
+            }
+        except DuplicateMcpRequestIdError:
+            return 409, {
+                "jsonrpc": "2.0",
+                "id": request.get("id"),
+                "error": {
+                    "code": -32600,
+                    "message": "duplicate in-flight JSON-RPC id",
+                    "data": {"diploid_duplicate_id": True},
+                },
             }
         except RuntimeError as exc:
             return 502, {
@@ -379,16 +580,32 @@ class McpHttpBridgeManager:
                 "id": request.get("id"),
                 "error": {"code": -32000, "message": str(exc)},
             }
+        if method == "tools/list":
+            response = self._filter_tools_list_response(response, policy)
         return 200, response
 
-    def reconcile(self, specs: dict[str, dict[str, Any]]) -> None:
+    def reconcile(
+        self,
+        specs: Mapping[str, dict[str, Any]],
+        policies: Mapping[str, BridgeServerPolicy],
+    ) -> None:
+        if set(specs) != set(policies):
+            raise ValueError("every bridged MCP spec requires exactly one matching policy")
+        spec_copies = copy.deepcopy(dict(specs))
+        policy_copies = dict(policies)
+        for policy in policy_copies.values():
+            if not isinstance(policy, BridgeServerPolicy):
+                raise TypeError("bridge policies must be BridgeServerPolicy instances")
         with self._lock:
-            desired_names = set(specs)
+            desired_names = set(spec_copies)
             for name in sorted(set(self._children) - desired_names):
                 child = self._children.pop(name)
                 child.stop()
-            for name, spec in specs.items():
+            for name in sorted(set(self._policies) - desired_names):
+                self._policies.pop(name, None)
+            for name, spec in spec_copies.items():
                 key = _json_key(spec)
+                policy = policy_copies[name]
                 child = self._children.get(name)
                 if child is not None and child.spec_key != key:
                     child.stop()
@@ -403,11 +620,39 @@ class McpHttpBridgeManager:
                     child = StdioMcpChild(name, spec, request_timeout=self.request_timeout)
                     child.start()
                     self._children[name] = child
+                self._policies[name] = policy
+
+    def revoke_child(self, name: str) -> bool:
+        """Synchronously stop and forget one bridged child, if present."""
+        with self._lock:
+            child = self._children.pop(name, None)
+            self._policies.pop(name, None)
+        if child is None:
+            return False
+        child.stop()
+        return True
+
+    def child_specs(self) -> dict[str, dict[str, Any]]:
+        """Return a defensive copy of live child specs for harness-internal reconciliation.
+
+        These specs can contain operator-approved environment values. They are
+        a same-trust harness inspection seam and must never be logged or sent
+        on an MCP/ACP wire payload.
+        """
+        with self._lock:
+            return copy.deepcopy({name: child.spec for name, child in self._children.items()})
+
+    def policy_counters(self) -> dict[str, dict[str, Any]]:
+        """Return a copy of privacy-safe in-memory policy counters."""
+        with self._lock:
+            return copy.deepcopy(self._policy_counters)
 
     def stop_all(self) -> None:
         with self._lock:
             children = list(self._children.values())
             self._children.clear()
+            self._policies.clear()
+            self._policy_counters.clear()
         for child in children:
             child.stop()
         httpd = self._httpd

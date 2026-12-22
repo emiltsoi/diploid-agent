@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from pathlib import Path
@@ -23,6 +24,139 @@ class Secrets(BaseModel):
         return v.strip() if v is not None else None
 
 
+_AGY_MCP_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_AGY_MCP_HARNESS_ENV_KEYS = {"HARNESS_URL", "HARNESS_API_KEY"}
+
+
+def _positive_finite_timeout(value: float, field_name: str) -> float:
+    if value <= 0 or not math.isfinite(value):
+        raise ValueError(f"{field_name} must be a positive finite number of seconds")
+    return value
+
+
+class AgyMcpServerGrantConfig(BaseModel):
+    """One explicit operator grant for an agy MCP server."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    purpose: str
+    transport: Literal["stdio", "http"] = "stdio"
+    command_pin: str | None = None
+    args_pin: list[str] | None = None
+    cwd_pin: str | None = None
+    methods: list[str] = Field(default_factory=lambda: ["tools/list", "tools/call"])
+    tools: list[str] = Field(default_factory=list)
+    env_allowlist: list[str] = Field(default_factory=list)
+    allow_harness_url: bool = False
+    allow_harness_api_key: bool = False
+    accept_unsandboxed_child: bool = False
+    allow_unfiltered_http: bool = False
+    allow_remote_http: bool = False
+    request_timeout_s: float | None = None
+    tool_timeouts: dict[str, float] = Field(default_factory=dict)
+
+    @field_validator("name", "purpose")
+    @classmethod
+    def _nonempty_text(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("agy MCP grant name and purpose must be nonempty")
+        return v
+
+    @field_validator("methods")
+    @classmethod
+    def _validate_methods(cls, v: list[str]) -> list[str]:
+        if len(set(v)) != len(v):
+            raise ValueError("agy MCP grant methods must not contain duplicates")
+        for method in v:
+            if not method.strip():
+                raise ValueError("agy MCP grant methods must be nonempty exact names")
+            if method == "*":
+                raise ValueError("agy MCP grant methods must be exact names, not wildcards")
+        return v
+
+    @field_validator("tools")
+    @classmethod
+    def _validate_tools(cls, v: list[str]) -> list[str]:
+        if len(set(v)) != len(v):
+            raise ValueError("agy MCP grant tools must not contain duplicates")
+        for tool in v:
+            if not tool.strip():
+                raise ValueError("agy MCP grant tools must be nonempty exact names")
+        if "*" in v and len(v) != 1:
+            raise ValueError("agy MCP wildcard tool grant cannot mix with exact tool names")
+        return v
+
+    @field_validator("env_allowlist")
+    @classmethod
+    def _validate_env_allowlist(cls, v: list[str]) -> list[str]:
+        if len(set(v)) != len(v):
+            raise ValueError("agy MCP env_allowlist must not contain duplicates")
+        for key in v:
+            if not _AGY_MCP_ENV_KEY_RE.fullmatch(key):
+                raise ValueError("agy MCP env_allowlist keys must be shell-style identifiers")
+            if key in _AGY_MCP_HARNESS_ENV_KEYS:
+                raise ValueError("agy MCP harness env keys require their explicit boolean grants")
+        return v
+
+    @field_validator("request_timeout_s")
+    @classmethod
+    def _validate_request_timeout(cls, v: float | None) -> float | None:
+        if v is not None:
+            _positive_finite_timeout(v, "agy MCP request_timeout_s")
+        return v
+
+    @field_validator("tool_timeouts")
+    @classmethod
+    def _validate_tool_timeouts(cls, v: dict[str, float]) -> dict[str, float]:
+        for tool, timeout in v.items():
+            if not tool.strip() or tool == "*":
+                raise ValueError("agy MCP tool_timeouts keys must be nonempty exact tool names")
+            _positive_finite_timeout(timeout, "agy MCP tool_timeouts")
+        return v
+
+    @model_validator(mode="after")
+    def transport_acceptances_are_explicit(self) -> AgyMcpServerGrantConfig:
+        if self.transport == "stdio":
+            if not self.accept_unsandboxed_child:
+                raise ValueError("stdio agy MCP grants require accept_unsandboxed_child=true")
+            if self.allow_unfiltered_http or self.allow_remote_http:
+                raise ValueError("stdio agy MCP grants cannot use HTTP-only allowance flags")
+        else:
+            if not self.allow_unfiltered_http:
+                raise ValueError("http agy MCP grants require allow_unfiltered_http=true")
+            if self.accept_unsandboxed_child:
+                raise ValueError("http agy MCP grants cannot accept an unsandboxed stdio child")
+            if (
+                self.command_pin is not None
+                or self.args_pin is not None
+                or self.cwd_pin is not None
+            ):
+                raise ValueError("http agy MCP grants cannot use stdio launch pins")
+        return self
+
+
+class AgyMcpPolicyConfig(BaseModel):
+    """Default-deny MCP policy for the agy substrate."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    default_request_timeout_s: float = 30.0
+    grants: list[AgyMcpServerGrantConfig] = Field(default_factory=list)
+
+    @field_validator("default_request_timeout_s")
+    @classmethod
+    def _validate_default_timeout(cls, v: float) -> float:
+        return _positive_finite_timeout(v, "agy MCP default_request_timeout_s")
+
+    @model_validator(mode="after")
+    def grant_names_are_unique(self) -> AgyMcpPolicyConfig:
+        names = [grant.name for grant in self.grants]
+        if len(set(names)) != len(names):
+            raise ValueError("agy MCP policy grant names must not contain duplicates")
+        return self
+
+
 class SubstrateConfig(BaseModel):
     """ACP substrate selection and explicit agy state-layout plumbing."""
 
@@ -33,6 +167,7 @@ class SubstrateConfig(BaseModel):
     containment: Literal["sandbox-exec", "none"] = "sandbox-exec"
     writable_roots: list[Literal["seat", "operator-gemini"]] | None = None
     auth_method: Literal["operator-existing", "unmanaged"] | None = None
+    mcp_policy: AgyMcpPolicyConfig | None = None
 
     @field_validator("seat_root", "home_root")
     @classmethod
@@ -53,6 +188,7 @@ class SubstrateConfig(BaseModel):
             "containment",
             "writable_roots",
             "auth_method",
+            "mcp_policy",
         }.intersection(self.model_fields_set)
         if self.kind != "agy" and agy_fields:
             raise ValueError(
@@ -61,6 +197,8 @@ class SubstrateConfig(BaseModel):
         if self.kind != "agy":
             return self
 
+        if self.mcp_policy is None:
+            self.mcp_policy = AgyMcpPolicyConfig()
         if self.state_layout is None:
             raise ValueError(
                 "substrate.state_layout is required for agy; there is no implicit default"

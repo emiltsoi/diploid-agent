@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,7 @@ import pytest
 
 from diploid_agent.acp_client import AcpClient, AcpPromptResult, DevinSubstrateProfile
 from diploid_agent.acp_client.substrate import AgySubstrateProfile, ConfigFileMcpDelivery
-from diploid_agent.config import EngineConfig
+from diploid_agent.config import AgyMcpPolicyConfig, AgyMcpServerGrantConfig, EngineConfig
 from diploid_agent.engine.acp import AcpEngine
 from diploid_agent.engine.factory import build_engine
 
@@ -251,6 +252,81 @@ def test_inline_mcp_drift_does_not_restart_transport(monkeypatch, tmp_path: Path
         loop.close()
 
 
+def test_agy_inline_mcp_drift_reconciles_removed_bridge_before_returning(
+    monkeypatch, tmp_path: Path
+) -> None:
+    agent_bin = tmp_path / "agy"
+    agent_bin.write_text("#!/bin/sh\n")
+    agent_bin.chmod(0o755)
+    fixture = Path(__file__).parents[1] / "probes" / "synthetic_mcp_server.py"
+    policy = AgyMcpPolicyConfig(
+        grants=[
+            AgyMcpServerGrantConfig(
+                name="fixture",
+                purpose="inline drift regression fixture",
+                accept_unsandboxed_child=True,
+                tools=["probe.echo"],
+            )
+        ]
+    )
+    substrate = _agy_test_profile(tmp_path, mcp_policy=policy)
+    client = AcpClient(
+        agent_bin=agent_bin,
+        model="gemini-4-neon",
+        permission_mode="default",
+        substrate=substrate,
+    )
+    delivery = substrate.mcp_delivery
+
+    normalized = delivery.normalize(
+        client._sandbox,
+        [
+            {
+                "name": "fixture",
+                "command": sys.executable,
+                "args": [str(fixture)],
+                "env": [],
+            }
+        ],
+    )
+    delivery.prepare_transport(client._sandbox, normalized)
+    assert delivery._bridge_manager.child_count() == 1
+
+    class Proc:
+        returncode = None
+        pid = 12345
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        def terminate(self) -> None:
+            self.returncode = -15
+
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    client._loop = loop
+    client._thread = thread
+    client._proc = Proc()
+    client._initialized = True
+    client._transport_healthy = True
+    client._mcp_servers = normalized
+    monkeypatch.setattr(client._control, "ensure_listening", lambda: None)
+    monkeypatch.setattr(client._watchdog, "start", lambda: None)
+    monkeypatch.setattr(client, "close", lambda: (_ for _ in ()).throw(AssertionError("restart")))
+
+    try:
+        client._ensure_started([])
+
+        assert client._mcp_servers == []
+        assert delivery._bridge_manager.child_count() == 0
+    finally:
+        delivery.close()
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=2)
+        loop.close()
+
+
 def test_acp_engine_delegates_default_start_args_and_context_windows(tmp_path: Path) -> None:
     agent_bin = tmp_path / "agent"
     agent_bin.write_text("#!/bin/sh\n")
@@ -362,11 +438,21 @@ def test_agy_create_session_sends_only_http_mcp_wire(monkeypatch, tmp_path: Path
     agent_bin = tmp_path / "agy"
     agent_bin.write_text("#!/bin/sh\n")
     agent_bin.chmod(0o755)
+    http_policy = AgyMcpPolicyConfig(
+        grants=[
+            AgyMcpServerGrantConfig(
+                name="fixture-http",
+                purpose="offline direct HTTP substrate test",
+                transport="http",
+                allow_unfiltered_http=True,
+            )
+        ]
+    )
     client = AcpClient(
         agent_bin=agent_bin,
         model="gemini-4-neon",
         permission_mode="default",
-        substrate=_agy_test_profile(tmp_path),
+        substrate=_agy_test_profile(tmp_path, mcp_policy=http_policy),
     )
     client._loop = asyncio.new_event_loop()
     calls: list[tuple[str, Any]] = []
@@ -776,3 +862,51 @@ def test_agy_live_suffixed_model_accepts_exact_thought_readback(
     assert applied == "gemini-4-neon"
     assert client._state._session_models["s-1"] == "gemini-4-neon"
     assert client._state._session_efforts["s-1"] == "low"
+
+
+def test_acp_engine_wires_agy_mcp_policy_and_update_wrapper(tmp_path: Path) -> None:
+    agent_bin = tmp_path / "agy"
+    agent_bin.write_text("#!/bin/sh\n")
+    agent_bin.chmod(0o755)
+    policy = AgyMcpPolicyConfig(
+        grants=[
+            AgyMcpServerGrantConfig(
+                name="fixture",
+                purpose="engine wiring fixture",
+                accept_unsandboxed_child=True,
+                tools=["probe.echo"],
+            )
+        ]
+    )
+    config = EngineConfig(
+        kind="acp",
+        bin=str(agent_bin),
+        model="gemini-4-neon",
+        permission_mode="default",
+        substrate={
+            "kind": "agy",
+            "seat_root": tmp_path / "seat",
+            "state_layout": "isolated-seat",
+            "mcp_policy": policy,
+        },
+    )
+
+    engine = AcpEngine(config)
+
+    assert engine.substrate.mcp_delivery.policy.grants[0].name == "fixture"
+    engine.update_mcp_policy(AgyMcpPolicyConfig())
+    assert engine.substrate.mcp_delivery.policy.grants == []
+    engine.substrate.mcp_delivery.close()
+
+
+def test_devin_engine_mcp_policy_update_fails_cleanly(tmp_path: Path) -> None:
+    agent_bin = tmp_path / "devin"
+    agent_bin.write_text("#!/bin/sh\n")
+    agent_bin.chmod(0o755)
+    engine = AcpEngine(
+        EngineConfig(kind="acp", bin=str(agent_bin), model="swe-1.7"),
+        api_key="test-key",
+    )
+
+    with pytest.raises(RuntimeError, match="supported only for the agy substrate"):
+        engine.update_mcp_policy(AgyMcpPolicyConfig())

@@ -6,7 +6,14 @@ from typing import Any
 import pytest
 import yaml
 
-from diploid_agent.config import Config, PersonaConfig, TelegramConfig
+from diploid_agent.config import (
+    AgyMcpPolicyConfig,
+    AgyMcpServerGrantConfig,
+    Config,
+    PersonaConfig,
+    SubstrateConfig,
+    TelegramConfig,
+)
 
 
 def test_config_loads_windsurf_api_key(tmp_path: Path) -> None:
@@ -266,3 +273,169 @@ def test_private_identity_validation_accepts_private_absolute_paths(
     config = Config.load(config_path)
 
     assert config.persona.fleet_root == private_root / "fleet"
+
+
+def _stdio_grant_kwargs(**overrides: Any) -> dict[str, Any]:
+    values: dict[str, Any] = {
+        "name": "fixture",
+        "purpose": "offline containment test",
+        "accept_unsandboxed_child": True,
+    }
+    values.update(overrides)
+    return values
+
+
+def test_agy_mcp_policy_defaults_and_valid_stdio_grant_shape() -> None:
+    policy = AgyMcpPolicyConfig()
+
+    assert policy.default_request_timeout_s == 30.0
+    assert policy.grants == []
+
+    grant = AgyMcpServerGrantConfig(**_stdio_grant_kwargs())
+    assert grant.transport == "stdio"
+    assert grant.methods == ["tools/list", "tools/call"]
+    assert grant.tools == []
+    assert grant.env_allowlist == []
+    assert grant.allow_harness_url is False
+    assert grant.allow_harness_api_key is False
+    assert grant.command_pin is None
+    assert grant.args_pin is None
+    assert grant.cwd_pin is None
+
+
+def test_agy_mcp_substrate_policy_defaults_empty_and_devin_rejects_explicit(tmp_path: Path) -> None:
+    agy = SubstrateConfig(
+        kind="agy",
+        seat_root=tmp_path / "seat",
+        state_layout="isolated-seat",
+    )
+    assert agy.mcp_policy is not None
+    assert agy.mcp_policy.grants == []
+
+    with pytest.raises(ValueError, match="require substrate.kind='agy'"):
+        SubstrateConfig(mcp_policy={})
+    with pytest.raises(ValueError, match="require substrate.kind='agy'"):
+        SubstrateConfig(mcp_policy=None)
+
+
+def test_agy_mcp_policy_rejects_duplicate_grant_names() -> None:
+    grant = _stdio_grant_kwargs()
+    with pytest.raises(ValueError, match="grant names must not contain duplicates"):
+        AgyMcpPolicyConfig(
+            grants=[
+                AgyMcpServerGrantConfig(**grant),
+                AgyMcpServerGrantConfig(**grant),
+            ]
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "match"),
+    [
+        ("methods", ["tools/list", "tools/list"], "methods must not contain duplicates"),
+        ("tools", ["one", "one"], "tools must not contain duplicates"),
+        ("env_allowlist", ["SAFE_VALUE", "SAFE_VALUE"], "env_allowlist.*duplicates"),
+    ],
+)
+def test_agy_mcp_grant_rejects_duplicate_exact_entries(
+    field: str, value: list[str], match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        AgyMcpServerGrantConfig(**_stdio_grant_kwargs(**{field: value}))
+
+
+def test_agy_mcp_grant_rejects_wildcard_mixed_with_exact_tools() -> None:
+    with pytest.raises(ValueError, match="wildcard tool grant cannot mix"):
+        AgyMcpServerGrantConfig(**_stdio_grant_kwargs(tools=["*", "probe.echo"]))
+
+
+def test_agy_mcp_grant_rejects_method_wildcard() -> None:
+    with pytest.raises(ValueError, match="methods must be exact"):
+        AgyMcpServerGrantConfig(**_stdio_grant_kwargs(methods=["*"]))
+
+
+@pytest.mark.parametrize("key", ["HARNESS_URL", "HARNESS_API_KEY"])
+def test_agy_mcp_grant_rejects_harness_keys_in_env_allowlist(key: str) -> None:
+    with pytest.raises(ValueError, match="harness env keys"):
+        AgyMcpServerGrantConfig(**_stdio_grant_kwargs(env_allowlist=[key]))
+
+
+@pytest.mark.parametrize("key", ["1BAD", "BAD-KEY", ""])
+def test_agy_mcp_grant_rejects_non_shell_env_key_names(key: str) -> None:
+    with pytest.raises(ValueError, match="shell-style identifiers"):
+        AgyMcpServerGrantConfig(**_stdio_grant_kwargs(env_allowlist=[key]))
+
+
+@pytest.mark.parametrize("timeout", [0.0, -1.0, float("inf"), float("nan")])
+def test_agy_mcp_timeouts_must_be_positive_finite(timeout: float) -> None:
+    with pytest.raises(ValueError, match="positive finite"):
+        AgyMcpServerGrantConfig(**_stdio_grant_kwargs(request_timeout_s=timeout))
+    with pytest.raises(ValueError, match="positive finite"):
+        AgyMcpServerGrantConfig(**_stdio_grant_kwargs(tool_timeouts={"probe.echo": timeout}))
+    with pytest.raises(ValueError, match="positive finite"):
+        AgyMcpPolicyConfig(default_request_timeout_s=timeout)
+
+
+@pytest.mark.parametrize("field", ["name", "purpose"])
+def test_agy_mcp_grant_requires_nonempty_name_and_purpose(field: str) -> None:
+    with pytest.raises(ValueError, match="name and purpose must be nonempty"):
+        AgyMcpServerGrantConfig(**_stdio_grant_kwargs(**{field: "  "}))
+
+
+def test_agy_mcp_stdio_grant_requires_unsandboxed_child_acceptance() -> None:
+    values = _stdio_grant_kwargs()
+    values.pop("accept_unsandboxed_child")
+    with pytest.raises(ValueError, match="accept_unsandboxed_child"):
+        AgyMcpServerGrantConfig(**values)
+
+
+def test_agy_mcp_http_grant_requires_unfiltered_acceptance() -> None:
+    with pytest.raises(ValueError, match="allow_unfiltered_http"):
+        AgyMcpServerGrantConfig(name="remote", purpose="test", transport="http")
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"allow_unfiltered_http": True},
+        {"allow_remote_http": True},
+    ],
+)
+def test_agy_mcp_stdio_grant_rejects_http_only_flags(overrides: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="HTTP-only"):
+        AgyMcpServerGrantConfig(**_stdio_grant_kwargs(**overrides))
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"accept_unsandboxed_child": True},
+        {"command_pin": "/bin/fixture"},
+        {"args_pin": ["--fixture"]},
+        {"cwd_pin": "/tmp"},
+    ],
+)
+def test_agy_mcp_http_grant_rejects_stdio_only_launch_decisions(
+    overrides: dict[str, Any],
+) -> None:
+    values: dict[str, Any] = {
+        "name": "remote",
+        "purpose": "test",
+        "transport": "http",
+        "allow_unfiltered_http": True,
+    }
+    values.update(overrides)
+    with pytest.raises(ValueError, match="stdio|unsandboxed"):
+        AgyMcpServerGrantConfig(**values)
+
+
+def test_agy_mcp_args_pin_may_contain_duplicate_argv_entries() -> None:
+    grant = AgyMcpServerGrantConfig(**_stdio_grant_kwargs(args_pin=["--repeat", "--repeat"]))
+    assert grant.args_pin == ["--repeat", "--repeat"]
+
+
+def test_agy_mcp_policy_models_forbid_extra_fields() -> None:
+    with pytest.raises(ValueError, match="extra_forbidden|Extra inputs are not permitted"):
+        AgyMcpServerGrantConfig(**_stdio_grant_kwargs(unknown=True))
+    with pytest.raises(ValueError, match="extra_forbidden|Extra inputs are not permitted"):
+        AgyMcpPolicyConfig(grants=[], unknown=True)

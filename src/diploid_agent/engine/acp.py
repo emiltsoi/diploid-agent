@@ -83,6 +83,7 @@ class AcpEngine(AgentEngine):
                 containment=config.substrate.containment,
                 writable_roots=config.substrate.writable_roots,
                 auth_method=config.substrate.auth_method,
+                mcp_policy=config.substrate.mcp_policy,
             )
             if config.substrate.kind == "agy"
             else default_substrate_profile()
@@ -261,6 +262,13 @@ class AcpEngine(AgentEngine):
     def transport_started(self) -> bool:
         """Return True once the ACP transport has initialized a session."""
         return self._client.transport_started()
+
+    def update_mcp_policy(self, policy: Any) -> None:
+        """Synchronously update substrate MCP containment policy when supported."""
+        update = getattr(self.substrate, "update_mcp_policy", None)
+        if update is None:
+            raise RuntimeError("MCP containment policy updates are not supported by this substrate")
+        update(policy)
 
     def session_alive(self, session_id: str) -> bool:
         return self._client.session_alive(session_id)

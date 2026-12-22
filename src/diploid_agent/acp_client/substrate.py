@@ -14,13 +14,19 @@ import logging
 import os
 import re
 import subprocess
+import threading
 import tomllib
 from pathlib import Path
 from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
 
 from diploid_agent._compat import subprocess_hidden_kwargs
-from diploid_agent.acp_client.mcp_bridge import McpHttpBridgeManager, stdio_spec_from_server
+from diploid_agent.acp_client.mcp_bridge import (
+    BridgeServerPolicy,
+    McpHttpBridgeManager,
+    _env_list_to_map,
+    stdio_spec_from_server,
+)
 from diploid_agent.acp_client.substrate_home import (
     AgyStateLayout,
     AgyWritableRoot,
@@ -34,6 +40,7 @@ from diploid_agent.acp_client.utils import (
     _normalize_model,
     _resolve_agent_bin,
 )
+from diploid_agent.config import AgyMcpPolicyConfig, AgyMcpServerGrantConfig
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +86,11 @@ class ConfigFileMcpDelivery:
     def resume_payload(self, servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return []
 
+    def update_policy(self, policy: Any) -> None:
+        raise RuntimeError(
+            "MCP containment policy updates are supported only for the agy substrate"
+        )
+
 
 _HTTP_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 
@@ -89,17 +101,72 @@ class AgyHttpMcpDelivery:
     B2 evidence showed that inline stdio definitions are accepted but not
     started, while explicit HTTP MCP servers are initialized and callable.  This
     delivery therefore sends only HTTP entries on the wire.  Existing stdio
-    definitions are hosted by the harness through a loopback bridge; direct
-    remote/plaintext HTTP endpoints are rejected unless they are loopback.
+    definitions are hosted by the harness through a loopback bridge.  Every
+    enabled entry requires an exact agy MCP policy grant; the empty default
+    policy admits an empty server list and denies every server.
     """
 
     restart_on_drift = False
 
-    def __init__(self, home_preparer: Any | None = None, bridge_manager: Any | None = None) -> None:
+    def __init__(
+        self,
+        home_preparer: Any | None = None,
+        bridge_manager: Any | None = None,
+        *,
+        mcp_policy: AgyMcpPolicyConfig | dict[str, Any] | None = None,
+    ) -> None:
         self._home_preparer = home_preparer
         self._bridge_manager = bridge_manager or McpHttpBridgeManager()
+        self._policy_lock = threading.RLock()
+        self._policy = self._coerce_policy(mcp_policy)
+
+    @staticmethod
+    def _coerce_policy(
+        policy: AgyMcpPolicyConfig | dict[str, Any] | None,
+    ) -> AgyMcpPolicyConfig:
+        if policy is None:
+            return AgyMcpPolicyConfig()
+        if isinstance(policy, AgyMcpPolicyConfig):
+            return policy.model_copy(deep=True)
+        if isinstance(policy, dict):
+            return AgyMcpPolicyConfig.model_validate(policy)
+        raise TypeError("agy MCP policy must be an AgyMcpPolicyConfig")
+
+    def _policy_snapshot(self) -> AgyMcpPolicyConfig:
+        with self._policy_lock:
+            return self._policy.model_copy(deep=True)
+
+    @property
+    def policy(self) -> AgyMcpPolicyConfig:
+        """Return a defensive copy of the active agy MCP policy."""
+        return self._policy_snapshot()
+
+    @staticmethod
+    def _grant_for(
+        policy: AgyMcpPolicyConfig, name: str, transport: str
+    ) -> AgyMcpServerGrantConfig | None:
+        for grant in policy.grants:
+            if grant.name == name and grant.transport == transport:
+                return grant
+        return None
+
+    @staticmethod
+    def _runtime_policy(
+        policy: AgyMcpPolicyConfig, grant: AgyMcpServerGrantConfig
+    ) -> BridgeServerPolicy:
+        return BridgeServerPolicy.exact(
+            methods=grant.methods,
+            tools=grant.tools,
+            request_timeout_s=(
+                grant.request_timeout_s
+                if grant.request_timeout_s is not None
+                else policy.default_request_timeout_s
+            ),
+            tool_timeouts=grant.tool_timeouts,
+        )
 
     def normalize(self, sandbox: Any, servers: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+        policy = self._policy_snapshot()
         out: list[dict[str, Any]] = []
         names: set[str] = set()
         for server in sandbox.normalize_mcp_servers(servers):
@@ -113,34 +180,56 @@ class AgyHttpMcpDelivery:
             if name in names:
                 raise RuntimeError("duplicate agy MCP server names are not supported")
             names.add(name)
-            if server.get("type") == "http" and isinstance(server.get("_diploid_bridge"), dict):
-                # Normalization must be idempotent: transport state stores the
-                # internal bridged shape, while future ensure/resume paths pass
-                # that state back through normalize. Reconstruct rather than
-                # trusting the old URL because the bridge listener may have a
-                # new ephemeral port after close/restart.
-                spec = dict(server["_diploid_bridge"])
-                spec["name"] = name
-                out.append(self._normalize_bridged_stdio(spec))
-                continue
-            kind = server.get("type") or "stdio"
-            if kind == "http":
-                out.append(self._normalize_direct_http(server))
-            elif kind == "stdio":
-                out.append(self._normalize_bridged_stdio(server))
-            else:
+
+            bridged = isinstance(server.get("_diploid_bridge"), dict)
+            kind = "stdio" if bridged else str(server.get("type") or "stdio")
+            if kind not in {"stdio", "http"}:
                 raise RuntimeError("agy MCP delivery supports only HTTP MCP or bridged stdio MCP")
+            grant = self._grant_for(policy, name, kind)
+            if grant is None:
+                self._bridge_manager.revoke_child(name)
+                raise RuntimeError(
+                    "agy MCP server is not granted by active policy for its transport"
+                )
+            try:
+                if kind == "http":
+                    out.append(self._normalize_direct_http(server, grant))
+                else:
+                    source = dict(server["_diploid_bridge"]) if bridged else dict(server)
+                    source["name"] = name
+                    out.append(self._normalize_bridged_stdio(source, grant))
+            except Exception:
+                # Admission is fail-closed for live state as well as future
+                # wire state: a rejected same-named entry must not leave an
+                # older bridged child reachable behind the listener.
+                self._bridge_manager.revoke_child(name)
+                raise
         return out
 
-    def _normalize_direct_http(self, server: dict[str, Any]) -> dict[str, Any]:
+    def _normalize_direct_http(
+        self, server: dict[str, Any], grant: AgyMcpServerGrantConfig
+    ) -> dict[str, Any]:
         allowed = {"type", "name", "url", "headers", "disabled"}
         unknown = sorted(set(server) - allowed)
         if unknown:
             raise RuntimeError("agy HTTP MCP server contains unsupported fields")
         if server.get("type") != "http":
             raise RuntimeError("agy HTTP MCP servers require explicit type='http'")
+        if not grant.allow_unfiltered_http:
+            raise RuntimeError("agy direct HTTP MCP requires allow_unfiltered_http")
         url = str(server.get("url", ""))
         self._validate_http_url(url)
+        parts = urlsplit(url)
+        if (
+            parts.hostname
+            and not self._is_loopback_hostname(parts.hostname)
+            and not grant.allow_remote_http
+        ):
+            raise RuntimeError("agy remote HTTP MCP requires allow_remote_http")
+        # A same-named stdio bridge cannot coexist with a direct transport
+        # admission. Removing it here keeps transport replacement fail-closed
+        # even before the next bridge reconcile pass.
+        self._bridge_manager.revoke_child(str(server["name"]))
         return {
             "type": "http",
             "name": str(server["name"]),
@@ -148,18 +237,53 @@ class AgyHttpMcpDelivery:
             "headers": self._normalize_headers(server.get("headers")),
         }
 
-    def _normalize_bridged_stdio(self, server: dict[str, Any]) -> dict[str, Any]:
-        allowed = {"type", "name", "command", "args", "env", "cwd", "disabled"}
-        unknown = sorted(set(server) - allowed)
-        if unknown:
-            raise RuntimeError("agy bridged stdio MCP server contains unsupported fields")
+    @staticmethod
+    def _validate_stdio_shape(server: dict[str, Any]) -> None:
         if not str(server.get("command", "")):
             raise RuntimeError("agy bridged stdio MCP server requires a command")
         args = server.get("args", [])
         if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
             raise RuntimeError("agy bridged stdio MCP args must be a list of strings")
+
+    @staticmethod
+    def _validate_stdio_pins(server: dict[str, Any], grant: AgyMcpServerGrantConfig) -> None:
+        if grant.command_pin is not None and str(server.get("command", "")) != grant.command_pin:
+            raise RuntimeError("agy MCP stdio command does not match the grant launch pin")
+        if grant.args_pin is not None and list(server.get("args", [])) != grant.args_pin:
+            raise RuntimeError("agy MCP stdio args do not match the grant launch pin")
+        cwd = server.get("cwd")
+        actual_cwd = str(cwd) if cwd else None
+        if grant.cwd_pin is not None and actual_cwd != grant.cwd_pin:
+            raise RuntimeError("agy MCP stdio cwd does not match the grant launch pin")
+
+    @staticmethod
+    def _sanitize_stdio_env(env: Any, grant: AgyMcpServerGrantConfig) -> dict[str, str]:
+        raw = _env_list_to_map(env)
+        sanitized = {key: raw[key] for key in grant.env_allowlist if key in raw}
+        if grant.allow_harness_url and "HARNESS_URL" in raw:
+            sanitized["HARNESS_URL"] = raw["HARNESS_URL"]
+        if grant.allow_harness_api_key and "HARNESS_API_KEY" in raw:
+            sanitized["HARNESS_API_KEY"] = raw["HARNESS_API_KEY"]
+        return sanitized
+
+    def _stdio_spec_from_server(
+        self, server: dict[str, Any], grant: AgyMcpServerGrantConfig
+    ) -> dict[str, Any]:
+        self._validate_stdio_shape(server)
+        self._validate_stdio_pins(server, grant)
+        spec_source = dict(server)
+        spec_source["env"] = self._sanitize_stdio_env(server.get("env"), grant)
+        return stdio_spec_from_server(spec_source)
+
+    def _normalize_bridged_stdio(
+        self, server: dict[str, Any], grant: AgyMcpServerGrantConfig
+    ) -> dict[str, Any]:
+        allowed = {"type", "name", "command", "args", "env", "cwd", "disabled"}
+        unknown = sorted(set(server) - allowed)
+        if unknown:
+            raise RuntimeError("agy bridged stdio MCP server contains unsupported fields")
         name = str(server["name"])
-        spec = stdio_spec_from_server(server)
+        spec = self._stdio_spec_from_server(server, grant)
         return {
             "type": "http",
             "name": name,
@@ -233,25 +357,49 @@ class AgyHttpMcpDelivery:
             self._reconcile_bridges(servers)
 
     def _reconcile_bridges(self, servers: list[dict[str, Any]]) -> None:
-        specs = {
-            str(server["name"]): dict(server["_diploid_bridge"])
-            for server in servers
-            if isinstance(server, dict) and isinstance(server.get("_diploid_bridge"), dict)
-        }
-        self._bridge_manager.reconcile(specs)
+        # Policy snapshots and bridge reconciliation use the same serialization
+        # domain as explicit policy replacement. This avoids a stale snapshot
+        # re-applying an older bridge policy after a newer update has already
+        # been reconciled.
+        with self._policy_lock:
+            policy = self._policy_snapshot()
+            specs: dict[str, dict[str, Any]] = {}
+            policies: dict[str, BridgeServerPolicy] = {}
+            for server in servers:
+                if not isinstance(server, dict) or not isinstance(
+                    server.get("_diploid_bridge"), dict
+                ):
+                    continue
+                name = str(server.get("name", ""))
+                grant = self._grant_for(policy, name, "stdio")
+                if grant is None:
+                    continue
+                try:
+                    spec = self._stdio_spec_from_server(dict(server["_diploid_bridge"]), grant)
+                except RuntimeError:
+                    continue
+                specs[name] = spec
+                policies[name] = self._runtime_policy(policy, grant)
+            self._bridge_manager.reconcile(specs, policies)
 
-    @staticmethod
-    def _public_entries(servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _public_entries(self, servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        policy = self._policy_snapshot()
         payload: list[dict[str, Any]] = []
         for server in servers:
             if server.get("disabled"):
                 continue
             if server.get("type") != "http" or not server.get("url"):
                 raise RuntimeError("agy MCP wire payload may contain only normalized HTTP entries")
+            name = str(server["name"])
+            expected_transport = (
+                "stdio" if isinstance(server.get("_diploid_bridge"), dict) else "http"
+            )
+            if self._grant_for(policy, name, expected_transport) is None:
+                raise RuntimeError("agy MCP wire payload entry is not granted by active policy")
             payload.append(
                 {
                     "type": "http",
-                    "name": str(server["name"]),
+                    "name": name,
                     "url": str(server["url"]),
                     "headers": [dict(h) for h in server.get("headers", [])],
                 }
@@ -263,6 +411,39 @@ class AgyHttpMcpDelivery:
 
     def resume_payload(self, servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return self._public_entries(servers)
+
+    def update_policy(self, policy: AgyMcpPolicyConfig | dict[str, Any] | None) -> None:
+        """Replace policy and synchronously re-evaluate live bridged children.
+
+        Method/tool/timeout-only changes update the bridge policy map without
+        restarting unchanged children. Re-sanitized environment or launch-spec
+        changes still restart through the bridge's spec-key mechanism. Direct
+        HTTP entries are outside this boundary: once exposed to agy they cannot
+        be actively revoked by the bridge, so this method deliberately does not
+        pretend to retract them.
+        """
+        new_policy = self._coerce_policy(policy)
+        # Hold the policy lock across both the swap and the bridge reconcile.
+        # Otherwise two concurrent replacements can interleave as policy A/B
+        # but bridge-map B/A, leaving the live bridge policy behind the active
+        # delivery policy. This serializes policy application; it does not make
+        # independently issued MCP requests atomic with the replacement.
+        with self._policy_lock:
+            self._policy = new_policy
+            active_policy = new_policy.model_copy(deep=True)
+            specs: dict[str, dict[str, Any]] = {}
+            policies: dict[str, BridgeServerPolicy] = {}
+            for name, current_spec in self._bridge_manager.child_specs().items():
+                grant = self._grant_for(active_policy, name, "stdio")
+                if grant is None:
+                    continue
+                try:
+                    spec = self._stdio_spec_from_server(current_spec, grant)
+                except RuntimeError:
+                    continue
+                specs[name] = spec
+                policies[name] = self._runtime_policy(active_policy, grant)
+            self._bridge_manager.reconcile(specs, policies)
 
     def close(self) -> None:
         self._bridge_manager.stop_all()
@@ -342,6 +523,11 @@ class DevinSubstrateProfile:
 
     def __init__(self) -> None:
         self.mcp_delivery = ConfigFileMcpDelivery()
+
+    def update_mcp_policy(self, policy: Any) -> None:
+        raise RuntimeError(
+            "MCP containment policy updates are supported only for the agy substrate"
+        )
 
     def resolve_agent_bin(self, agent_bin: str | Path) -> Path:
         return _resolve_agent_bin(agent_bin)
@@ -468,6 +654,7 @@ class AgySubstrateProfile:
         containment: Literal["sandbox-exec", "none"] = "sandbox-exec",
         writable_roots: list[AgyWritableRoot] | tuple[AgyWritableRoot, ...] | None = None,
         auth_method: str | None = None,
+        mcp_policy: AgyMcpPolicyConfig | dict[str, Any] | None = None,
     ) -> None:
         if state_layout is None:
             raise ValueError("agy state_layout is required; there is no implicit default")
@@ -491,11 +678,18 @@ class AgySubstrateProfile:
             containment=containment,
             writable_roots=writable_roots,
         )
-        self.mcp_delivery = AgyHttpMcpDelivery(self.prepare_substrate_home)
+        self.mcp_delivery = AgyHttpMcpDelivery(
+            self.prepare_substrate_home,
+            mcp_policy=mcp_policy,
+        )
 
     def prepare_substrate_home(self, sandbox: Any) -> None:
         """Prepare the explicitly configured durable agy seat layout."""
         sandbox.use_substrate_home(self.substrate_home)
+
+    def update_mcp_policy(self, policy: AgyMcpPolicyConfig | dict[str, Any] | None) -> None:
+        """Synchronously apply a replacement agy MCP containment policy."""
+        self.mcp_delivery.update_policy(policy)
 
     def home_environment(self) -> dict[str, str]:
         """Return the exact child environment allowlist for the selected layout."""

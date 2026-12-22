@@ -205,6 +205,7 @@ class AcpTransport:
 
         while True:
             transport_ready = False
+            inline_mcp_replaced = False
             with self._state._lock:
                 if self._is_transport_healthy():
                     if client._sandbox.mcp_servers_key(target) == client._sandbox.mcp_servers_key(
@@ -217,7 +218,11 @@ class AcpTransport:
                     else:
                         # Inline session-delivered substrates can honor the new list on the
                         # next session/new or resume without killing the front transport.
+                        # Remember the replacement here, but perform the potentially
+                        # blocking substrate/bridge reconciliation only after releasing
+                        # the state lock below.
                         self._state._mcp_servers = target
+                        inline_mcp_replaced = True
                         transport_ready = True
                 else:
                     needs_restart = False
@@ -236,6 +241,18 @@ class AcpTransport:
                     client.substrate.mcp_delivery.prepare_transport(client._sandbox, target)
 
             if transport_ready:
+                if inline_mcp_replaced:
+                    # Deferred handoff for inline MCP drift: agy's bridge
+                    # reconciliation can stop/start child processes and may
+                    # block for bounded child-shutdown timeouts, so it must not
+                    # run inside the transport state lock. The outer lifecycle
+                    # lock serializes this handoff against other ensure/restart
+                    # callers, but it is not atomic with independently running
+                    # session operations.
+                    client.substrate.mcp_delivery.rewrite_before_session(
+                        client._sandbox,
+                        target,
+                    )
                 # The transport is fine but the control listener can die on its
                 # own (e.g. an accept() OSError); re-bind the stable path. A
                 # live foreign owner degrades the control channel but must not
