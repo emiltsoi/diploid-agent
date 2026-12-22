@@ -1,0 +1,456 @@
+"""Harness-owned OS containment rendering for agy-bridged stdio MCP children.
+
+This module implements the strict-v1 Seatbelt risk-reduction boundary approved
+for offline machinery. It deliberately fails closed when launch shape, path
+canonicalization, or network policy cannot be represented exactly. The profile
+is not a hard same-user security boundary: the macOS compatibility baseline
+retains Mach/XPC and metadata residuals documented in the design artifact.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import shutil
+import stat
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from diploid_agent.config import AgyMcpChildContainmentConfig
+
+PROFILE_BUILDER_VERSION = 1
+_SAFE_POSIX_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+_SAFE_SERVER_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _seatbelt_string(value: str) -> str:
+    return json.dumps(value)
+
+
+def _is_within(path: Path, ancestor: Path) -> bool:
+    try:
+        path.relative_to(ancestor)
+        return True
+    except ValueError:
+        return False
+
+
+def _operator_home() -> Path:
+    try:
+        import pwd
+
+        return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    except (ImportError, KeyError, OSError) as exc:
+        raise ValueError(
+            "agy MCP child containment requires passwd-resolved operator home"
+        ) from exc
+
+
+def default_child_containment_base() -> Path:
+    """Return the harness cache base for child containment state."""
+    override = os.environ.get("DIPLOID_AGY_MCP_CHILD_ROOT")
+    if override:
+        return Path(override).expanduser()
+    root = (
+        Path(os.environ["XDG_CACHE_HOME"]).expanduser()
+        if os.environ.get("XDG_CACHE_HOME")
+        else Path.home() / ".cache"
+    )
+    return root / "diploid-agent" / "agy-mcp-children"
+
+
+def _canonical_existing_dir(path: Path, label: str) -> Path:
+    raw = Path(path).expanduser()
+    if not raw.is_absolute():
+        raise ValueError(f"{label} must be an absolute path")
+    if raw.exists() and raw.is_symlink():
+        raise ValueError(f"{label} must not be a symlink")
+    resolved = raw.resolve()
+    if resolved == Path(resolved.anchor):
+        raise ValueError(f"{label} must not be a filesystem root")
+    return resolved
+
+
+def _canonical_declared_root(path: Path, label: str, operator_home: Path) -> Path:
+    resolved = _canonical_existing_dir(path, label)
+    if not resolved.exists() or not resolved.is_dir():
+        raise ValueError(f"{label} must be an existing directory")
+    if resolved == operator_home or resolved in operator_home.parents:
+        raise ValueError(f"{label} must not be the operator home or its ancestor")
+    if resolved == Path("/Users") or resolved == Path("/Users").parent:
+        raise ValueError(f"{label} is too broad for agy MCP child containment")
+    return resolved
+
+
+def _server_key(name: str) -> str:
+    digest = hashlib.sha256(name.encode()).hexdigest()[:12]
+    slug = _SAFE_SERVER_CHARS.sub("-", name).strip(".-_")[:32] or "server"
+    return f"{slug}-{digest}"
+
+
+def _parse_numeric_endpoint(value: str, label: str) -> str:
+    host, sep, port_text = value.rpartition(":")
+    if not sep or not host or not port_text:
+        raise ValueError(f"{label} must be exact numeric host:port entries")
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError as exc:
+        raise ValueError(f"{label} host must be numeric IP text") from exc
+    try:
+        port = int(port_text)
+    except ValueError as exc:
+        raise ValueError(f"{label} port must be numeric") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError(f"{label} port must be in 1..65535")
+    if not ip.is_loopback:
+        raise ValueError(
+            f"{label} non-loopback numeric endpoints are unsupported by strict-v1 "
+            "because this macOS sandbox-exec endpoint grammar admits only localhost or *"
+        )
+    return f"localhost:{port}"
+
+
+def _endpoint_from_url(url: str) -> str:
+    try:
+        parts = urlsplit(url)
+    except ValueError as exc:
+        raise ValueError("HARNESS_URL is invalid for agy MCP child containment") from exc
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        raise ValueError("HARNESS_URL must use http/https and a hostname")
+    if (
+        parts.username
+        or parts.password
+        or parts.query
+        or parts.fragment
+        or parts.path not in {"", "/"}
+    ):
+        raise ValueError(
+            "HARNESS_URL must be an origin without credentials, path, query, or fragment"
+        )
+    try:
+        ip = ipaddress.ip_address(parts.hostname)
+    except ValueError as exc:
+        raise ValueError("strict-v1 currently supports only numeric HARNESS_URL hosts") from exc
+    try:
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError as exc:
+        raise ValueError("HARNESS_URL port is invalid") from exc
+    if not ip.is_loopback:
+        raise ValueError(
+            "strict-v1 supports only loopback numeric HARNESS_URL hosts; this macOS "
+            "sandbox-exec endpoint grammar cannot express exact non-loopback numeric IPs"
+        )
+    return f"localhost:{port}"
+
+
+def _resolve_launch_command(command: str) -> tuple[Path, Path]:
+    if not command or "\x00" in command:
+        raise ValueError("contained agy MCP child command is invalid")
+    expanded = Path(command).expanduser() if os.sep in command else None
+    if expanded is not None:
+        launch = expanded
+    else:
+        resolved = shutil.which(command, path=_SAFE_POSIX_PATH)
+        if resolved is None:
+            raise ValueError("contained agy MCP child command is not on the controlled PATH")
+        launch = Path(resolved)
+    if not launch.is_absolute():
+        raise ValueError("contained agy MCP child command must resolve absolutely")
+    if not launch.exists() or not launch.is_file():
+        raise ValueError("contained agy MCP child command must be an existing file")
+    if not os.access(launch, os.X_OK):
+        raise ValueError("contained agy MCP child command must be executable")
+    try:
+        with launch.open("rb") as handle:
+            if handle.read(2) == b"#!":
+                raise ValueError("script/shebang launchers are unsupported by strict-v1")
+    except OSError as exc:
+        raise ValueError("contained agy MCP child command is not readable") from exc
+    return launch, launch.resolve()
+
+
+@dataclass(frozen=True)
+class RenderedChildContainment:
+    backend: str
+    command: str
+    env: dict[str, str]
+    spec_entry: dict[str, Any]
+
+
+class AgyMcpChildContainmentBuilder:
+    """Render strict-v1 child containment state under a harness-owned root."""
+
+    def __init__(
+        self, base_root: str | Path | None = None, seat_root: str | Path | None = None
+    ) -> None:
+        if seat_root is None:
+            raise ValueError("agy MCP child containment requires the canonical seat root")
+        self.operator_home = _operator_home()
+        self.seat_root = _canonical_existing_dir(Path(seat_root), "agy seat root")
+        base = (
+            Path(base_root).expanduser()
+            if base_root is not None
+            else default_child_containment_base()
+        )
+        if not base.is_absolute():
+            raise ValueError("agy MCP child containment base must be absolute")
+        if base.exists() and base.is_symlink():
+            raise ValueError("agy MCP child containment base must not be a symlink")
+        resolved_base = base.resolve()
+        if _is_within(resolved_base, self.seat_root) or _is_within(self.seat_root, resolved_base):
+            raise ValueError(
+                "agy MCP child containment state must be disjoint from the agy seat root"
+            )
+        self.base_root = resolved_base
+
+    def _runtime_root(self, server_name: str) -> Path:
+        seat_key = hashlib.sha256(str(self.seat_root).encode()).hexdigest()[:16]
+        return self.base_root / seat_key / _server_key(server_name)
+
+    @staticmethod
+    def _ensure_dir(path: Path) -> None:
+        existed = path.exists()
+        if existed and (path.is_symlink() or not path.is_dir()):
+            raise ValueError(f"agy MCP child containment path is not a real directory: {path}")
+        if not existed:
+            path.mkdir(parents=True, mode=0o700)
+        mode = stat.S_IMODE(path.stat().st_mode)
+        if mode != 0o700:
+            if existed:
+                raise ValueError(f"agy MCP child containment directory {path} must have mode 0700")
+            os.chmod(path, 0o700)
+
+    @staticmethod
+    def _atomic_write_profile(path: Path, text: str) -> None:
+        if path.exists() and path.is_symlink():
+            raise ValueError("agy MCP child containment profile must not be a symlink")
+        fd, tmp_name = tempfile.mkstemp(prefix=".profile.", dir=path.parent)
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w") as handle:
+                handle.write(text)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        finally:
+            try:
+                tmp.unlink()
+            except FileNotFoundError:
+                pass
+        mode = stat.S_IMODE(path.stat().st_mode)
+        if mode != 0o600:
+            raise ValueError("agy MCP child containment profile must have mode 0600")
+
+    def cleanup_server(self, server_name: str) -> bool:
+        """Remove exactly one harness-generated server runtime, if present.
+
+        The path is derived from the canonical seat key and safe server key; no
+        operator-declared read/write root is ever targeted here. Symlink or
+        non-directory substitution fails closed rather than being followed.
+        """
+        runtime = self._runtime_root(server_name)
+        if not runtime.exists():
+            return False
+        if runtime.is_symlink() or not runtime.is_dir():
+            raise ValueError("refusing to clean substituted agy MCP child runtime")
+        expected_parent = self.base_root / runtime.parent.name
+        if runtime.parent != expected_parent or runtime.name != _server_key(server_name):
+            raise ValueError("refusing to clean unexpected agy MCP child runtime path")
+        shutil.rmtree(runtime)
+        return True
+
+    def prune_inactive_servers(self, active_server_names: set[str]) -> None:
+        """Remove harness-generated runtimes for servers no longer desired."""
+        seat_dir = self.base_root / hashlib.sha256(str(self.seat_root).encode()).hexdigest()[:16]
+        if not seat_dir.exists():
+            return
+        if seat_dir.is_symlink() or not seat_dir.is_dir():
+            raise ValueError("agy MCP child containment seat state is invalid")
+        active_keys = {_server_key(name) for name in active_server_names}
+        for child in seat_dir.iterdir():
+            if child.name not in active_keys:
+                if child.is_symlink() or not child.is_dir():
+                    raise ValueError("refusing to prune substituted agy MCP child runtime")
+                shutil.rmtree(child)
+
+    def render(
+        self,
+        *,
+        server_name: str,
+        command: str,
+        args: list[str],
+        env: dict[str, str],
+        config: AgyMcpChildContainmentConfig,
+    ) -> RenderedChildContainment:
+        if config.backend != "seatbelt":
+            return RenderedChildContainment(
+                backend="none", command=command, env=dict(env), spec_entry={"backend": "none"}
+            )
+        if sys.platform != "darwin":
+            raise ValueError("seatbelt agy MCP child containment is macOS-only")
+        if not Path("/usr/bin/sandbox-exec").exists():
+            raise ValueError("seatbelt agy MCP child containment requires /usr/bin/sandbox-exec")
+        if config.profile != "strict-v1":
+            raise ValueError("unsupported agy MCP child containment profile")
+
+        for key in ("HOME", "TMPDIR", "TMP", "TEMP"):
+            if key in env:
+                raise ValueError(f"contained agy MCP child env may not override {key}")
+        harness_env_present = "HARNESS_URL" in env or "HARNESS_API_KEY" in env
+        if harness_env_present and config.network != "harness":
+            raise ValueError("HARNESS_URL/HARNESS_API_KEY require child network=harness")
+        if config.network == "harness" and "HARNESS_URL" not in env:
+            raise ValueError("child network=harness requires sanitized HARNESS_URL")
+        if config.network != "endpoints" and config.endpoints:
+            raise ValueError("child containment endpoints require network=endpoints")
+
+        endpoints: list[str] = []
+        if config.network == "harness":
+            endpoints = [_endpoint_from_url(env["HARNESS_URL"])]
+        elif config.network == "endpoints":
+            endpoints = [
+                _parse_numeric_endpoint(value, "child containment endpoints")
+                for value in config.endpoints
+            ]
+        elif config.network == "https-outbound":
+            endpoints = ["*:443"]
+
+        launch_path, launch_realpath = _resolve_launch_command(command)
+        runtime_roots: set[Path] = set()
+        runtime_literals: set[Path] = set()
+        if config.python_runtime:
+            harness_real = Path(sys.executable).expanduser().resolve()
+            if launch_realpath != harness_real:
+                raise ValueError(
+                    "python_runtime child containment requires the pinned harness Python runtime"
+                )
+            runtime_roots.add(Path(sys.base_prefix).resolve())
+            runtime_roots.add(Path(sys.prefix).resolve())
+            import diploid_agent
+
+            runtime_roots.add(Path(diploid_agent.__file__).resolve().parent.parent)
+        for arg in args:
+            candidate = Path(arg).expanduser()
+            if candidate.is_absolute() and candidate.exists() and candidate.is_file():
+                runtime_literals.add(candidate.resolve())
+
+        read_roots = [
+            _canonical_declared_root(path, "child containment read_roots", self.operator_home)
+            for path in config.read_roots
+        ]
+        write_roots = [
+            _canonical_declared_root(path, "child containment write_roots", self.operator_home)
+            for path in config.write_roots
+        ]
+        additional_executables: list[tuple[Path, Path]] = [
+            _resolve_launch_command(str(path)) for path in config.additional_executables
+        ]
+
+        runtime = self._runtime_root(server_name)
+        home = runtime / "home"
+        tmp = runtime / "tmp"
+        for path in (self.base_root, self.base_root / runtime.parent.name, runtime, home, tmp):
+            self._ensure_dir(path)
+        profile_path = runtime / "profile.sb"
+
+        executable_literals = {launch_path.resolve(), launch_realpath}
+        executable_literals.update(path for pair in additional_executables for path in pair)
+        runtime_rules = sorted({str(path) for path in runtime_roots})
+        read_rules = sorted({str(path) for path in read_roots})
+        write_rules = sorted({str(path) for path in [home, tmp, *write_roots]})
+        literal_rules = sorted({str(path) for path in runtime_literals})
+        executable_rules = sorted({str(path) for path in executable_literals})
+
+        lines = [
+            "(version 1)",
+            "(deny default)",
+            '(import "bsd.sb")',
+            "",
+            "(deny file-read*",
+            f"  (subpath {_seatbelt_string(str(self.operator_home))}))",
+        ]
+        if runtime_rules or read_rules:
+            lines.append("(allow file-read* file-test-existence file-map-executable")
+            lines.extend(
+                f"  (subpath {_seatbelt_string(path)})" for path in [*runtime_rules, *read_rules]
+            )
+            lines.append(")")
+        if literal_rules:
+            lines.append("(allow file-read* file-test-existence")
+            lines.extend(f"  (literal {_seatbelt_string(path)})" for path in literal_rules)
+            lines.append(")")
+        lines.append("(allow file-read* file-test-existence file-write*")
+        lines.extend(f"  (subpath {_seatbelt_string(path)})" for path in write_rules)
+        lines.append(")")
+        lines.append('(allow file-write* (literal "/dev/null"))')
+        lines.append("(allow process-exec")
+        lines.extend(f"  (literal {_seatbelt_string(path)})" for path in executable_rules)
+        lines.append(")")
+        if additional_executables:
+            lines.append("(allow process-fork)")
+        if endpoints:
+            lines.append("(allow network-outbound")
+            lines.extend(
+                f"  (remote tcp {_seatbelt_string(endpoint)})"
+                for endpoint in sorted(set(endpoints))
+            )
+            lines.append(")")
+        profile_text = "\n".join(lines) + "\n"
+        self._atomic_write_profile(profile_path, profile_text)
+        digest = hashlib.sha256(
+            json.dumps(
+                {
+                    "builder_version": PROFILE_BUILDER_VERSION,
+                    "profile": profile_text,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()
+
+        child_env = dict(env)
+        child_env["HOME"] = str(home)
+        child_env["TMPDIR"] = str(tmp)
+        child_env["PATH"] = env.get("PATH", _SAFE_POSIX_PATH)
+        child_env.pop("TMP", None)
+        child_env.pop("TEMP", None)
+        entry = {
+            "backend": "seatbelt",
+            "profile": "strict-v1",
+            "builder_version": PROFILE_BUILDER_VERSION,
+            "profile_path": str(profile_path),
+            "profile_sha256": digest,
+            "network": config.network,
+            "home": str(home),
+            "tmp": str(tmp),
+            "read_root_count": len(read_roots),
+            "write_root_count": len(write_roots),
+            "additional_executable_count": len(additional_executables),
+        }
+        return RenderedChildContainment(
+            backend="seatbelt", command=command, env=child_env, spec_entry=entry
+        )
+
+
+def wrap_contained_argv(command: str, args: list[str], containment: dict[str, Any]) -> list[str]:
+    """Return launch argv for a child spec containment entry."""
+    if containment.get("backend") != "seatbelt":
+        return [command, *args]
+    profile = str(containment.get("profile_path") or "")
+    if not profile:
+        raise RuntimeError("seatbelt-contained stdio MCP child is missing profile_path")
+    path = Path(profile)
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError("seatbelt containment profile is missing or invalid")
+    mode = stat.S_IMODE(path.stat().st_mode)
+    if mode != 0o600:
+        raise RuntimeError("seatbelt containment profile must have mode 0600")
+    return ["/usr/bin/sandbox-exec", "-f", profile, command, *args]

@@ -265,6 +265,7 @@ def test_agy_inline_mcp_drift_reconciles_removed_bridge_before_returning(
                 name="fixture",
                 purpose="inline drift regression fixture",
                 accept_unsandboxed_child=True,
+                child_containment={"backend": "none"},
                 tools=["probe.echo"],
             )
         ]
@@ -874,6 +875,7 @@ def test_acp_engine_wires_agy_mcp_policy_and_update_wrapper(tmp_path: Path) -> N
                 name="fixture",
                 purpose="engine wiring fixture",
                 accept_unsandboxed_child=True,
+                child_containment={"backend": "none"},
                 tools=["probe.echo"],
             )
         ]

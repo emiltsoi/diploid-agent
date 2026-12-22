@@ -280,6 +280,7 @@ def _stdio_grant_kwargs(**overrides: Any) -> dict[str, Any]:
         "name": "fixture",
         "purpose": "offline containment test",
         "accept_unsandboxed_child": True,
+        "child_containment": {"backend": "none"},
     }
     values.update(overrides)
     return values
@@ -382,11 +383,38 @@ def test_agy_mcp_grant_requires_nonempty_name_and_purpose(field: str) -> None:
         AgyMcpServerGrantConfig(**_stdio_grant_kwargs(**{field: "  "}))
 
 
-def test_agy_mcp_stdio_grant_requires_unsandboxed_child_acceptance() -> None:
+def test_agy_mcp_stdio_grant_defaults_to_seatbelt_containment() -> None:
+    grant = AgyMcpServerGrantConfig(name="fixture", purpose="offline containment test")
+    assert grant.accept_unsandboxed_child is False
+    assert grant.child_containment.backend == "seatbelt"
+    assert grant.child_containment.profile == "strict-v1"
+    assert grant.child_containment.network == "none"
+
+
+def test_agy_mcp_stdio_grant_legacy_bare_unsandboxed_acceptance_hard_errors() -> None:
     values = _stdio_grant_kwargs()
-    values.pop("accept_unsandboxed_child")
-    with pytest.raises(ValueError, match="accept_unsandboxed_child"):
+    values.pop("child_containment")
+    with pytest.raises(ValueError, match="bare accept_unsandboxed_child"):
         AgyMcpServerGrantConfig(**values)
+
+
+def test_agy_mcp_stdio_grant_backend_none_requires_explicit_unsandboxed_acceptance() -> None:
+    with pytest.raises(ValueError, match="requires accept_unsandboxed_child=true"):
+        AgyMcpServerGrantConfig(
+            name="fixture",
+            purpose="offline containment test",
+            child_containment={"backend": "none"},
+        )
+
+
+def test_agy_mcp_stdio_grant_seatbelt_rejects_unsandboxed_acceptance() -> None:
+    with pytest.raises(ValueError, match="cannot also accept an unsandboxed child"):
+        AgyMcpServerGrantConfig(
+            name="fixture",
+            purpose="offline containment test",
+            accept_unsandboxed_child=True,
+            child_containment={"backend": "seatbelt"},
+        )
 
 
 def test_agy_mcp_http_grant_requires_unfiltered_acceptance() -> None:

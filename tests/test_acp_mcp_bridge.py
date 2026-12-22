@@ -41,6 +41,7 @@ def _stdio_grant(name: str = "fixture", **overrides: Any) -> AgyMcpServerGrantCo
         "name": name,
         "purpose": "offline containment fixture",
         "accept_unsandboxed_child": True,
+        "child_containment": {"backend": "none"},
         "methods": ["tools/list", "tools/call"],
         "tools": ["probe.echo"],
     }

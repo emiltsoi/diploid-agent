@@ -34,6 +34,49 @@ def _positive_finite_timeout(value: float, field_name: str) -> float:
     return value
 
 
+class AgyMcpChildContainmentConfig(BaseModel):
+    """Per-grant OS containment policy for one bridged stdio MCP child.
+
+    ``backend='seatbelt'`` is the contained default. ``backend='none'`` is an
+    exact operator escape hatch and is valid only together with the grant-level
+    ``accept_unsandboxed_child=true`` acknowledgement. Network/filesystem
+    fields are exact additive classes; they never imply method, tool, memory,
+    mesh, or other capability permission.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    backend: Literal["seatbelt", "none"] = "seatbelt"
+    profile: Literal["strict-v1"] = "strict-v1"
+    network: Literal["none", "harness", "endpoints", "https-outbound"] = "none"
+    endpoints: list[str] = Field(default_factory=list)
+    read_roots: list[Path] = Field(default_factory=list)
+    write_roots: list[Path] = Field(default_factory=list)
+    python_runtime: bool = False
+    additional_executables: list[Path] = Field(default_factory=list)
+
+    @field_validator("endpoints")
+    @classmethod
+    def _validate_endpoints(cls, v: list[str]) -> list[str]:
+        if len(set(v)) != len(v):
+            raise ValueError("agy MCP child containment endpoints must not contain duplicates")
+        for endpoint in v:
+            if not endpoint.strip() or any(ch.isspace() for ch in endpoint):
+                raise ValueError("agy MCP child containment endpoints must be exact host:port text")
+        return v
+
+    @field_validator("read_roots", "write_roots", "additional_executables")
+    @classmethod
+    def _validate_path_lists(cls, v: list[Path]) -> list[Path]:
+        expanded = [path.expanduser() for path in v]
+        if len(set(expanded)) != len(expanded):
+            raise ValueError("agy MCP child containment paths must not contain duplicates")
+        for path in expanded:
+            if not path.is_absolute():
+                raise ValueError("agy MCP child containment paths must be absolute")
+        return expanded
+
+
 class AgyMcpServerGrantConfig(BaseModel):
     """One explicit operator grant for an agy MCP server.
 
@@ -58,6 +101,10 @@ class AgyMcpServerGrantConfig(BaseModel):
     allow_harness_url: bool = False
     allow_harness_api_key: bool = False
     accept_unsandboxed_child: bool = False
+    child_containment: AgyMcpChildContainmentConfig = Field(
+        default_factory=AgyMcpChildContainmentConfig
+    )
+    allow_child_https_outbound: bool = False
     allow_unfiltered_http: bool = False
     allow_remote_http: bool = False
     request_timeout_s: float | None = None
@@ -124,9 +171,45 @@ class AgyMcpServerGrantConfig(BaseModel):
 
     @model_validator(mode="after")
     def transport_acceptances_are_explicit(self) -> AgyMcpServerGrantConfig:
+        containment_explicit = "child_containment" in self.model_fields_set
+        containment = self.child_containment
         if self.transport == "stdio":
-            if not self.accept_unsandboxed_child:
-                raise ValueError("stdio agy MCP grants require accept_unsandboxed_child=true")
+            if self.accept_unsandboxed_child and not containment_explicit:
+                raise ValueError(
+                    "legacy stdio agy MCP grants with bare accept_unsandboxed_child=true "
+                    "must explicitly choose child_containment.backend='none' or remove the "
+                    "acceptance and use contained defaults"
+                )
+            if containment.backend == "seatbelt" and self.accept_unsandboxed_child:
+                raise ValueError(
+                    "seatbelt-contained stdio agy MCP grants cannot also accept an unsandboxed child"
+                )
+            if containment.backend == "none" and not self.accept_unsandboxed_child:
+                raise ValueError(
+                    "child_containment.backend='none' requires accept_unsandboxed_child=true"
+                )
+            if containment.backend == "none":
+                nondefault = (
+                    containment.network != "none"
+                    or bool(containment.endpoints)
+                    or bool(containment.read_roots)
+                    or bool(containment.write_roots)
+                    or containment.python_runtime
+                    or bool(containment.additional_executables)
+                )
+                if nondefault:
+                    raise ValueError(
+                        "child_containment.backend='none' cannot carry containment restrictions"
+                    )
+            if containment.network == "https-outbound" and not self.allow_child_https_outbound:
+                raise ValueError(
+                    "child network=https-outbound requires grant-level "
+                    "allow_child_https_outbound=true"
+                )
+            if self.allow_child_https_outbound and containment.network != "https-outbound":
+                raise ValueError(
+                    "allow_child_https_outbound is meaningful only with network=https-outbound"
+                )
             if self.allow_unfiltered_http or self.allow_remote_http:
                 raise ValueError("stdio agy MCP grants cannot use HTTP-only allowance flags")
         else:
@@ -134,6 +217,8 @@ class AgyMcpServerGrantConfig(BaseModel):
                 raise ValueError("http agy MCP grants require allow_unfiltered_http=true")
             if self.accept_unsandboxed_child:
                 raise ValueError("http agy MCP grants cannot accept an unsandboxed stdio child")
+            if containment_explicit or self.allow_child_https_outbound:
+                raise ValueError("http agy MCP grants cannot use stdio child containment")
             if (
                 self.command_pin is not None
                 or self.args_pin is not None

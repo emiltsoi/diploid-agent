@@ -26,6 +26,7 @@ from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
 from diploid_agent._compat import kill_process_tree, subprocess_session_kwargs
+from diploid_agent.acp_client.agy_child_containment import wrap_contained_argv
 
 BRIDGE_AUTH_HEADER = "X-Diploid-Mcp-Bridge-Token"
 _MAX_POST_BYTES = 8 * 1024 * 1024
@@ -185,12 +186,25 @@ class StdioMcpChild:
         env = _minimal_child_env(_env_list_to_map(self.spec.get("env")))
         cwd = self.spec.get("cwd")
         try:
+            containment = self.spec.get("containment")
+            contained = isinstance(containment, dict) and containment.get("backend") == "seatbelt"
+            if contained:
+                env["HOME"] = str(containment["home"])
+                env["TMPDIR"] = str(containment["tmp"])
+                env.pop("TMP", None)
+                env.pop("TEMP", None)
+            argv = (
+                wrap_contained_argv(command, args, containment)
+                if isinstance(containment, dict)
+                else [command, *args]
+            )
+            launch_cwd = str(cwd) if cwd else (str(containment["home"]) if contained else None)
             self._proc = subprocess.Popen(
-                [command, *args],
+                argv,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                cwd=str(cwd) if cwd else None,
+                cwd=launch_cwd,
                 env=env,
                 bufsize=0,
                 **subprocess_session_kwargs(),

@@ -21,6 +21,7 @@ from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
 
 from diploid_agent._compat import subprocess_hidden_kwargs
+from diploid_agent.acp_client.agy_child_containment import AgyMcpChildContainmentBuilder
 from diploid_agent.acp_client.mcp_bridge import (
     BridgeServerPolicy,
     McpHttpBridgeManager,
@@ -116,9 +117,11 @@ class AgyHttpMcpDelivery:
         bridge_manager: Any | None = None,
         *,
         mcp_policy: AgyMcpPolicyConfig | dict[str, Any] | None = None,
+        child_containment_builder: AgyMcpChildContainmentBuilder | None = None,
     ) -> None:
         self._home_preparer = home_preparer
         self._bridge_manager = bridge_manager or McpHttpBridgeManager()
+        self._child_containment_builder = child_containment_builder
         self._policy_lock = threading.RLock()
         self._policy = self._coerce_policy(mcp_policy)
 
@@ -274,13 +277,32 @@ class AgyHttpMcpDelivery:
         self._validate_stdio_shape(server)
         self._validate_stdio_pins(server, grant)
         spec_source = dict(server)
-        spec_source["env"] = self._sanitize_stdio_env(server.get("env"), grant)
-        return stdio_spec_from_server(spec_source)
+        env = self._sanitize_stdio_env(server.get("env"), grant)
+        spec_source["env"] = env
+        spec = stdio_spec_from_server(spec_source)
+        containment = grant.child_containment
+        if containment.backend == "seatbelt":
+            if self._child_containment_builder is None:
+                raise RuntimeError(
+                    "seatbelt-contained agy MCP children require a containment builder"
+                )
+            rendered = self._child_containment_builder.render(
+                server_name=str(server.get("name", grant.name)),
+                command=str(spec.get("command", "")),
+                args=[str(a) for a in spec.get("args", [])],
+                env=env,
+                config=containment,
+            )
+            spec["env"] = rendered.env
+            spec["containment"] = rendered.spec_entry
+        else:
+            spec["containment"] = {"backend": "none"}
+        return spec
 
     def _normalize_bridged_stdio(
         self, server: dict[str, Any], grant: AgyMcpServerGrantConfig
     ) -> dict[str, Any]:
-        allowed = {"type", "name", "command", "args", "env", "cwd", "disabled"}
+        allowed = {"type", "name", "command", "args", "env", "cwd", "disabled", "containment"}
         unknown = sorted(set(server) - allowed)
         if unknown:
             raise RuntimeError("agy bridged stdio MCP server contains unsupported fields")
@@ -378,11 +400,13 @@ class AgyHttpMcpDelivery:
                     continue
                 try:
                     spec = self._stdio_spec_from_server(dict(server["_diploid_bridge"]), grant)
-                except RuntimeError:
+                except (RuntimeError, ValueError, OSError):
                     continue
                 specs[name] = spec
                 policies[name] = self._runtime_policy(policy, grant)
             self._bridge_manager.reconcile(specs, policies)
+            if self._child_containment_builder is not None:
+                self._child_containment_builder.prune_inactive_servers(set(specs))
 
     def _public_entries(self, servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
         policy = self._policy_snapshot()
@@ -441,11 +465,13 @@ class AgyHttpMcpDelivery:
                     continue
                 try:
                     spec = self._stdio_spec_from_server(current_spec, grant)
-                except RuntimeError:
+                except (RuntimeError, ValueError, OSError):
                     continue
                 specs[name] = spec
                 policies[name] = self._runtime_policy(active_policy, grant)
             self._bridge_manager.reconcile(specs, policies)
+            if self._child_containment_builder is not None:
+                self._child_containment_builder.prune_inactive_servers(set(specs))
 
     def close(self) -> None:
         self._bridge_manager.stop_all()
@@ -683,6 +709,9 @@ class AgySubstrateProfile:
         self.mcp_delivery = AgyHttpMcpDelivery(
             self.prepare_substrate_home,
             mcp_policy=mcp_policy,
+            child_containment_builder=AgyMcpChildContainmentBuilder(
+                seat_root=self.substrate_home.root
+            ),
         )
 
     def prepare_substrate_home(self, sandbox: Any) -> None:
