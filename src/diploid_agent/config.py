@@ -35,7 +35,14 @@ def _positive_finite_timeout(value: float, field_name: str) -> float:
 
 
 class AgyMcpServerGrantConfig(BaseModel):
-    """One explicit operator grant for an agy MCP server."""
+    """One explicit operator grant for an agy MCP server.
+
+    ``methods`` names exact JSON-RPC request methods and exact non-lifecycle
+    notification methods. For direct HTTP transports, method/tool/env/timeout
+    fields are inert because the bridge cannot mediate that traffic; the
+    required ``allow_unfiltered_http`` flag is the explicit acceptance of that
+    weaker boundary.
+    """
 
     model_config = ConfigDict(extra="forbid")
 

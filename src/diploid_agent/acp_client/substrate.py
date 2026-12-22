@@ -103,7 +103,9 @@ class AgyHttpMcpDelivery:
     delivery therefore sends only HTTP entries on the wire.  Existing stdio
     definitions are hosted by the harness through a loopback bridge.  Every
     enabled entry requires an exact agy MCP policy grant; the empty default
-    policy admits an empty server list and denies every server.
+    policy admits an empty server list and denies every server. Admission
+    covers the production normalize/prepare/payload paths; private raw ACP
+    call seams remain same-trust harness/probe surfaces outside this boundary.
     """
 
     restart_on_drift = False

@@ -248,7 +248,9 @@ class AcpTransport:
                     # run inside the transport state lock. The outer lifecycle
                     # lock serializes this handoff against other ensure/restart
                     # callers, but it is not atomic with independently running
-                    # session operations.
+                    # session operations. If the hook raises, stored state has
+                    # already accepted the target list; later session prepare
+                    # or rewrite paths are the retry surface.
                     client.substrate.mcp_delivery.rewrite_before_session(
                         client._sandbox,
                         target,
