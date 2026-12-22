@@ -75,7 +75,7 @@ def _canonical_existing_dir(path: Path, label: str) -> Path:
     raw = Path(path).expanduser()
     if not raw.is_absolute():
         raise ValueError(f"{label} must be an absolute path")
-    if raw.exists() and raw.is_symlink():
+    if raw.is_symlink():
         raise ValueError(f"{label} must not be a symlink")
     resolved = raw.resolve()
     if resolved == Path(resolved.anchor):
@@ -200,7 +200,7 @@ class AgyMcpChildContainmentBuilder:
         )
         if not base.is_absolute():
             raise ValueError("agy MCP child containment base must be absolute")
-        if base.exists() and base.is_symlink():
+        if base.is_symlink():
             raise ValueError("agy MCP child containment base must not be a symlink")
         resolved_base = base.resolve()
         if _is_within(resolved_base, self.seat_root) or _is_within(self.seat_root, resolved_base):
@@ -215,8 +215,10 @@ class AgyMcpChildContainmentBuilder:
 
     @staticmethod
     def _ensure_dir(path: Path) -> None:
+        if path.is_symlink():
+            raise ValueError(f"agy MCP child containment path is not a real directory: {path}")
         existed = path.exists()
-        if existed and (path.is_symlink() or not path.is_dir()):
+        if existed and not path.is_dir():
             raise ValueError(f"agy MCP child containment path is not a real directory: {path}")
         if not existed:
             path.mkdir(parents=True, mode=0o700)
@@ -228,7 +230,7 @@ class AgyMcpChildContainmentBuilder:
 
     @staticmethod
     def _atomic_write_profile(path: Path, text: str) -> None:
-        if path.exists() and path.is_symlink():
+        if path.is_symlink():
             raise ValueError("agy MCP child containment profile must not be a symlink")
         fd, tmp_name = tempfile.mkstemp(prefix=".profile.", dir=path.parent)
         tmp = Path(tmp_name)
@@ -254,9 +256,11 @@ class AgyMcpChildContainmentBuilder:
         non-directory substitution fails closed rather than being followed.
         """
         runtime = self._runtime_root(server_name)
+        if runtime.is_symlink():
+            raise ValueError("refusing to clean substituted agy MCP child runtime")
         if not runtime.exists():
             return False
-        if runtime.is_symlink() or not runtime.is_dir():
+        if not runtime.is_dir():
             raise ValueError("refusing to clean substituted agy MCP child runtime")
         expected_parent = self.base_root / runtime.parent.name
         if runtime.parent != expected_parent or runtime.name != _server_key(server_name):

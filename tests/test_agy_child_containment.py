@@ -10,6 +10,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import shutil
 import socket
 import stat
 import subprocess
@@ -299,6 +300,36 @@ def test_profile_mode_or_symlink_tampering_fails_launch(tmp_path: Path) -> None:
     profile.symlink_to(replacement)
     with pytest.raises(RuntimeError, match="missing or invalid"):
         wrap_contained_argv(sys.executable, [], rendered.spec_entry)
+
+
+def test_dangling_symlink_substitution_fails_closed(tmp_path: Path) -> None:
+    seat = tmp_path / "seat"
+    seat.mkdir()
+    missing_target = tmp_path / "missing-target"
+    base_link = tmp_path / "base-link"
+    base_link.symlink_to(missing_target)
+    with pytest.raises(ValueError, match="base must not be a symlink"):
+        AgyMcpChildContainmentBuilder(base_link, seat)
+
+    builder, rendered = _render(tmp_path / "valid")
+    profile = Path(rendered.spec_entry["profile_path"])
+    profile.unlink()
+    profile.symlink_to(missing_target)
+    with pytest.raises(ValueError, match="profile must not be a symlink"):
+        builder.render(
+            server_name="fixture",
+            command=sys.executable,
+            args=[],
+            env={},
+            config=AgyMcpChildContainmentConfig(python_runtime=True),
+        )
+
+    runtime = profile.parent
+    profile.unlink()
+    shutil.rmtree(runtime)
+    runtime.symlink_to(missing_target)
+    with pytest.raises(ValueError, match="refusing to clean substituted"):
+        builder.cleanup_server("fixture")
 
 
 def test_containment_paths_reject_broad_or_missing_roots(tmp_path: Path) -> None:
