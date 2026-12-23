@@ -518,9 +518,12 @@ class TelegramPoller(TelegramCommandMixin, TelegramSenderMixin, TelegramStateMix
 
     def _typing_worker(self, chat_id: int, stop_event: threading.Event) -> None:
         """Send a typing action every few seconds until stopped."""
-        while not stop_event.is_set():
-            self._send_typing(chat_id)
-            stop_event.wait(timeout=4.0)
+        try:
+            while not stop_event.is_set():
+                self._send_typing(chat_id)
+                stop_event.wait(timeout=4.0)
+        finally:
+            self._close_client()
 
     @contextlib.contextmanager
     def _typing_context(self, chat_id: int) -> Generator[None, None, None]:

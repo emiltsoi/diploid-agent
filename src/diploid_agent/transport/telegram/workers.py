@@ -418,6 +418,7 @@ class WakeDisplayWorker(threading.Thread):
                         finalized_at=time.monotonic(),
                     )
             self.poller._remove_placeholder_state(self.chat_id)
+            self.poller._close_client()
 
 
 class DeliveryWorker(threading.Thread):

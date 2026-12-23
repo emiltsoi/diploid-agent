@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+import threading
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -4380,3 +4381,54 @@ def test_handle_update_empty_allowlist_is_open(tmp_path: Path) -> None:
         )
     )
     assert poller._last_user_message_ids.get(999) == 1
+
+
+def test_typing_worker_closes_thread_client_on_exit(tmp_path: Path) -> None:
+    """Typing threads must close their thread-local httpx.Client on exit.
+
+    A leaked Client per turn pins connection-pool sockets forever; over days
+    of runtime that exhausts the launchd fd budget (~256) and silently kills
+    both outbound Telegram calls and the /chat forward.
+    """
+    poller = TelegramPoller(
+        token="dummy",
+        harness_url="http://localhost",
+        state_dir=tmp_path / ".poller-placeholders",
+    )
+    stop = threading.Event()
+    seen: list[httpx.Client] = []
+
+    def send_then_stop(chat_id: int) -> None:
+        seen.append(poller.client)
+        stop.set()
+
+    poller._send_typing = send_then_stop  # type: ignore[method-assign]
+    poller._typing_worker(12345, stop)
+
+    assert seen
+    assert not poller._clients
+
+
+def test_wake_display_worker_closes_thread_client_on_exit(tmp_path: Path, monkeypatch: Any) -> None:
+    """WakeDisplayWorker must close its thread-local httpx.Client on exit."""
+    from diploid_agent.transport.telegram.workers import WakeDisplayWorker
+
+    monkeypatch.setattr(WakeDisplayWorker, "_RESULT_GRACE", 0.3)
+    runtime = _FakeDeliveryRuntime(
+        outbox=[{"kind": "turn_started", "chat_id": "12345", "result": None}]
+    )
+    runtime.turn_status = lambda chat_id, wait=0.0: {  # type: ignore[attr-defined]
+        "status": "idle",
+        "message_text": "",
+        "thought_text": "",
+    }
+    poller, io = _make_wake_poller(tmp_path, runtime)
+
+    worker = WakeDisplayWorker(poller, 12345)
+    poller._wake_displays[12345] = worker
+    worker.start()
+    worker.join(timeout=10.0)
+
+    assert not worker.is_alive()
+    assert io.sent or io.deleted or io.placeholders  # display ran
+    assert not poller._clients
