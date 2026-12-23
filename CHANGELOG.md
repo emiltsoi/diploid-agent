@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.6.19 — 2026-12-23
+
+### Added
+
+- **agy substrate home containment**: lane-gated substrate profiles pin
+  each agy lane's state authority to a shared-operator model —
+  `SubstrateHome` splits seat roots, process-home policy, state layout,
+  and writable roots, and `devin_home`→operator-home guards keep cleanup,
+  pid markers, MCP writes, sweep, and XDG/control paths unreachable from
+  the child.
+- **Devin ACP substrate seam**: Devin ACP behavior is extracted behind a
+  substrate interface so agy lanes run the same engine under containment,
+  with an offline-first ACP probe harness for boundary verification.
+- **agy MCP child policy enforcement**: bridged MCP children are admitted
+  fail-closed under launch-pinned command/args/cwd, env re-sanitization,
+  hard-allowed lifecycle methods, methods-as-notification-channel grants,
+  and privacy-safe failure counters; policy updates revoke through a sync
+  `revoke_child` path.
+- **Per-child OS containment (strict-v1, offline machinery)**: seatbelt
+  profile builder with deny-default posture, ordered re-deny of the
+  operator home, literal-`localhost` endpoint classes (numeric endpoints
+  rejected), a signal-denial matrix, unified-log denial diagnosis, and a
+  builder-versioned profile digest.
+- **agy containment residual-validation suite**: synthetic fixtures close
+  the strict-v1 validation matrix — filesystem, network, process
+  inheritance, cleanup, schema coherence, and restart failure behavior.
+
+### Fixed
+
+- **Telegram poller fd exhaustion**: typing-indicator and wake-display
+  threads now close their thread-local `httpx.Client` on exit. The leak
+  pinned ~35 dead sockets/day; past the launchd 256-fd soft limit every
+  new open failed — Telegram sends surfaced as DNS errors and inbound
+  `/chat` forwards were dropped while the seat looked alive.
+- **Dangling-symlink containment substitution**: base/profile/runtime path
+  validation tests `is_symlink()` directly — `Path.exists()` is false for
+  dangling links, so existence-gated checks silently missed substitution.
+- **Unsafe agy modes fail closed**: substrate-lane validation, review
+  blockers, and shared-operator hardening residuals from the containment
+  review arc.
+- **agy identity-rejection test portability**: the unit test pins
+  `containment=none` so Linux CI exercises the behavior under test instead
+  of the macOS-only seatbelt backend.
+
 ## 0.6.18 — 2026-12-18
 
 ### Added
