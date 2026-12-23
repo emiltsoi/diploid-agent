@@ -40,6 +40,9 @@ def _stdio_grant(name: str = "fixture", **overrides: Any) -> AgyMcpServerGrantCo
     values: dict[str, Any] = {
         "name": name,
         "purpose": "offline containment fixture",
+        "capability_classes": ["local-read"],
+        "command_pin": sys.executable,
+        "args_pin": [str(_fixture_path())],
         "accept_unsandboxed_child": True,
         "child_containment": {"backend": "none"},
         "methods": ["tools/list", "tools/call"],
@@ -50,7 +53,9 @@ def _stdio_grant(name: str = "fixture", **overrides: Any) -> AgyMcpServerGrantCo
 
 
 def _stdio_policy(name: str = "fixture", **overrides: Any) -> AgyMcpPolicyConfig:
-    return AgyMcpPolicyConfig(grants=[_stdio_grant(name, **overrides)])
+    return AgyMcpPolicyConfig(
+        trust_class="t2-trusted-persistent", grants=[_stdio_grant(name, **overrides)]
+    )
 
 
 def _http_grant(name: str = "remote", **overrides: Any) -> AgyMcpServerGrantConfig:
@@ -58,9 +63,14 @@ def _http_grant(name: str = "remote", **overrides: Any) -> AgyMcpServerGrantConf
         "name": name,
         "purpose": "offline direct HTTP fixture",
         "transport": "http",
+        "capability_classes": ["local-read"],
         "allow_unfiltered_http": True,
     }
     values.update(overrides)
+    if values.get("allow_remote_http") and "capability_classes" not in overrides:
+        values["capability_classes"] = ["external-remote"]
+        values["accept_external_data_egress"] = True
+        values["accept_exceptional_external"] = True
     return AgyMcpServerGrantConfig(**values)
 
 
@@ -153,7 +163,7 @@ def test_stdio_bridge_requires_auth_token() -> None:
 
 
 def test_agy_stdio_mcp_normalizes_to_http_wire_without_process_details(tmp_path: Path) -> None:
-    profile = _agy_test_profile(tmp_path, _stdio_policy())
+    profile = _agy_test_profile(tmp_path, _stdio_policy(args_pin=["server.py"]))
     delivery = profile.mcp_delivery
     sandbox = AcpSandbox()
     secret = "stdio-env-secret"
@@ -187,11 +197,12 @@ def test_agy_stdio_mcp_normalizes_to_http_wire_without_process_details(tmp_path:
 
 def test_agy_direct_http_validation_and_header_shape(tmp_path: Path) -> None:
     policy = AgyMcpPolicyConfig(
+        trust_class="t3-high-trust-persistent",
         grants=[
             _http_grant("remote", allow_remote_http=True),
             _http_grant("bad", allow_remote_http=True),
             _http_grant("bad-header", allow_remote_http=True),
-        ]
+        ],
     )
     delivery = _agy_test_profile(tmp_path, policy).mcp_delivery
     sandbox = AcpSandbox()
@@ -241,10 +252,11 @@ def test_agy_direct_http_validation_and_header_shape(tmp_path: Path) -> None:
 
 def test_agy_rejects_unsupported_mcp_shapes_fail_closed(tmp_path: Path) -> None:
     policy = AgyMcpPolicyConfig(
+        trust_class="t3-high-trust-persistent",
         grants=[
             _http_grant("bad-http", allow_remote_http=True),
             _stdio_grant("bad-stdio"),
-        ]
+        ],
     )
     delivery = _agy_test_profile(tmp_path, policy).mcp_delivery
     sandbox = AcpSandbox()
@@ -326,7 +338,10 @@ def test_delivery_prepare_starts_bridged_stdio_child_and_close_stops_it(tmp_path
 
 
 def test_header_validation_error_does_not_echo_secret_value(tmp_path: Path) -> None:
-    policy = AgyMcpPolicyConfig(grants=[_http_grant("bad-header", allow_remote_http=True)])
+    policy = AgyMcpPolicyConfig(
+        trust_class="t3-high-trust-persistent",
+        grants=[_http_grant("bad-header", allow_remote_http=True)],
+    )
     delivery = _agy_test_profile(tmp_path, policy).mcp_delivery
     sandbox = AcpSandbox()
     secret = "header-secret-value"
@@ -349,7 +364,7 @@ def test_header_validation_error_does_not_echo_secret_value(tmp_path: Path) -> N
 
 
 def test_agy_mcp_normalize_is_idempotent_for_bridged_state(tmp_path: Path) -> None:
-    delivery = _agy_test_profile(tmp_path, _stdio_policy()).mcp_delivery
+    delivery = _agy_test_profile(tmp_path, _stdio_policy(args_pin=["server.py"])).mcp_delivery
     sandbox = AcpSandbox()
     try:
         raw = [{"name": "fixture", "command": sys.executable, "args": ["server.py"], "env": []}]
@@ -847,13 +862,14 @@ def test_update_policy_revokes_children_and_env_narrowing_restarts_but_policy_on
             child_before = manager._children["fixture"]
 
         policy_only = AgyMcpPolicyConfig(
+            trust_class="t2-trusted-persistent",
             grants=[
                 _stdio_grant(
                     tools=["probe.echo", "probe.env", "probe.state"],
                     env_allowlist=["SAFE_ONE", "SAFE_TWO"],
                     request_timeout_s=0.5,
                 )
-            ]
+            ],
         )
         delivery.update_policy(policy_only)
         with manager._lock:
@@ -873,13 +889,14 @@ def test_update_policy_revokes_children_and_env_narrowing_restarts_but_policy_on
         assert "error" not in state_response
 
         narrowed = AgyMcpPolicyConfig(
+            trust_class="t2-trusted-persistent",
             grants=[
                 _stdio_grant(
                     tools=["probe.echo", "probe.env", "probe.state"],
                     env_allowlist=["SAFE_ONE"],
                     request_timeout_s=0.5,
                 )
-            ]
+            ],
         )
         delivery.update_policy(narrowed)
         with manager._lock:
@@ -1140,7 +1157,9 @@ def test_malformed_child_response_and_crash_keep_failure_taxonomy_shaped() -> No
 
 
 def test_direct_http_loopback_and_remote_flags_are_enforced_exactly(tmp_path: Path) -> None:
-    loopback_policy = AgyMcpPolicyConfig(grants=[_http_grant("loopback")])
+    loopback_policy = AgyMcpPolicyConfig(
+        trust_class="t2-trusted-persistent", grants=[_http_grant("loopback")]
+    )
     loopback_delivery = _agy_test_profile(tmp_path / "loop", loopback_policy).mcp_delivery
     sandbox = AcpSandbox()
     try:
@@ -1152,7 +1171,9 @@ def test_direct_http_loopback_and_remote_flags_are_enforced_exactly(tmp_path: Pa
     finally:
         loopback_delivery.close()
 
-    remote_without_flag = AgyMcpPolicyConfig(grants=[_http_grant("remote")])
+    remote_without_flag = AgyMcpPolicyConfig(
+        trust_class="t2-trusted-persistent", grants=[_http_grant("remote")]
+    )
     remote_delivery = _agy_test_profile(tmp_path / "remote", remote_without_flag).mcp_delivery
     try:
         with pytest.raises(RuntimeError, match="allow_remote_http"):
@@ -1163,7 +1184,10 @@ def test_direct_http_loopback_and_remote_flags_are_enforced_exactly(tmp_path: Pa
     finally:
         remote_delivery.close()
 
-    remote_with_flag = AgyMcpPolicyConfig(grants=[_http_grant("remote", allow_remote_http=True)])
+    remote_with_flag = AgyMcpPolicyConfig(
+        trust_class="t3-high-trust-persistent",
+        grants=[_http_grant("remote", allow_remote_http=True)],
+    )
     allowed_remote = _agy_test_profile(tmp_path / "allowed", remote_with_flag).mcp_delivery
     try:
         normalized = allowed_remote.normalize(
@@ -1182,10 +1206,11 @@ def test_direct_http_loopback_and_remote_flags_are_enforced_exactly(tmp_path: Pa
 
 def test_multi_server_policies_are_isolated(tmp_path: Path) -> None:
     policy = AgyMcpPolicyConfig(
+        trust_class="t2-trusted-persistent",
         grants=[
             _stdio_grant("alpha", tools=["probe.echo"]),
             _stdio_grant("beta", methods=["tools/list", "tools/call"], tools=[]),
-        ]
+        ],
     )
     delivery = _agy_test_profile(tmp_path, policy).mcp_delivery
     sandbox = AcpSandbox()
@@ -1472,7 +1497,9 @@ def test_revoked_grant_renormalize_fails_and_removes_stale_same_named_child(
 
 
 def test_transport_mismatched_grant_does_not_admit_server(tmp_path: Path) -> None:
-    policy = AgyMcpPolicyConfig(grants=[_http_grant("fixture")])
+    policy = AgyMcpPolicyConfig(
+        trust_class="t2-trusted-persistent", grants=[_http_grant("fixture")]
+    )
     delivery = _agy_test_profile(tmp_path, policy).mcp_delivery
     sandbox = AcpSandbox()
     try:
@@ -1492,54 +1519,16 @@ def test_transport_mismatched_grant_does_not_admit_server(tmp_path: Path) -> Non
         delivery.close()
 
 
-def test_explicit_wildcard_tool_grant_is_unfiltered_but_visible_in_policy(
-    tmp_path: Path,
-) -> None:
-    delivery = _agy_test_profile(tmp_path, _stdio_policy(tools=["*"])).mcp_delivery
-    sandbox = AcpSandbox()
-    try:
-        normalized = delivery.normalize(
-            sandbox,
-            [
-                {
-                    "name": "fixture",
-                    "command": sys.executable,
-                    "args": [str(_fixture_path())],
-                    "env": [],
-                }
-            ],
-        )
-        delivery.prepare_transport(sandbox, normalized)
-        status, listed = _post(
-            normalized[0]["url"],
-            {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
-            normalized[0]["headers"][0]["value"],
-        )
-        assert status == 200
-        names = [tool["name"] for tool in listed["result"]["tools"]]
-        assert "probe.echo" in names
-        assert "probe.env" in names
-        assert len(names) > 1
-
-        status, called = _post(
-            normalized[0]["url"],
-            {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {"name": "probe.state", "arguments": {}},
-            },
-            normalized[0]["headers"][0]["value"],
-        )
-        assert status == 200
-        assert "error" not in called
-    finally:
-        delivery.close()
+def test_wildcard_tool_grant_is_rejected_before_bridge_admission() -> None:
+    with pytest.raises(ValueError, match="exact tool names, not wildcard"):
+        _stdio_policy(tools=["*"])
 
 
 def test_policy_default_timeout_reaches_bridge_for_granted_server(tmp_path: Path) -> None:
     grant = _stdio_grant(tools=["probe.hang"])
-    policy = AgyMcpPolicyConfig(default_request_timeout_s=0.1, grants=[grant])
+    policy = AgyMcpPolicyConfig(
+        trust_class="t2-trusted-persistent", default_request_timeout_s=0.1, grants=[grant]
+    )
     delivery = _agy_test_profile(tmp_path, policy).mcp_delivery
     sandbox = AcpSandbox()
     try:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import os
 import re
@@ -26,6 +28,42 @@ class Secrets(BaseModel):
 
 _AGY_MCP_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _AGY_MCP_HARNESS_ENV_KEYS = {"HARNESS_URL", "HARNESS_API_KEY"}
+
+AgyMcpTrustClass = Literal[
+    "t0-ephemeral",
+    "t1-persistent-provisional",
+    "t2-trusted-persistent",
+    "t3-high-trust-persistent",
+]
+AgyMcpCapabilityClass = Literal[
+    "local-read",
+    "local-write",
+    "memory-read",
+    "memory-write",
+    "mesh",
+    "body",
+    "identity",
+    "self-management",
+    "harness-control",
+    "curriculum",
+    "external-remote",
+]
+
+_AGY_MCP_T2_CAPABILITIES = {"local-read", "local-write", "memory-read"}
+_AGY_MCP_HIGH_IMPACT_LOCAL_CAPABILITIES = {
+    "body",
+    "identity",
+    "self-management",
+    "harness-control",
+    "curriculum",
+}
+_AGY_MCP_MEMORY_CAPABILITIES = {"memory-read", "memory-write"}
+_AGY_MCP_HTTP_CAPABILITY_CEILING = {"local-read", "external-remote"}
+
+
+def _canonical_sha256(value: Any) -> str:
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def _positive_finite_timeout(value: float, field_name: str) -> float:
@@ -96,6 +134,15 @@ class AgyMcpServerGrantConfig(BaseModel):
     name: str
     purpose: str
     transport: Literal["stdio", "http"] = "stdio"
+    capability_classes: list[AgyMcpCapabilityClass]
+    grant_ref: str | None = None
+    profile_label: str | None = None
+    accept_provider_data_exposure: bool = False
+    accept_memory_write_risk: bool = False
+    accept_external_side_effects: bool = False
+    accept_high_impact_local_mutation: bool = False
+    accept_external_data_egress: bool = False
+    accept_exceptional_external: bool = False
     command_pin: str | None = None
     args_pin: list[str] | None = None
     cwd_pin: str | None = None
@@ -119,6 +166,24 @@ class AgyMcpServerGrantConfig(BaseModel):
     def _nonempty_text(cls, v: str) -> str:
         if not v.strip():
             raise ValueError("agy MCP grant name and purpose must be nonempty")
+        return v
+
+    @field_validator("capability_classes")
+    @classmethod
+    def _validate_capability_classes(
+        cls, v: list[AgyMcpCapabilityClass]
+    ) -> list[AgyMcpCapabilityClass]:
+        if not v:
+            raise ValueError("agy MCP grant capability_classes must be nonempty and explicit")
+        if len(set(v)) != len(v):
+            raise ValueError("agy MCP grant capability_classes must not contain duplicates")
+        return v
+
+    @field_validator("grant_ref", "profile_label")
+    @classmethod
+    def _optional_nonempty_text(cls, v: str | None) -> str | None:
+        if v is not None and not v.strip():
+            raise ValueError("agy MCP grant_ref and profile_label must be nonempty when present")
         return v
 
     @field_validator("methods")
@@ -177,6 +242,85 @@ class AgyMcpServerGrantConfig(BaseModel):
     def transport_acceptances_are_explicit(self) -> AgyMcpServerGrantConfig:
         containment_explicit = "child_containment" in self.model_fields_set
         containment = self.child_containment
+        capabilities = set(self.capability_classes)
+
+        if "*" in self.tools:
+            raise ValueError(
+                "agy MCP trust/capability grants require exact tool names, not wildcard tools"
+            )
+        if self.transport == "stdio" and (self.command_pin is None or self.args_pin is None):
+            raise ValueError(
+                "stdio agy MCP trust/capability grants require exact command_pin and args_pin"
+            )
+        if self.transport == "http" and not capabilities.issubset(_AGY_MCP_HTTP_CAPABILITY_CEILING):
+            raise ValueError(
+                "http agy MCP grants may declare only local-read or external-remote capabilities"
+            )
+        if (
+            self.transport == "http"
+            and self.allow_remote_http
+            and "external-remote" not in capabilities
+        ):
+            raise ValueError(
+                "remote HTTP agy MCP grants require declared external-remote capability"
+            )
+
+        acknowledgement_requirements = (
+            (
+                "accept_provider_data_exposure",
+                bool(capabilities & _AGY_MCP_MEMORY_CAPABILITIES),
+                self.accept_provider_data_exposure,
+            ),
+            (
+                "accept_memory_write_risk",
+                "memory-write" in capabilities,
+                self.accept_memory_write_risk,
+            ),
+            (
+                "accept_external_side_effects",
+                "mesh" in capabilities,
+                self.accept_external_side_effects,
+            ),
+            (
+                "accept_high_impact_local_mutation",
+                bool(capabilities & _AGY_MCP_HIGH_IMPACT_LOCAL_CAPABILITIES),
+                self.accept_high_impact_local_mutation,
+            ),
+            (
+                "accept_external_data_egress",
+                "external-remote" in capabilities,
+                self.accept_external_data_egress,
+            ),
+            (
+                "accept_exceptional_external",
+                "external-remote" in capabilities,
+                self.accept_exceptional_external,
+            ),
+        )
+        for field_name, required, present in acknowledgement_requirements:
+            if required and not present:
+                raise ValueError(f"agy MCP grant capability requires {field_name}=true")
+            if present and not required:
+                raise ValueError(f"agy MCP grant has inert {field_name}=true")
+
+        mediated_capabilities = capabilities - {"local-read"}
+        if (
+            self.transport == "stdio"
+            and mediated_capabilities
+            and containment.backend != "seatbelt"
+        ):
+            raise ValueError(
+                "mutating, memory, mesh, control, or external agy MCP capabilities require seatbelt child containment"
+            )
+        if self.transport == "stdio" and "external-remote" in capabilities:
+            if containment.network != "https-outbound":
+                raise ValueError(
+                    "stdio external-remote agy MCP grants require child network=https-outbound"
+                )
+            if not self.allow_child_https_outbound:
+                raise ValueError(
+                    "stdio external-remote agy MCP grants require allow_child_https_outbound=true"
+                )
         if self.transport == "stdio":
             if self.accept_unsandboxed_child and not containment_explicit:
                 raise ValueError(
@@ -214,6 +358,14 @@ class AgyMcpServerGrantConfig(BaseModel):
                 raise ValueError(
                     "allow_child_https_outbound is meaningful only with network=https-outbound"
                 )
+            if containment.write_roots and "local-write" not in capabilities:
+                raise ValueError(
+                    "stdio agy MCP child write_roots require declared local-write capability"
+                )
+            if containment.network == "https-outbound" and "external-remote" not in capabilities:
+                raise ValueError(
+                    "stdio agy MCP child https-outbound network requires declared external-remote capability"
+                )
             if self.allow_unfiltered_http or self.allow_remote_http:
                 raise ValueError("stdio agy MCP grants cannot use HTTP-only allowance flags")
         else:
@@ -237,6 +389,7 @@ class AgyMcpPolicyConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    trust_class: AgyMcpTrustClass = "t0-ephemeral"
     default_request_timeout_s: float = 30.0
     grants: list[AgyMcpServerGrantConfig] = Field(default_factory=list)
 
@@ -250,7 +403,128 @@ class AgyMcpPolicyConfig(BaseModel):
         names = [grant.name for grant in self.grants]
         if len(set(names)) != len(names):
             raise ValueError("agy MCP policy grant names must not contain duplicates")
+        if self.grants and self.trust_class == "t0-ephemeral":
+            raise ValueError("t0-ephemeral agy MCP trust policy cannot carry grants")
+        ceilings = {
+            "t1-persistent-provisional": {"local-read"},
+            "t2-trusted-persistent": _AGY_MCP_T2_CAPABILITIES,
+            "t3-high-trust-persistent": {
+                "local-read",
+                "local-write",
+                "memory-read",
+                "memory-write",
+                "mesh",
+                "body",
+                "identity",
+                "self-management",
+                "harness-control",
+                "curriculum",
+                "external-remote",
+            },
+        }
+        ceiling = ceilings.get(self.trust_class, set())
+        for grant in self.grants:
+            capabilities = set(grant.capability_classes)
+            if not capabilities.issubset(ceiling):
+                raise ValueError(
+                    f"agy MCP grant {grant.name!r} exceeds {self.trust_class} capability ceiling"
+                )
+            if self.trust_class == "t1-persistent-provisional":
+                containment = grant.child_containment
+                if (
+                    grant.transport != "stdio"
+                    or containment.backend != "seatbelt"
+                    or containment.network not in {"none", "harness"}
+                    or containment.endpoints
+                    or containment.write_roots
+                    or grant.allow_child_https_outbound
+                    or grant.allow_harness_api_key
+                ):
+                    raise ValueError(
+                        "t1 agy MCP grants must be seatbelt-contained stdio local-read grants "
+                        "without write roots, extra endpoints, outbound network, or harness API-key injection"
+                    )
         return self
+
+    def policy_digest(self) -> str:
+        """Return the canonical sha256 digest of the complete policy model."""
+        return _canonical_sha256(self.model_dump(mode="json", exclude_none=True))
+
+    def evidence_summary(self) -> dict[str, Any]:
+        """Return privacy-minimized shape evidence for operator audit artifacts.
+
+        Grant names are deliberate external-evidence-visible audit join keys;
+        operators must not encode private information in them. Purpose text,
+        grant references, profile labels, env keys, exact tools, launch pins,
+        and filesystem paths are represented only by counts, presence booleans,
+        or digests.
+        """
+        grants: list[dict[str, Any]] = []
+        for grant in self.grants:
+            acknowledgements = [
+                field
+                for field in (
+                    "accept_provider_data_exposure",
+                    "accept_memory_write_risk",
+                    "accept_external_side_effects",
+                    "accept_high_impact_local_mutation",
+                    "accept_external_data_egress",
+                    "accept_exceptional_external",
+                )
+                if getattr(grant, field)
+            ]
+            containment = grant.child_containment
+            grants.append(
+                {
+                    "name": grant.name,
+                    "transport": grant.transport,
+                    "capability_classes": sorted(grant.capability_classes),
+                    "capability_enforcement": (
+                        "stdio-tool-mediated"
+                        if grant.transport == "stdio"
+                        else "http-declared-only"
+                    ),
+                    "purpose_sha256": hashlib.sha256(grant.purpose.encode()).hexdigest(),
+                    "grant_ref_present": grant.grant_ref is not None,
+                    "profile_label_present": grant.profile_label is not None,
+                    "methods_count": len(grant.methods),
+                    "methods_sha256": _canonical_sha256(sorted(grant.methods)),
+                    "tools_count": len(grant.tools),
+                    "tools_sha256": _canonical_sha256(sorted(grant.tools)),
+                    "env_allowlist_count": len(grant.env_allowlist),
+                    "env_allowlist_sha256": _canonical_sha256(sorted(grant.env_allowlist)),
+                    "allow_harness_url": grant.allow_harness_url,
+                    "allow_harness_api_key": grant.allow_harness_api_key,
+                    "request_timeout_present": grant.request_timeout_s is not None,
+                    "tool_timeouts_count": len(grant.tool_timeouts),
+                    "launch_pins": {
+                        "command": grant.command_pin is not None,
+                        "args": grant.args_pin is not None,
+                        "cwd": grant.cwd_pin is not None,
+                    },
+                    "acknowledgements": acknowledgements,
+                    "child_containment": {
+                        "backend": containment.backend
+                        if grant.transport == "stdio"
+                        else "not-applicable",
+                        "network": containment.network
+                        if grant.transport == "stdio"
+                        else "not-applicable",
+                        "endpoint_count": len(containment.endpoints),
+                        "read_root_count": len(containment.read_roots),
+                        "write_root_count": len(containment.write_roots),
+                        "python_runtime": containment.python_runtime,
+                        "additional_executable_count": len(containment.additional_executables),
+                    },
+                }
+            )
+        return {
+            "schema": "agy-mcp-policy-evidence/v1",
+            "trust_class": self.trust_class,
+            "policy_sha256": self.policy_digest(),
+            "grant_count": len(self.grants),
+            "grants": grants,
+        }
 
 
 class SubstrateConfig(BaseModel):

@@ -389,6 +389,9 @@ def test_end_to_end_bridged_contained_python_fixture(
     grant = AgyMcpServerGrantConfig(
         name="fixture",
         purpose="offline strict containment integration fixture",
+        capability_classes=["local-read"],
+        command_pin=sys.executable,
+        args_pin=[str(fixture)],
         methods=["tools/list", "tools/call"],
         tools=["probe.echo"],
         child_containment={"python_runtime": True},
@@ -396,7 +399,7 @@ def test_end_to_end_bridged_contained_python_fixture(
     profile = AgySubstrateProfile(
         seat_root=tmp_path / "seat",
         state_layout="isolated-seat",
-        mcp_policy=AgyMcpPolicyConfig(grants=[grant]),
+        mcp_policy=AgyMcpPolicyConfig(trust_class="t2-trusted-persistent", grants=[grant]),
     )
     sandbox = AcpSandbox()
     try:
@@ -621,15 +624,19 @@ def test_containment_policy_tightening_restart_and_invalid_replacement_stops_chi
         if roots is not None:
             containment["write_roots"] = roots
         return AgyMcpPolicyConfig(
+            trust_class="t2-trusted-persistent",
             grants=[
                 AgyMcpServerGrantConfig(
                     name="fixture",
                     purpose="offline containment restart fixture",
+                    capability_classes=["local-read", "local-write"],
+                    command_pin=sys.executable,
+                    args_pin=[str(fixture)],
                     methods=["tools/list", "tools/call"],
                     tools=["probe.echo"],
                     child_containment=containment,
                 )
-            ]
+            ],
         )
 
     profile = AgySubstrateProfile(

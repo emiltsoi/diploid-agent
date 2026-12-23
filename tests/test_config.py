@@ -1,5 +1,6 @@
 """Tests for configuration loading."""
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -279,6 +280,9 @@ def _stdio_grant_kwargs(**overrides: Any) -> dict[str, Any]:
     values: dict[str, Any] = {
         "name": "fixture",
         "purpose": "offline containment test",
+        "capability_classes": ["local-read"],
+        "command_pin": "/bin/fixture",
+        "args_pin": ["--fixture"],
         "accept_unsandboxed_child": True,
         "child_containment": {"backend": "none"},
     }
@@ -299,8 +303,8 @@ def test_agy_mcp_policy_defaults_and_valid_stdio_grant_shape() -> None:
     assert grant.env_allowlist == []
     assert grant.allow_harness_url is False
     assert grant.allow_harness_api_key is False
-    assert grant.command_pin is None
-    assert grant.args_pin is None
+    assert grant.command_pin == "/bin/fixture"
+    assert grant.args_pin == ["--fixture"]
     assert grant.cwd_pin is None
 
 
@@ -323,10 +327,11 @@ def test_agy_mcp_policy_rejects_duplicate_grant_names() -> None:
     grant = _stdio_grant_kwargs()
     with pytest.raises(ValueError, match="grant names must not contain duplicates"):
         AgyMcpPolicyConfig(
+            trust_class="t2-trusted-persistent",
             grants=[
                 AgyMcpServerGrantConfig(**grant),
                 AgyMcpServerGrantConfig(**grant),
-            ]
+            ],
         )
 
 
@@ -384,7 +389,13 @@ def test_agy_mcp_grant_requires_nonempty_name_and_purpose(field: str) -> None:
 
 
 def test_agy_mcp_stdio_grant_defaults_to_seatbelt_containment() -> None:
-    grant = AgyMcpServerGrantConfig(name="fixture", purpose="offline containment test")
+    grant = AgyMcpServerGrantConfig(
+        name="fixture",
+        purpose="offline containment test",
+        capability_classes=["local-read"],
+        command_pin="/bin/fixture",
+        args_pin=["--fixture"],
+    )
     assert grant.accept_unsandboxed_child is False
     assert grant.child_containment.backend == "seatbelt"
     assert grant.child_containment.profile == "strict-v1"
@@ -403,6 +414,9 @@ def test_agy_mcp_stdio_grant_backend_none_requires_explicit_unsandboxed_acceptan
         AgyMcpServerGrantConfig(
             name="fixture",
             purpose="offline containment test",
+            capability_classes=["local-read"],
+            command_pin="/bin/fixture",
+            args_pin=["--fixture"],
             child_containment={"backend": "none"},
         )
 
@@ -412,6 +426,9 @@ def test_agy_mcp_stdio_grant_seatbelt_rejects_unsandboxed_acceptance() -> None:
         AgyMcpServerGrantConfig(
             name="fixture",
             purpose="offline containment test",
+            capability_classes=["local-read"],
+            command_pin="/bin/fixture",
+            args_pin=["--fixture"],
             accept_unsandboxed_child=True,
             child_containment={"backend": "seatbelt"},
         )
@@ -434,22 +451,35 @@ def test_agy_mcp_stdio_grant_backend_none_rejects_containment_restrictions(
         AgyMcpServerGrantConfig(
             name="fixture",
             purpose="offline containment test",
+            capability_classes=["local-read"],
+            command_pin="/bin/fixture",
+            args_pin=["--fixture"],
             accept_unsandboxed_child=True,
             child_containment=containment,
         )
 
 
 def test_agy_mcp_stdio_grant_https_outbound_requires_grant_level_acknowledgement() -> None:
-    with pytest.raises(ValueError, match="requires grant-level allow_child_https_outbound"):
+    with pytest.raises(ValueError, match="allow_child_https_outbound"):
         AgyMcpServerGrantConfig(
             name="fixture",
             purpose="offline containment test",
+            capability_classes=["external-remote"],
+            accept_external_data_egress=True,
+            accept_exceptional_external=True,
+            command_pin="/bin/fixture",
+            args_pin=["--fixture"],
             child_containment={"backend": "seatbelt", "network": "https-outbound"},
         )
 
     grant = AgyMcpServerGrantConfig(
         name="fixture",
         purpose="offline containment test",
+        capability_classes=["external-remote"],
+        accept_external_data_egress=True,
+        accept_exceptional_external=True,
+        command_pin="/bin/fixture",
+        args_pin=["--fixture"],
         allow_child_https_outbound=True,
         child_containment={"backend": "seatbelt", "network": "https-outbound"},
     )
@@ -461,6 +491,9 @@ def test_agy_mcp_stdio_grant_https_outbound_acknowledgement_is_inert_elsewhere()
         AgyMcpServerGrantConfig(
             name="fixture",
             purpose="offline containment test",
+            capability_classes=["local-read"],
+            command_pin="/bin/fixture",
+            args_pin=["--fixture"],
             allow_child_https_outbound=True,
             child_containment={"backend": "seatbelt", "network": "none"},
         )
@@ -478,6 +511,7 @@ def test_agy_mcp_http_grant_rejects_stdio_child_containment(overrides: dict[str,
         "name": "remote",
         "purpose": "test",
         "transport": "http",
+        "capability_classes": ["local-read"],
         "allow_unfiltered_http": True,
     }
     values.update(overrides)
@@ -487,7 +521,9 @@ def test_agy_mcp_http_grant_rejects_stdio_child_containment(overrides: dict[str,
 
 def test_agy_mcp_http_grant_requires_unfiltered_acceptance() -> None:
     with pytest.raises(ValueError, match="allow_unfiltered_http"):
-        AgyMcpServerGrantConfig(name="remote", purpose="test", transport="http")
+        AgyMcpServerGrantConfig(
+            name="remote", purpose="test", transport="http", capability_classes=["local-read"]
+        )
 
 
 @pytest.mark.parametrize(
@@ -518,6 +554,7 @@ def test_agy_mcp_http_grant_rejects_stdio_only_launch_decisions(
         "name": "remote",
         "purpose": "test",
         "transport": "http",
+        "capability_classes": ["local-read"],
         "allow_unfiltered_http": True,
     }
     values.update(overrides)
@@ -535,3 +572,253 @@ def test_agy_mcp_policy_models_forbid_extra_fields() -> None:
         AgyMcpServerGrantConfig(**_stdio_grant_kwargs(unknown=True))
     with pytest.raises(ValueError, match="extra_forbidden|Extra inputs are not permitted"):
         AgyMcpPolicyConfig(grants=[], unknown=True)
+
+
+def _seatbelt_stdio_grant_kwargs(**overrides: Any) -> dict[str, Any]:
+    values: dict[str, Any] = {
+        "name": "fixture",
+        "purpose": "offline trust/capability test",
+        "capability_classes": ["local-read"],
+        "command_pin": "/bin/fixture",
+        "args_pin": ["--fixture"],
+    }
+    values.update(overrides)
+    return values
+
+
+def test_agy_mcp_grant_requires_explicit_capability_classes() -> None:
+    values = _seatbelt_stdio_grant_kwargs()
+    values.pop("capability_classes")
+    with pytest.raises(ValueError, match="required|capability_classes must be nonempty"):
+        AgyMcpServerGrantConfig(**values)
+
+
+def test_agy_mcp_t0_policy_rejects_grants() -> None:
+    grant = AgyMcpServerGrantConfig(**_seatbelt_stdio_grant_kwargs())
+    with pytest.raises(ValueError, match="t0-ephemeral.*cannot carry grants"):
+        AgyMcpPolicyConfig(grants=[grant])
+
+
+def test_agy_mcp_t1_accepts_only_contained_stdio_local_read() -> None:
+    grant = AgyMcpServerGrantConfig(**_seatbelt_stdio_grant_kwargs())
+    policy = AgyMcpPolicyConfig(
+        trust_class="t1-persistent-provisional",
+        grants=[grant],
+    )
+    assert policy.grants[0].capability_classes == ["local-read"]
+
+    http_grant = AgyMcpServerGrantConfig(
+        name="remote",
+        purpose="offline trust/capability test",
+        transport="http",
+        capability_classes=["local-read"],
+        allow_unfiltered_http=True,
+    )
+    with pytest.raises(ValueError, match="t1 agy MCP grants"):
+        AgyMcpPolicyConfig(trust_class="t1-persistent-provisional", grants=[http_grant])
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"child_containment": {"backend": "none"}, "accept_unsandboxed_child": True},
+        {"child_containment": {"network": "endpoints", "endpoints": ["localhost:8900"]}},
+        {"child_containment": {"write_roots": ["/tmp"]}, "capability_classes": ["local-write"]},
+        {"allow_harness_api_key": True},
+    ],
+)
+def test_agy_mcp_t1_rejects_broader_child_or_secret_posture(overrides: dict[str, Any]) -> None:
+    grant = AgyMcpServerGrantConfig(**_seatbelt_stdio_grant_kwargs(**overrides))
+    with pytest.raises(ValueError, match="t1"):
+        AgyMcpPolicyConfig(trust_class="t1-persistent-provisional", grants=[grant])
+
+
+def test_agy_mcp_trust_ceiling_matrix_is_enforced() -> None:
+    memory_read = AgyMcpServerGrantConfig(
+        **_seatbelt_stdio_grant_kwargs(
+            capability_classes=["memory-read"],
+            accept_provider_data_exposure=True,
+        )
+    )
+    policy = AgyMcpPolicyConfig(
+        trust_class="t2-trusted-persistent",
+        grants=[memory_read],
+    )
+    assert policy.trust_class == "t2-trusted-persistent"
+
+    memory_write = AgyMcpServerGrantConfig(
+        **_seatbelt_stdio_grant_kwargs(
+            capability_classes=["memory-write"],
+            accept_provider_data_exposure=True,
+            accept_memory_write_risk=True,
+        )
+    )
+    with pytest.raises(ValueError, match="exceeds t2-trusted-persistent"):
+        AgyMcpPolicyConfig(trust_class="t2-trusted-persistent", grants=[memory_write])
+
+    policy = AgyMcpPolicyConfig(
+        trust_class="t3-high-trust-persistent",
+        grants=[memory_write],
+    )
+    assert policy.grants[0].accept_memory_write_risk is True
+
+
+@pytest.mark.parametrize(
+    ("capability", "ack_field", "overrides"),
+    [
+        ("memory-read", "accept_provider_data_exposure", {}),
+        ("memory-write", "accept_memory_write_risk", {"accept_provider_data_exposure": True}),
+        ("mesh", "accept_external_side_effects", {}),
+        ("body", "accept_high_impact_local_mutation", {}),
+        (
+            "external-remote",
+            "accept_exceptional_external",
+            {
+                "accept_external_data_egress": True,
+                "allow_child_https_outbound": True,
+                "child_containment": {"network": "https-outbound"},
+            },
+        ),
+    ],
+)
+def test_agy_mcp_capability_acknowledgements_are_required(
+    capability: str, ack_field: str, overrides: dict[str, Any]
+) -> None:
+    values = _seatbelt_stdio_grant_kwargs(capability_classes=[capability], **overrides)
+    with pytest.raises(ValueError, match=f"requires {ack_field}=true"):
+        AgyMcpServerGrantConfig(**values)
+
+
+def test_agy_mcp_inert_acknowledgement_is_rejected() -> None:
+    with pytest.raises(ValueError, match="inert accept_provider_data_exposure"):
+        AgyMcpServerGrantConfig(**_seatbelt_stdio_grant_kwargs(accept_provider_data_exposure=True))
+
+
+def test_agy_mcp_stdio_mutating_capability_requires_seatbelt() -> None:
+    with pytest.raises(ValueError, match="require seatbelt child containment"):
+        AgyMcpServerGrantConfig(
+            **_seatbelt_stdio_grant_kwargs(
+                capability_classes=["local-write"],
+                accept_unsandboxed_child=True,
+                child_containment={"backend": "none"},
+            )
+        )
+
+
+def test_agy_mcp_stdio_external_remote_requires_exact_outbound_posture() -> None:
+    base = {
+        "capability_classes": ["external-remote"],
+        "accept_external_data_egress": True,
+        "accept_exceptional_external": True,
+    }
+    with pytest.raises(ValueError, match="network=https-outbound"):
+        AgyMcpServerGrantConfig(**_seatbelt_stdio_grant_kwargs(**base))
+
+    grant = AgyMcpServerGrantConfig(
+        **_seatbelt_stdio_grant_kwargs(
+            **base,
+            allow_child_https_outbound=True,
+            child_containment={"network": "https-outbound"},
+        )
+    )
+    assert grant.child_containment.network == "https-outbound"
+
+
+def test_agy_mcp_direct_http_capability_restrictions() -> None:
+    with pytest.raises(ValueError, match="may declare only local-read or external-remote"):
+        AgyMcpServerGrantConfig(
+            name="remote",
+            purpose="offline trust/capability test",
+            transport="http",
+            capability_classes=["memory-read"],
+            accept_provider_data_exposure=True,
+            allow_unfiltered_http=True,
+        )
+
+    grant = AgyMcpServerGrantConfig(
+        name="remote",
+        purpose="offline trust/capability test",
+        transport="http",
+        capability_classes=["external-remote"],
+        accept_external_data_egress=True,
+        accept_exceptional_external=True,
+        allow_unfiltered_http=True,
+    )
+    assert grant.transport == "http"
+
+
+def test_agy_mcp_policy_digest_and_evidence_summary_are_privacy_minimized() -> None:
+    secretish_purpose = "operator private purpose text"
+    grant = AgyMcpServerGrantConfig(
+        **_seatbelt_stdio_grant_kwargs(
+            purpose=secretish_purpose,
+            capability_classes=["memory-read", "local-write"],
+            accept_provider_data_exposure=True,
+            grant_ref="operator-decision-ref",
+            profile_label="private-profile-name",
+            tools=["probe.memory_read"],
+            env_allowlist=["SAFE_VALUE"],
+            child_containment={"read_roots": ["/tmp"], "write_roots": ["/tmp"]},
+        )
+    )
+    policy = AgyMcpPolicyConfig(
+        trust_class="t2-trusted-persistent",
+        grants=[grant],
+        default_request_timeout_s=12.0,
+    )
+    same = AgyMcpPolicyConfig(
+        trust_class="t2-trusted-persistent",
+        grants=[grant],
+        default_request_timeout_s=12.0,
+    )
+    assert policy.policy_digest() == same.policy_digest()
+
+    summary = policy.evidence_summary()
+    encoded = json.dumps(summary, sort_keys=True)
+    assert summary["schema"] == "agy-mcp-policy-evidence/v1"
+    assert summary["policy_sha256"] == policy.policy_digest()
+    assert summary["grant_count"] == 1
+    evidence_grant = summary["grants"][0]
+    assert evidence_grant["name"] == "fixture"
+    assert evidence_grant["capability_enforcement"] == "stdio-tool-mediated"
+    assert evidence_grant["capability_classes"] == ["local-write", "memory-read"]
+    assert evidence_grant["grant_ref_present"] is True
+    assert evidence_grant["profile_label_present"] is True
+    assert evidence_grant["tools_count"] == 1
+    assert evidence_grant["child_containment"]["read_root_count"] == 1
+
+    forbidden = [
+        secretish_purpose,
+        "operator-decision-ref",
+        "private-profile-name",
+        "probe.memory_read",
+        "SAFE_VALUE",
+        "/bin/fixture",
+        "/tmp",
+    ]
+    for value in forbidden:
+        assert value not in encoded
+
+
+def test_agy_mcp_direct_http_evidence_marks_declared_only_capability() -> None:
+    grant = AgyMcpServerGrantConfig(
+        name="remote",
+        purpose="offline evidence test",
+        transport="http",
+        capability_classes=["local-read"],
+        allow_unfiltered_http=True,
+    )
+    policy = AgyMcpPolicyConfig(trust_class="t2-trusted-persistent", grants=[grant])
+    assert policy.evidence_summary()["grants"][0]["capability_enforcement"] == "http-declared-only"
+
+
+def test_agy_mcp_remote_http_requires_external_remote_capability() -> None:
+    with pytest.raises(ValueError, match="remote HTTP.*external-remote"):
+        AgyMcpServerGrantConfig(
+            name="remote",
+            purpose="offline trust/capability test",
+            transport="http",
+            capability_classes=["local-read"],
+            allow_unfiltered_http=True,
+            allow_remote_http=True,
+        )

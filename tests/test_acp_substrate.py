@@ -260,15 +260,19 @@ def test_agy_inline_mcp_drift_reconciles_removed_bridge_before_returning(
     agent_bin.chmod(0o755)
     fixture = Path(__file__).parents[1] / "probes" / "synthetic_mcp_server.py"
     policy = AgyMcpPolicyConfig(
+        trust_class="t2-trusted-persistent",
         grants=[
             AgyMcpServerGrantConfig(
                 name="fixture",
                 purpose="inline drift regression fixture",
+                capability_classes=["local-read"],
+                command_pin=sys.executable,
+                args_pin=[str(fixture)],
                 accept_unsandboxed_child=True,
                 child_containment={"backend": "none"},
                 tools=["probe.echo"],
             )
-        ]
+        ],
     )
     substrate = _agy_test_profile(tmp_path, mcp_policy=policy)
     client = AcpClient(
@@ -440,14 +444,16 @@ def test_agy_create_session_sends_only_http_mcp_wire(monkeypatch, tmp_path: Path
     agent_bin.write_text("#!/bin/sh\n")
     agent_bin.chmod(0o755)
     http_policy = AgyMcpPolicyConfig(
+        trust_class="t2-trusted-persistent",
         grants=[
             AgyMcpServerGrantConfig(
                 name="fixture-http",
                 purpose="offline direct HTTP substrate test",
                 transport="http",
+                capability_classes=["local-read"],
                 allow_unfiltered_http=True,
             )
-        ]
+        ],
     )
     client = AcpClient(
         agent_bin=agent_bin,
@@ -870,15 +876,19 @@ def test_acp_engine_wires_agy_mcp_policy_and_update_wrapper(tmp_path: Path) -> N
     agent_bin.write_text("#!/bin/sh\n")
     agent_bin.chmod(0o755)
     policy = AgyMcpPolicyConfig(
+        trust_class="t2-trusted-persistent",
         grants=[
             AgyMcpServerGrantConfig(
                 name="fixture",
                 purpose="engine wiring fixture",
+                capability_classes=["local-read"],
+                command_pin=sys.executable,
+                args_pin=[str(Path(__file__).parents[1] / "probes" / "synthetic_mcp_server.py")],
                 accept_unsandboxed_child=True,
                 child_containment={"backend": "none"},
                 tools=["probe.echo"],
             )
-        ]
+        ],
     )
     config = EngineConfig(
         kind="acp",

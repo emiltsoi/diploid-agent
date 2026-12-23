@@ -4,6 +4,16 @@
 
 ### Added
 
+- **agy MCP trust/capability policy schema**: agy MCP policy now has an
+  explicit neutral trust class (`t0` through `t3`) and every server grant
+  must declare exact capability classes. Trust classes are only ceilings;
+  they never imply grants. Memory, mesh, self-state/control-plane, and
+  exceptional external capabilities require exact acknowledgements, stdio
+  grants require exact command/argv pins, wildcard tool grants are invalid,
+  and remote HTTP transport acceptance requires an explicit external-remote
+  capability declaration. Policies expose a canonical digest plus a
+  privacy-minimized `agy-mcp-policy-evidence/v1` summary surface.
+
 - **Server-reported ACP context truth**: standard `usage_update`
   notifications are captured centrally per exact session as privacy-safe
   scalar snapshots. Context-window resolution now prefers explicit
@@ -12,6 +22,11 @@
   historical observations denied as live truth.
 
 ### Changed
+
+- **agy MCP policy migration**: existing non-empty agy MCP grant configs must
+  add an explicit trust class, capability classes, and exact stdio launch
+  pins; wildcard `tools=["*"]` grants must be re-enumerated as exact tool
+  names. The empty default-deny policy is unchanged.
 
 - **Context occupancy semantics**: fresh server-reported `used` tokens are
   preferred for occupancy and pressure when valid, falling back to the
