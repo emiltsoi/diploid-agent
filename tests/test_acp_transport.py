@@ -319,7 +319,7 @@ def test_start_transport_rejects_wrong_agy_agent_identity(monkeypatch: Any, tmp_
     transport = _make_transport()
     transport._loop = asyncio.new_event_loop()
     transport._client.substrate = AgySubstrateProfile(
-        seat_root=tmp_path / "seat", state_layout="isolated-seat"
+        seat_root=tmp_path / "seat", state_layout="isolated-seat", containment="none"
     )
 
     async def fake_call(method: str, params: Any, timeout: float | None = None) -> Any:
