@@ -425,6 +425,7 @@ class TurnPipeline(TurnComponent):
             notice = rehydrate_notice if notice is None else f"{rehydrate_notice}\n\n{notice}"
 
         latency = time.perf_counter() - turn_start
+        context_usage = self.runtime._latest_server_context_usage(session_id)
         turn_metrics = self.runtime._runtime_metrics._record_turn_metrics(
             chat_id,
             turn_number,
@@ -432,6 +433,7 @@ class TurnPipeline(TurnComponent):
             result.usage,
             latency,
             prompt_chars=outcome.prompt_chars,
+            context_usage=context_usage,
         )
 
         mcp_names = self.runtime._mcp_skills._active_mcp_server_names(chat_id)
@@ -487,6 +489,13 @@ class TurnPipeline(TurnComponent):
                 # value with an unobserved one.
                 if result.applied_effort is not None:
                     record.applied_effort = result.applied_effort
+
+            if record is not None and context_usage is not None:
+                # Persist the same privacy-safe snapshot that went into turn
+                # metrics. Its freshness label is evidence, not standalone
+                # proof: runtime resolution revalidates it against the live
+                # transport before allowing it to drive pressure.
+                record.server_context_usage = dict(context_usage)
 
             record.consume_turn_number()
             record.updated_at = time.time()

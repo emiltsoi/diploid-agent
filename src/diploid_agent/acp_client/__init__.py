@@ -17,8 +17,10 @@ from diploid_agent.acp_client.substrate import (
 )
 from diploid_agent.acp_client.substrate_home import SubstrateHome
 from diploid_agent.acp_client.types import (
+    ACP_CONTEXT_USAGE_SOURCE,
     AcpCompactionEvent,
     AcpCompactionResult,
+    AcpContextUsage,
     AcpPromptResult,
     _Prompt,
 )
@@ -29,9 +31,11 @@ from diploid_agent.acp_client.utils import (
 )
 
 __all__ = [
+    "ACP_CONTEXT_USAGE_SOURCE",
     "AcpClient",
     "AcpCompactionEvent",
     "AcpCompactionResult",
+    "AcpContextUsage",
     "AcpError",
     "AcpLifecycleLog",
     "AcpMcpError",

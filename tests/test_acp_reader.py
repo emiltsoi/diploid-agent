@@ -37,6 +37,7 @@ BIG_LINE = int(os.environ.get("FAKE_ACP_BIG_LINE", "0"))
 GARBAGE = os.environ.get("FAKE_ACP_GARBAGE", "0") == "1"
 COMPACTION_GARBAGE = os.environ.get("FAKE_ACP_COMPACTION_GARBAGE", "0") == "1"
 UPDATES = int(os.environ.get("FAKE_ACP_UPDATES", "0"))
+USAGE = os.environ.get("FAKE_ACP_USAGE", "0") == "1"
 HANG_METHODS = set(
     m for m in os.environ.get("FAKE_ACP_HANG_METHODS", "").split(",") if m
 )
@@ -98,6 +99,16 @@ for raw in sys.stdin.buffer:
                     "sessionUpdate": "tool_call_update",
                     "toolCallId": "t-1",
                     "rawOutput": "x" * BIG_LINE,
+                },
+            }})
+        if USAGE:
+            _send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 10472,
+                    "size": 262000,
+                    "_meta": {"cognition.ai/inputTokens": 10361},
                 },
             }})
         _send({"jsonrpc": "2.0", "method": "session/update", "params": {
@@ -371,6 +382,60 @@ def test_send_message_smoke(fake_acp: Path) -> None:
         assert result.reply == "ok"
         assert result.stop_reason == "end_turn"
         assert client.health()
+    finally:
+        client.close()
+
+
+def test_usage_update_is_captured_end_to_end(
+    fake_acp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prompt-time wire update becomes fresh live-transport context truth."""
+    monkeypatch.setenv("FAKE_ACP_USAGE", "1")
+    client = _make_client(fake_acp)
+    try:
+        result = client.send_message("s-1", "hi")
+        assert result.reply == "ok"
+
+        snapshot = client.latest_context_usage("s-1")
+        assert snapshot is not None
+        assert snapshot.used == 10472
+        assert snapshot.size == 262000
+        assert snapshot.transport_generation == client._transport.generation
+        assert snapshot.is_fresh
+        assert snapshot.source == "server_reported_usage_update"
+    finally:
+        client.close()
+
+
+def test_usage_truth_crosses_restart_as_historical_until_post_generation_update(
+    fake_acp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real transport generation boundary degrades old truth; new wire truth restores it."""
+    monkeypatch.setenv("FAKE_ACP_USAGE", "1")
+    client = _make_client(fake_acp)
+    try:
+        result = client.send_message("s-1", "hi")
+        assert result.reply == "ok"
+        first = client.latest_context_usage("s-1")
+        assert first is not None
+        assert first.is_fresh
+        first_generation = first.transport_generation
+
+        client.restart_transport()
+
+        historical = client.latest_context_usage("s-1")
+        assert historical is not None
+        assert historical.transport_generation == first_generation
+        assert historical.transport_generation != client._transport.generation
+        assert historical.freshness == "stale"
+        assert historical.staleness_reason == "transport_generation_changed"
+
+        result = client.send_message("s-1", "hi again")
+        assert result.reply == "ok"
+        restored = client.latest_context_usage("s-1")
+        assert restored is not None
+        assert restored.transport_generation == client._transport.generation
+        assert restored.is_fresh
     finally:
         client.close()
 

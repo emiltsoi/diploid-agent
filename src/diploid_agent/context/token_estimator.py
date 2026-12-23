@@ -11,6 +11,11 @@ from collections.abc import Callable
 from typing import Any, ClassVar
 
 from diploid_agent.config import Config
+from diploid_agent.context_window import (
+    CONTEXT_WINDOW_SOURCE_SERVER,
+    ContextWindowResolution,
+    resolve_context_window,
+)
 from diploid_agent.models import SessionRecord
 from diploid_agent.persona_composer import identity_anchor
 
@@ -33,9 +38,11 @@ class TokenEstimator:
         self,
         config: Config,
         context_window_fn: Callable[[str], int | None] | None = None,
+        context_window_resolver: Callable[[SessionRecord], ContextWindowResolution] | None = None,
     ) -> None:
         self.config = config
         self.context_window_fn = context_window_fn
+        self.context_window_resolver = context_window_resolver
 
     def chars_per_token(self, model: str | None, record: SessionRecord | None = None) -> float:
         """Return a character-to-token ratio for `model`.
@@ -71,35 +78,95 @@ class TokenEstimator:
                 return ratio
         return 4.0
 
-    def context_window_for(self, model: str | None) -> int | None:
+    def context_window_resolution(
+        self,
+        record: SessionRecord | None,
+        *,
+        model: str | None = None,
+    ) -> ContextWindowResolution:
+        """Resolve the applicable context window and its provenance.
+
+        Runtime injects a session-aware resolver. Standalone builder tests and
+        other legacy callers keep the historical model-only callback path,
+        with the explicit config override still taking precedence.
+        """
+        if (
+            self.context_window_resolver is not None
+            and record is not None
+            and (model is None or model == record.model)
+        ):
+            return self.context_window_resolver(record)
+
+        resolved_model = model or (record.model if record else None)
+
+        def catalog_lookup(name: str) -> int | None:
+            if self.context_window_fn is not None:
+                return self.context_window_fn(name)
+            return None
+
+        return resolve_context_window(
+            model=resolved_model,
+            session_id=record.session_id if record else None,
+            explicit_override=self.config.engine.context_window,
+            catalog_lookup=catalog_lookup,
+            persisted_usage=(record.server_context_usage if record is not None else None),
+        )
+
+    def context_window_for(
+        self, model: str | None, record: SessionRecord | None = None
+    ) -> int | None:
         """Resolve the context window for a model, if known."""
-        if self.context_window_fn is not None and model:
-            return self.context_window_fn(model)
-        return self.config.engine.context_window
+        return self.context_window_resolution(record, model=model).tokens
 
     def context_pressure(self, record: SessionRecord | None) -> dict[str, Any]:
         """Return context-window pressure metrics for the current record.
 
-        Uses the cumulative token count as the primary pressure signal and the
-        last turn's input tokens as the secondary signal.  When the context
-        window size is unknown, both percentages are zero.
+        Fresh server-reported ``used`` is the preferred occupancy numerator.
+        The prompt response's ``inputTokens`` measurement remains visible and
+        is the fallback when server truth is absent, stale, or historical.
         """
-        context_window = self.context_window_for(record.model if record else None)
+        resolution = self.context_window_resolution(record)
+        context_window = resolution.tokens
         cumulative = (record.cumulative_metrics or {}) if record else {}
         last_turn = (record.last_turn_metrics or {}) if record else {}
 
+        prompt_input_tokens = last_turn.get("input_tokens", 0) or 0
+        server_used = resolution.server_used if resolution.server_usage_fresh else None
+        if server_used is not None:
+            occupancy_tokens = server_used
+            occupancy_source = CONTEXT_WINDOW_SOURCE_SERVER
+        elif prompt_input_tokens:
+            occupancy_tokens = prompt_input_tokens
+            occupancy_source = "prompt_response_input_tokens"
+        else:
+            occupancy_tokens = 0
+            occupancy_source = "unknown"
+
         result: dict[str, Any] = {
             "context_window": context_window,
+            "window_source": resolution.source,
+            "window_divergence": resolution.divergence,
+            "server_context_usage": resolution.server_usage,
+            "server_usage_state": resolution.server_usage_state,
+            "server_usage_fresh": resolution.server_usage_fresh,
+            "server_used_tokens": server_used,
+            "prompt_input_tokens": prompt_input_tokens,
+            "occupancy_tokens": occupancy_tokens,
+            "occupancy_source": occupancy_source,
             "cumulative_ratio": 0.0,
+            # ``input_ratio`` keeps its historical prompt-response meaning;
+            # ``occupancy_ratio`` is the pressure signal and may instead be
+            # fresh server-reported occupancy.
             "input_ratio": 0.0,
+            "occupancy_ratio": 0.0,
         }
         if not context_window:
             return result
 
         total = cumulative.get("total_tokens", 0) or 0
-        input_tokens = last_turn.get("input_tokens", 0) or 0
         result["cumulative_ratio"] = round(total / context_window, 4)
-        result["input_ratio"] = round(input_tokens / context_window, 4)
+        result["input_ratio"] = round(prompt_input_tokens / context_window, 4)
+        result["occupancy_ratio"] = round(occupancy_tokens / context_window, 4)
         return result
 
     def estimate_next_prompt_tokens(

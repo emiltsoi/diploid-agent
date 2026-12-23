@@ -488,14 +488,23 @@ class TelegramCommandMixin:
 
         ctx = data.get("context_usage") or {}
         context_window = ctx.get("context_window")
+        window_source = ctx.get("window_source") or "unknown"
         if context_window:
-            lines.append(f"Context window: {context_window} tokens")
+            lines.append(f"Context window: {context_window} tokens (source: {window_source})")
+        else:
+            lines.append("Context window: unknown")
+        if context_window:
             last_turn = ctx.get("last_turn") or {}
             if last_turn.get("input_percent") is not None:
                 stop_reason = last_turn.get("stop_reason")
                 stop_note = f" (stopped: {stop_reason})" if stop_reason else ""
+                occupancy_percent = last_turn.get(
+                    "occupancy_percent", last_turn.get("input_percent", 0)
+                )
+                occupancy_source = last_turn.get("occupancy_source") or "unknown"
                 lines.append(
                     f"Last turn: {last_turn['input_percent']}% input, "
+                    f"{occupancy_percent}% occupied ({occupancy_source}), "
                     f"{last_turn.get('total_percent', 0)}% total "
                     f"({last_turn.get('available_tokens', 0)} available){stop_note}"
                 )

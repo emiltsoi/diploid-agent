@@ -34,6 +34,11 @@ class SessionRecord:
     cumulative_metrics: dict[str, Any] | None = None
     last_turn_metrics: dict[str, Any] | None = None
     first_turn_metrics: dict[str, Any] | None = None
+    # Latest privacy-safe server-reported context usage observed for this
+    # record's exact ACP session. The persisted snapshot is evidence across
+    # restarts, not proof of current transport-generation freshness; live
+    # pressure decisions must revalidate it through the engine accessor.
+    server_context_usage: dict[str, Any] | None = None
     enabled_mcp_servers: list[str] | None = None
     disabled_mcp_servers: list[str] | None = None
     enabled_skills: list[str] | None = None

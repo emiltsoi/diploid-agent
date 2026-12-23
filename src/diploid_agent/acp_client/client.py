@@ -35,6 +35,7 @@ from diploid_agent.acp_client.transport import AcpTransport
 from diploid_agent.acp_client.types import (
     AcpCompactionEvent,
     AcpCompactionResult,
+    AcpContextUsage,
     AcpPromptResult,
     _Prompt,
 )
@@ -427,6 +428,33 @@ class AcpClient:
             self._state._replay_warned.discard(session_id)
             return self._state._session_replay.pop(session_id, [])
 
+    def latest_context_usage(self, session_id: str) -> AcpContextUsage | None:
+        """Return the latest privacy-safe context-usage snapshot for a session.
+
+        The snapshot contains only the scalar usage measurements, observation
+        times, transport generation, freshness, and source label; raw update
+        content and ``_meta`` are never exposed here. Freshness is evaluated
+        against the live transport at read time: a same-generation measurement
+        remains usable only while that transport process is still live, while
+        a generation mismatch degrades the snapshot to historical evidence.
+        """
+        if not isinstance(session_id, str) or not session_id:
+            return None
+        with self._state._lock:
+            snapshot = self._state._context_usage.get(session_id)
+            if snapshot is None or not snapshot.is_fresh:
+                return snapshot
+
+            reason: str | None = None
+            if snapshot.transport_generation != self._state.generation:
+                reason = "transport_generation_changed"
+            elif not self._transport_live_for_context_usage_locked():
+                reason = "transport_not_live"
+            if reason is not None:
+                snapshot = snapshot.with_staleness(reason)
+                self._state._context_usage[session_id] = snapshot
+            return snapshot
+
     def resume_session(
         self,
         session_id: str,
@@ -722,6 +750,41 @@ class AcpClient:
     def _route_update(self, msg: dict[str, Any]) -> None:
         """Route a `session/update` notification to its in-flight prompt."""
         self._transport._route_update(msg)
+
+    def _transport_live_for_context_usage_locked(self) -> bool:
+        """Whether the transport process that owns this generation is live.
+
+        This is structural liveness rather than the transient health flag: a
+        foreground timeout can mark the transport unhealthy without changing
+        which child process/session generation produced a usage measurement.
+        ``_state._lock`` must be held by the caller.
+        """
+        proc = self._state._proc
+        return bool(
+            self._state._initialized
+            and not self._state._terminated
+            and proc is not None
+            and proc.returncode is None
+        )
+
+    def _invalidate_context_usage(self, session_id: str, reason: str) -> None:
+        """Mark one exact session's usage truth stale after a mutation begins."""
+        if not isinstance(session_id, str) or not session_id:
+            return
+        with self._state._lock:
+            snapshot = self._state._context_usage.get(session_id)
+            if snapshot is not None:
+                self._state._context_usage[session_id] = snapshot.with_staleness(reason)
+
+    def _mark_context_usage_generation_boundary(self) -> None:
+        """Degrade fresh snapshots whose transport generation is now historical."""
+        with self._state._lock:
+            generation = self._state.generation
+            for session_id, snapshot in list(self._state._context_usage.items()):
+                if snapshot.transport_generation != generation:
+                    self._state._context_usage[session_id] = snapshot.with_staleness(
+                        "transport_generation_changed"
+                    )
 
     def _record_compaction_notification(self, params: dict[str, Any]) -> None:
         """Record the privacy-safe structural part of a compaction notification.

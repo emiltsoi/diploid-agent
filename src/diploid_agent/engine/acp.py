@@ -12,6 +12,7 @@ from typing import Any
 from diploid_agent.acp_client import (
     AcpClient,
     AcpCompactionResult,
+    AcpContextUsage,
     AcpError,
     AcpLifecycleLog,
     AcpMcpError,
@@ -26,6 +27,7 @@ from diploid_agent.acp_client.substrate import (
     default_substrate_profile,
 )
 from diploid_agent.config import EngineConfig
+from diploid_agent.context_window import ContextWindowResolution, resolve_context_window
 from diploid_agent.engine.base import AgentEngine, TurnRequest, TurnResult
 
 logger = logging.getLogger(__name__)
@@ -277,6 +279,10 @@ class AcpEngine(AgentEngine):
         """Buffered ``session/update`` replays for a session; see client."""
         return self._client.drain_session_replay(session_id)
 
+    def latest_context_usage(self, session_id: str) -> AcpContextUsage | None:
+        """Latest privacy-safe server-reported context usage for ``session_id``."""
+        return self._client.latest_context_usage(session_id)
+
     def resume_session(
         self,
         session_id: str,
@@ -360,14 +366,42 @@ class AcpEngine(AgentEngine):
     def is_acp_error(self, exc: BaseException) -> bool:
         return isinstance(exc, AcpError)
 
-    def model_context_window(self, model: str) -> int | None:
-        """Return the context-window size for ``model`` in tokens.
+    def context_window_resolution(
+        self,
+        model: str,
+        *,
+        session_id: str | None = None,
+        persisted_usage: Any = None,
+    ) -> ContextWindowResolution:
+        """Resolve the applicable context window with source/freshness evidence.
 
-        Uses the configured ``context_window`` override if set, otherwise
-        queries the underlying Devin CLI ``models list`` output and caches it.
+        The explicit ``engine.context_window`` override always wins. Without
+        it, fresh exact-session ``usage_update`` evidence beats the substrate
+        catalog; stale or pre-generation evidence remains visible but never
+        drives the live decision.
         """
-        if self.config.context_window is not None:
-            return self.config.context_window
+        live_usage = self.latest_context_usage(session_id) if session_id else None
+        return resolve_context_window(
+            model=model,
+            session_id=session_id,
+            explicit_override=self.config.context_window,
+            catalog_lookup=self._catalog_model_context_window,
+            live_usage=live_usage,
+            persisted_usage=persisted_usage,
+        )
+
+    def model_context_window(self, model: str, session_id: str | None = None) -> int | None:
+        """Return the context-window size for ``model`` in tokens, if known.
+
+        This preserves the historical narrow accessor while routing it
+        through the same precedence rules as pressure, reporting, and manual
+        fold. ``session_id`` is optional for backwards compatibility; server
+        truth participates only when an exact session is supplied.
+        """
+        return self.context_window_resolution(model, session_id=session_id).tokens
+
+    def _catalog_model_context_window(self, model: str) -> int | None:
+        """Return only the substrate catalog's window for ``model``."""
         if self._context_window_cache is None:
             self._context_window_cache = self._load_model_context_windows()
         canonical = model.replace(".", "-")

@@ -16,6 +16,48 @@ from typing import Any
 # oldest entries is safe.
 _PROMPT_UPDATES_MAXLEN = 256
 
+ACP_CONTEXT_USAGE_SOURCE = "server_reported_usage_update"
+
+
+@dataclasses.dataclass(frozen=True)
+class AcpContextUsage:
+    """Privacy-safe latest server-reported context usage for one ACP session.
+
+    Only the scalar usage measurements and observation metadata are retained.
+    In particular, the wire update's ``_meta`` payload and all message/tool
+    content are deliberately outside this type. ``freshness`` is ``"fresh"``
+    only while the measurement is known to belong to the live session transport
+    and no model/thought-level mutation has since been initiated; otherwise it
+    is ``"stale"`` and ``staleness_reason`` records the first degradation.
+    """
+
+    session_id: str
+    size: int
+    used: int
+    observed_at_wall: float
+    observed_at_monotonic: float
+    transport_generation: int
+    freshness: str = "fresh"
+    staleness_reason: str | None = None
+    source: str = ACP_CONTEXT_USAGE_SOURCE
+
+    @property
+    def is_fresh(self) -> bool:
+        """Whether this frozen read-time snapshot is classified as live truth.
+
+        Freshness is deliberately immutable once emitted. Callers making a
+        later pressure/reporting decision must re-read the client accessor so
+        transport-generation and liveness degradation are re-evaluated instead
+        of relying on a retained object.
+        """
+        return self.freshness == "fresh"
+
+    def with_staleness(self, reason: str) -> AcpContextUsage:
+        """Return a stale copy, preserving the first staleness cause."""
+        if not self.is_fresh:
+            return self
+        return dataclasses.replace(self, freshness="stale", staleness_reason=reason)
+
 
 @dataclasses.dataclass(frozen=True)
 class AcpCompactionEvent:

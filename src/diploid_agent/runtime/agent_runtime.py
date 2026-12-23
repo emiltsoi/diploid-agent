@@ -22,6 +22,11 @@ from diploid_agent.config import (
     WakerConfig,
 )
 from diploid_agent.context import ContextBuilder
+from diploid_agent.context_window import (
+    ContextWindowResolution,
+    context_usage_payload,
+    resolve_context_window,
+)
 from diploid_agent.dispatch import Dispatch, DispatchStore
 from diploid_agent.engine import AgentEngine, build_engine
 from diploid_agent.engine.router import ModelRouter
@@ -177,6 +182,7 @@ class AgentRuntime(RuntimeAPI):
             plugins_fn=lambda: self._plugins,
             context_builder_fn=lambda: self.context_builder,
             notifier_fn=lambda: self.notifier,
+            context_window_resolver=self._context_window_resolution,
         )
 
         # Load external plugin search paths before PluginManager imports anything.
@@ -362,6 +368,7 @@ class AgentRuntime(RuntimeAPI):
             self.skills,
             self._mcp_skills._active_skill_names,
             context_window_fn=self._engine_context_window,
+            context_window_resolver=self._context_window_resolution,
             lifecycle_log=self.lifecycle_log,
             chat_store=self._chat_store,
         )
@@ -499,6 +506,73 @@ class AgentRuntime(RuntimeAPI):
         """
         fn = getattr(self.engine, "model_context_window", None)
         return fn(model) if fn is not None else None
+
+    def _latest_server_context_usage(self, session_id: str | None) -> dict[str, Any] | None:
+        """Return exact-session server usage from the current engine, if any.
+
+        The accessor is read at decision time so its transport-generation and
+        liveness freshness are current. Foreign/malformed evidence is dropped
+        at this boundary rather than allowed into metrics or pressure state.
+        """
+        if not session_id:
+            return None
+        latest = getattr(self.engine, "latest_context_usage", None)
+        if not callable(latest):
+            return None
+        try:
+            payload = context_usage_payload(latest(session_id))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Failed to read server context usage for %s: %s", session_id, exc)
+            return None
+        if payload is None or payload["session_id"] != session_id:
+            return None
+        return payload
+
+    def _context_window_resolution(self, record: SessionRecord | None) -> ContextWindowResolution:
+        """Resolve context-window truth for a session record.
+
+        This is the single runtime precedence path: explicit
+        ``engine.context_window`` first, fresh same-session/same-generation
+        server truth second, substrate catalog third, unknown last. Persisted
+        record evidence is carried as historical evidence only; it never
+        substitutes for a fresh read from the live engine accessor.
+        """
+        model = record.model if record is not None else None
+        session_id = record.session_id if record is not None else None
+        persisted_usage = (
+            getattr(record, "server_context_usage", None) if record is not None else None
+        )
+        engine_resolution = getattr(self.engine, "context_window_resolution", None)
+        if model and callable(engine_resolution):
+            try:
+                return engine_resolution(
+                    model,
+                    session_id=session_id,
+                    persisted_usage=persisted_usage,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Engine context-window resolution failed for %s: %s", model, exc)
+
+        explicit_override = self.config.engine.context_window
+        engine_config = getattr(self.engine, "config", None)
+        if explicit_override is None:
+            explicit_override = getattr(engine_config, "context_window", None)
+
+        def catalog_lookup(name: str) -> int | None:
+            try:
+                return self._engine_context_window(name)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Failed to load catalog context window for %s: %s", name, exc)
+                return None
+
+        return resolve_context_window(
+            model=model,
+            session_id=session_id,
+            explicit_override=explicit_override,
+            catalog_lookup=catalog_lookup,
+            live_usage=self._latest_server_context_usage(session_id),
+            persisted_usage=persisted_usage,
+        )
 
     @property
     def client(self) -> AgentEngine:

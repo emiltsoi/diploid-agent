@@ -177,3 +177,13 @@ class AgentEngine(abc.ABC):
     def model_context_window(self, model: str) -> int | None:
         """Return the model's context-window size in tokens, if known."""
         return None
+
+    def latest_context_usage(self, session_id: str) -> Any | None:
+        """Return the latest server-reported context-usage snapshot, if any.
+
+        Engines that do not expose server occupancy truth return ``None``.
+        Implementations should return only privacy-safe scalar measurements
+        for the exact session; runtime normalization validates shape and
+        provenance before use.
+        """
+        return None

@@ -195,6 +195,14 @@ class AcpSessionOps:
             raise RuntimeError(f"resume call made zero attempts for {method}")
         raise last_exc
 
+    def _invalidate_context_usage_for_config_mutation(
+        self, session_id: str, config_id: str
+    ) -> None:
+        """Invalidate server usage truth before a model/thought mutation is sent."""
+        if config_id not in {"model", "thought_level"}:
+            return
+        self._client._invalidate_context_usage(session_id, f"{config_id}_mutation")
+
     def _rewrite_mcp_configs(self) -> None:
         """Re-write ``mcp_config.json`` before a session-establishing call.
 
@@ -427,6 +435,7 @@ class AcpSessionOps:
         )
         effective = use_model
         try:
+            self._invalidate_context_usage_for_config_mutation(session_id, "model")
             await self._client._call(
                 "session/set_config_option",
                 {"sessionId": session_id, "configId": "model", "value": use_model},
@@ -538,6 +547,7 @@ class AcpSessionOps:
             if applied is not None:
                 self._state._session_efforts[session_id] = applied
             return use_model
+        self._invalidate_context_usage_for_config_mutation(session_id, "model")
         await self._client._call(
             "session/set_config_option",
             {"sessionId": session_id, "configId": "model", "value": use_model},
@@ -580,6 +590,7 @@ class AcpSessionOps:
         stamping must pass ``False`` instead: an unobserved application is
         unknown, and unknown must never persist as if it were truth.
         """
+        self._invalidate_context_usage_for_config_mutation(session_id, config_id)
         result = await self._client._call(
             "session/set_config_option",
             {"sessionId": session_id, "configId": config_id, "value": value},

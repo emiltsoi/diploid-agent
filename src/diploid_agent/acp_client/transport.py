@@ -495,7 +495,16 @@ class AcpTransport:
         self._client._watchdog.stop()
 
     async def _start_transport(self) -> None:
-        self.generation += 1
+        with self._state._lock:
+            self.generation += 1
+        # Server usage truth is scoped to the child-process generation that
+        # reported it; degrade pre-boundary snapshots before the new reader
+        # can replace them with post-generation evidence.
+        mark_generation_boundary = getattr(
+            self._client, "_mark_context_usage_generation_boundary", None
+        )
+        if mark_generation_boundary is not None:
+            mark_generation_boundary()
 
         # Reap the previous generation's callback worker before the new reader
         # exists: stale-transport and watchdog recovery reach here without

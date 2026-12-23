@@ -219,6 +219,8 @@ def test_manual_fold_artifact_schema_and_unknown_window_degradation(tmp_path: Pa
     validate_manifest(artifact.manifest)
     assert artifact.manifest["schema"] == "manual-fold-seam/v1"
     assert artifact.manifest["budget"]["window_known"] is False
+    assert artifact.manifest["budget"]["window_source"] == "nominal_default"
+    assert artifact.manifest["budget"]["applicable_window_tokens"] == 100_000
     assert artifact.manifest["budget"]["fit"] == "degraded_unknown_window"
     assert artifact.manifest["degradation"]["state"] == "pointered"
     assert artifact.manifest["next_safe_action"] == "recall-first"
@@ -227,6 +229,22 @@ def test_manual_fold_artifact_schema_and_unknown_window_degradation(tmp_path: Pa
     assert source_states["self_state"] == "pointer"
     assert "stable synthetic state" not in artifact.restoration_text
     assert "synthetic open item" in artifact.restoration_text
+
+    # v1 artifacts written before window_source existed are still valid;
+    # otherwise a pre-upgrade pending restoration would wedge the chat.
+    legacy = json.loads(json.dumps(artifact.manifest))
+    legacy["budget"].pop("window_source")
+    validate_manifest(legacy)
+
+    missing_required = json.loads(json.dumps(legacy))
+    missing_required["budget"].pop("target_ratio")
+    with pytest.raises(ManualFoldError, match="missing fields target_ratio"):
+        validate_manifest(missing_required)
+
+    unknown_budget_field = json.loads(json.dumps(legacy))
+    unknown_budget_field["budget"]["unexpected"] = True
+    with pytest.raises(ManualFoldError, match="unknown fields unexpected"):
+        validate_manifest(unknown_budget_field)
 
     tampered = json.loads(json.dumps(artifact.manifest))
     tampered["unexpected"] = True

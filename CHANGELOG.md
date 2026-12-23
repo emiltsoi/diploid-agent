@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Server-reported ACP context truth**: standard `usage_update`
+  notifications are captured centrally per exact session as privacy-safe
+  scalar snapshots. Context-window resolution now prefers explicit
+  operator override, then fresh same-session server-reported size, then
+  substrate catalog data, with malformed, cross-session, stale, or
+  historical observations denied as live truth.
+
+### Changed
+
+- **Context occupancy semantics**: fresh server-reported `used` tokens are
+  preferred for occupancy and pressure when valid, falling back to the
+  prompt response's input-token measurement. `input_percent` keeps its
+  historical prompt-input meaning; server usage, occupancy source, and
+  window provenance are reported separately, and `available_tokens` now
+  reflects the selected occupancy measurement.
+
 ## 0.6.19 — 2026-12-23
 
 ### Added

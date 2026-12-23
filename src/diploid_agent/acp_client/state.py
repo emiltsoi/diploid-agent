@@ -23,7 +23,12 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from diploid_agent.acp_client.types import AcpCompactionEvent, _CompactionWaiter, _Prompt
+    from diploid_agent.acp_client.types import (
+        AcpCompactionEvent,
+        AcpContextUsage,
+        _CompactionWaiter,
+        _Prompt,
+    )
 
 
 class _StateAttr:
@@ -67,6 +72,10 @@ class AcpClientState:
     # ``prompt.updates`` instead — reconcile covers custody between resumes,
     # not concurrent custody within one live prompt.
     _session_replay: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    # Latest privacy-safe server-reported context usage per exact session id.
+    # Entries are immutable snapshots; replacement is last-write-wins by client
+    # observation order. Raw wire updates and `_meta` are never retained here.
+    _context_usage: dict[str, AcpContextUsage] = field(default_factory=dict)
     # Privacy-safe compaction lifecycle observations. Raw notification params
     # are never stored here: completed notifications can carry summary text.
     _compaction_events: dict[str, deque[AcpCompactionEvent]] = field(default_factory=dict)

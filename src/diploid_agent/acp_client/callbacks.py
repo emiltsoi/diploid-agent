@@ -10,6 +10,8 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+from diploid_agent.acp_client.types import AcpContextUsage
+
 if TYPE_CHECKING:
     from diploid_agent.acp_client.state import AcpClientState
 
@@ -84,6 +86,44 @@ class AcpCallbackPump:
                 except queue.Empty:
                     break
 
+    def _capture_context_usage(self, session_id: Any, update: Any) -> None:
+        """Cache a valid ``usage_update`` as privacy-safe server context truth.
+
+        The cache is keyed only by the exact ``sessionId`` carried by the
+        ``session/update`` envelope — never by the single-active-prompt routing
+        fallback — so a misrouted/foreign update cannot contaminate another
+        session. Malformed measurements are ignored entirely rather than
+        replacing the last valid observation. ``_meta`` is neither inspected
+        nor retained.
+        """
+        if not isinstance(session_id, str) or not session_id:
+            return
+        if not isinstance(update, dict) or update.get("sessionUpdate") != "usage_update":
+            return
+        # Standard usage updates carry no nested session id. If one is present
+        # anyway, it must exactly agree with the envelope; a conflict is not
+        # usable as same-session truth.
+        nested_session_id = update.get("sessionId", session_id)
+        if nested_session_id != session_id:
+            return
+        size = update.get("size")
+        used = update.get("used")
+        # bool is an int subclass, but it is not an integer measurement.
+        if type(size) is not int or size <= 0:
+            return
+        if type(used) is not int or used < 0:
+            return
+
+        with self._state._lock:
+            self._state._context_usage[session_id] = AcpContextUsage(
+                session_id=session_id,
+                size=size,
+                used=used,
+                observed_at_wall=time.time(),
+                observed_at_monotonic=time.monotonic(),
+                transport_generation=self._state.generation,
+            )
+
     def _route_update(self, msg: dict[str, Any]) -> None:
         """Route a `session/update` notification to its in-flight prompt."""
         params = msg.get("params", {})
@@ -91,6 +131,11 @@ class AcpCallbackPump:
         update = params.get("update", {})
         if not session_id:
             return
+
+        # Capture server-reported context truth centrally before choosing the
+        # prompt/replay route, so prompt-time, pre-prompt, post-load, and
+        # passive updates all use the same validation and exact-session keying.
+        self._capture_context_usage(session_id, update)
 
         with self._state._lock:
             self._state._last_progress_at = time.monotonic()

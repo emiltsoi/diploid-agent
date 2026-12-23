@@ -7,6 +7,12 @@ import time
 from collections import deque
 from typing import TYPE_CHECKING, Any
 
+from diploid_agent.context_window import (
+    CONTEXT_WINDOW_SOURCE_SERVER,
+    ContextWindowResolution,
+    context_usage_payload,
+    resolve_context_window,
+)
 from diploid_agent.models import SessionRecord
 
 if TYPE_CHECKING:
@@ -39,6 +45,7 @@ class RuntimeMetrics:
         plugins_fn: Callable[[], PluginManager],
         context_builder_fn: Callable[[], ContextBuilder],
         notifier_fn: Callable[[], Any],
+        context_window_resolver: Callable[[SessionRecord], ContextWindowResolution] | None = None,
     ) -> None:
         self.metrics = metrics
         self._store = store
@@ -52,6 +59,7 @@ class RuntimeMetrics:
         self._plugins_fn = plugins_fn
         self._context_builder_fn = context_builder_fn
         self._notifier_fn = notifier_fn
+        self._context_window_resolver = context_window_resolver
         self._per_chat_metrics: dict[str, dict[str, Any]] = {}
         self._global_metrics: dict[str, Any] = {
             "turns": 0,
@@ -114,8 +122,14 @@ class RuntimeMetrics:
         usage: dict[str, Any] | None,
         latency_seconds: float,
         prompt_chars: int = 0,
+        context_usage: Any = None,
     ) -> dict[str, Any]:
-        """Record per-turn metrics and update running totals."""
+        """Record per-turn metrics and update running totals.
+
+        Prompt-response token accounting is unchanged. Fresh server-reported
+        occupancy is additive evidence under explicit ``server_context_*``
+        keys, so both measurements remain available after persistence.
+        """
         usage = usage or {}
         turn_metrics = {
             "chat_id": chat_id,
@@ -128,6 +142,12 @@ class RuntimeMetrics:
             "prompt_chars": prompt_chars,
             "latency_seconds": round(latency_seconds, 3),
         }
+        context_usage_payload_dict = context_usage_payload(context_usage)
+        if context_usage_payload_dict is not None:
+            turn_metrics["server_context_usage"] = context_usage_payload_dict
+            if context_usage_payload_dict["freshness"] == "fresh":
+                turn_metrics["server_context_used_tokens"] = context_usage_payload_dict["used"]
+                turn_metrics["server_context_window_tokens"] = context_usage_payload_dict["size"]
 
         with self._lock:
             per_chat = self._per_chat_metrics.setdefault(
@@ -275,32 +295,120 @@ class RuntimeMetrics:
             logger.debug("Hindsight health check failed: %s", exc)
             return False
 
+    def _context_window_resolution_for_record(
+        self, record: SessionRecord
+    ) -> ContextWindowResolution:
+        """Resolve a record's window, falling back to the legacy engine accessor."""
+        if self._context_window_resolver is not None:
+            try:
+                return self._context_window_resolver(record)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(
+                    "Failed to resolve unified context window for %s: %s", record.model, exc
+                )
+
+        def catalog_lookup(model: str) -> int | None:
+            try:
+                context_window_fn = getattr(self.engine, "model_context_window", None)
+                if context_window_fn is not None:
+                    return context_window_fn(model)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Failed to resolve context window for %s: %s", model, exc)
+            return None
+
+        live_usage = None
+        if record.session_id:
+            try:
+                latest = getattr(self.engine, "latest_context_usage", None)
+                if callable(latest):
+                    payload = context_usage_payload(latest(record.session_id))
+                    if payload is not None and payload["session_id"] == record.session_id:
+                        live_usage = payload
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Failed to read context usage for %s: %s", record.session_id, exc)
+
+        explicit_override = self.config.engine.context_window
+        if explicit_override is None:
+            explicit_override = getattr(
+                getattr(self.engine, "config", None), "context_window", None
+            )
+        return resolve_context_window(
+            model=record.model,
+            session_id=record.session_id,
+            explicit_override=explicit_override,
+            catalog_lookup=catalog_lookup,
+            live_usage=live_usage,
+            persisted_usage=getattr(record, "server_context_usage", None),
+        )
+
     def context_usage(self, record: SessionRecord) -> dict[str, Any]:
-        """Return context-window and prompt-budget usage for a chat record."""
-        context_window: int | None = None
-        try:
-            context_window_fn = getattr(self.engine, "model_context_window", None)
-            if context_window_fn is not None:
-                context_window = context_window_fn(record.model)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("Failed to resolve context window for %s: %s", record.model, exc)
+        """Return context-window and prompt-budget usage for a chat record.
+
+        The window's provenance is explicit in the report: a number is never
+        implicitly represented as catalog truth, and unknown remains unknown.
+        Fresh server occupancy is additive to the prompt-response input-token
+        measurement rather than replacing it.
+        """
+        resolution = self._context_window_resolution_for_record(record)
+        context_window = resolution.tokens
 
         last_turn = record.last_turn_metrics or {}
         cumulative = record.cumulative_metrics or {}
 
         def _enrich(turn: dict[str, Any]) -> dict[str, Any]:
             enriched = dict(turn)
+            prompt_input_tokens = turn.get("input_tokens", 0) or 0
+            measured_server_used = turn.get("server_context_used_tokens")
+            if type(measured_server_used) is not int or measured_server_used < 0:
+                measured_server_used = None
+            # A flattened turn measurement proves freshness only at the moment
+            # it was recorded. Current occupancy may use server truth solely
+            # when the live resolver has just revalidated the exact session and
+            # transport generation; otherwise it must fall back to inputTokens.
+            current_server_used = resolution.server_used if resolution.server_usage_fresh else None
+            if current_server_used is not None:
+                occupancy_tokens = current_server_used
+                occupancy_source = CONTEXT_WINDOW_SOURCE_SERVER
+            elif prompt_input_tokens:
+                occupancy_tokens = prompt_input_tokens
+                occupancy_source = "prompt_response_input_tokens"
+            else:
+                occupancy_tokens = 0
+                occupancy_source = "unknown"
+            server_used = (
+                measured_server_used if measured_server_used is not None else current_server_used
+            )
+            enriched["server_used_tokens"] = server_used
+            enriched["server_usage_fresh"] = current_server_used is not None
+            enriched["prompt_input_tokens"] = prompt_input_tokens
+            enriched["occupancy_tokens"] = occupancy_tokens
+            enriched["occupancy_source"] = occupancy_source
             if context_window:
-                input_tokens = turn.get("input_tokens", 0) or 0
                 total_tokens = turn.get("total_tokens", 0) or 0
-                enriched["input_percent"] = round(input_tokens / context_window * 100, 2)
+                prompt_input_percent = round(prompt_input_tokens / context_window * 100, 2)
+                # ``input_percent`` keeps its historical meaning: the prompt
+                # response's input-token measurement. Occupancy is reported
+                # separately so server truth never masquerades as that value.
+                enriched["input_percent"] = prompt_input_percent
+                enriched["prompt_input_percent"] = prompt_input_percent
+                enriched["occupancy_percent"] = round(occupancy_tokens / context_window * 100, 2)
+                if current_server_used is not None:
+                    enriched["server_context_percent"] = round(
+                        current_server_used / context_window * 100, 2
+                    )
                 enriched["total_percent"] = round(total_tokens / context_window * 100, 2)
-                enriched["available_tokens"] = max(0, context_window - input_tokens)
+                enriched["available_tokens"] = max(0, context_window - occupancy_tokens)
             return enriched
 
         return {
             "model": record.model,
             "context_window": context_window,
+            "window_source": resolution.source,
+            "window_divergence": resolution.divergence,
+            "server_context_usage": resolution.server_usage,
+            "server_usage_state": resolution.server_usage_state,
+            "server_usage_fresh": resolution.server_usage_fresh,
+            "server_context_used_tokens": resolution.server_used,
             "last_turn": _enrich(last_turn),
             "cumulative": cumulative,
             "memory_budgets": {

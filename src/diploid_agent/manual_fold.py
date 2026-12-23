@@ -89,6 +89,11 @@ _BUDGET_KEYS = {
     "estimated_tokens",
     "fit",
 }
+# ``window_source`` was added after manual-fold-seam/v1 artifacts first
+# shipped. It remains part of the closed shape when present, but legacy v1
+# manifests without it must continue to validate so pending restorations do
+# not wedge across an upgrade.
+_BUDGET_REQUIRED_KEYS = _BUDGET_KEYS - {"window_source"}
 _DEGRADATION_KEYS = {"state", "overflow", "notes"}
 _SOURCE_KEYS = {
     "id",
@@ -405,10 +410,16 @@ def _open_items_manifest(
     }
 
 
-def _validate_exact_keys(obj: dict[str, Any], allowed: set[str], label: str) -> None:
+def _validate_exact_keys(
+    obj: dict[str, Any],
+    allowed: set[str],
+    label: str,
+    *,
+    required: set[str] | None = None,
+) -> None:
     keys = set(obj)
     unknown = sorted(keys - allowed)
-    missing = sorted(allowed - keys)
+    missing = sorted((allowed if required is None else required) - keys)
     if unknown or missing:
         bits = []
         if unknown:
@@ -426,7 +437,12 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
     if manifest["schema"] != SEAM_SCHEMA:
         raise ManualFoldError(f"unsupported manifest schema {manifest['schema']!r}")
     _validate_exact_keys(manifest["session"], _SESSION_KEYS, "manifest.session")
-    _validate_exact_keys(manifest["budget"], _BUDGET_KEYS, "manifest.budget")
+    _validate_exact_keys(
+        manifest["budget"],
+        _BUDGET_KEYS,
+        "manifest.budget",
+        required=_BUDGET_REQUIRED_KEYS,
+    )
     _validate_exact_keys(manifest["degradation"], _DEGRADATION_KEYS, "manifest.degradation")
     _validate_exact_keys(manifest["open_items"], _OPEN_ITEMS_KEYS, "manifest.open_items")
     _validate_exact_keys(manifest["restoration"], _RESTORATION_KEYS, "manifest.restoration")
@@ -488,6 +504,7 @@ def write_manual_fold(
     config: ManualFoldConfig,
     context_window: int | None,
     chars_per_token: float,
+    window_source: str | None = None,
     now: float | None = None,
 ) -> ManualFoldArtifact:
     """Build and write a deterministic fold artifact pair before session mutation."""
@@ -495,6 +512,7 @@ def write_manual_fold(
     created_at = _iso_time(now)
     conservative_cpt = min(max(chars_per_token, 1.0), 4.0)
     window_known = context_window is not None
+    effective_window_source = "nominal_default" if not window_known else (window_source or "model")
     applicable_window = context_window or config.nominal_window_tokens
     available_window = max(1, applicable_window - config.output_reserve_tokens)
     target_tokens = max(1, int(available_window * config.target_ratio * config.headroom_factor))
@@ -666,7 +684,7 @@ def write_manual_fold(
         "budget": {
             "applicable_window_tokens": applicable_window,
             "window_known": window_known,
-            "window_source": "model" if window_known else "nominal_default",
+            "window_source": effective_window_source,
             "nominal_window_tokens": config.nominal_window_tokens,
             "target_ratio": config.target_ratio,
             "hard_max_ratio": config.hard_max_ratio,

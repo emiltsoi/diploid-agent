@@ -347,6 +347,9 @@ class TurnSession(TurnComponent):
                 or result.usage.get("input_tokens", 0),
                 "prompt_chars": len(prompt),
             }
+        context_usage = self.runtime._latest_server_context_usage(session_id)
+        if context_usage is not None:
+            new_record.server_context_usage = dict(context_usage)
         if plugin_overrides is not None:
             new_record.plugin_overrides = dict(plugin_overrides)
         elif record is not None and record.plugin_overrides is not None:
@@ -671,6 +674,7 @@ class TurnSession(TurnComponent):
                     )
                 mgr = self.runtime._memory_manager(chat_id)
                 estimator = self.runtime.context_builder._token_estimator
+                window_resolution = estimator.context_window_resolution(record)
                 artifact = write_manual_fold(
                     chat_id=chat_id,
                     chat_dir=chat_dir,
@@ -681,8 +685,9 @@ class TurnSession(TurnComponent):
                     open_items_path=chat_dir / "chat_open_items.jsonl",
                     persona_memory_path=mgr.persona_memory_path,
                     config=self.runtime.config.harness.manual_fold,
-                    context_window=estimator.context_window_for(record.model),
+                    context_window=window_resolution.tokens,
                     chars_per_token=estimator.chars_per_token(record.model, record),
+                    window_source=window_resolution.source,
                 )
                 write_pending_marker(chat_dir, artifact)
             except ManualFoldError as exc:

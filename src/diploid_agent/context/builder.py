@@ -21,6 +21,7 @@ from diploid_agent.context.pressure import ContextPressure
 from diploid_agent.context.reply_quote import ReplyQuoteFormatter
 from diploid_agent.context.token_estimator import TokenEstimator
 from diploid_agent.context.wake_context import WakeContext
+from diploid_agent.context_window import ContextWindowResolution
 from diploid_agent.dispatch import Dispatch
 from diploid_agent.memory import MemoryManager, RecallResult
 from diploid_agent.models import PartialTurn, SessionRecord, WakeEvent
@@ -129,6 +130,7 @@ class ContextBuilder:
         skill_manager: SkillManager | None = None,
         active_skill_names: Callable[[str], set[str]] | None = None,
         context_window_fn: Callable[[str], int | None] | None = None,
+        context_window_resolver: Callable[[SessionRecord], ContextWindowResolution] | None = None,
         lifecycle_log: AcpLifecycleLog | None = None,
         chat_store: Any | None = None,
     ) -> None:
@@ -139,7 +141,11 @@ class ContextBuilder:
         self.active_skill_names = active_skill_names
         self.lifecycle_log = lifecycle_log
         self._chat_store = chat_store
-        self._token_estimator = TokenEstimator(config, context_window_fn)
+        self._token_estimator = TokenEstimator(
+            config,
+            context_window_fn,
+            context_window_resolver=context_window_resolver,
+        )
         self._reply_quote = ReplyQuoteFormatter(config, plugin_manager, chat_store)
         # Shared per-chat metrics store.  The harness sets this to its own dict.
         self.metrics: dict[str, dict[str, Any]] = {}
@@ -372,20 +378,23 @@ class ContextBuilder:
     def _context_budget_line(self, record: SessionRecord | None, soul_mode: str) -> str:
         """Return a one-line context budget/pressure indicator.
 
-        Reports the *current session's* occupancy (last turn's input tokens),
-        not lifetime cumulative usage — the latter only grows and is not a
-        measure of how full the context window is.
+        Reports the *current session's* occupancy (fresh server truth when
+        available, otherwise last turn's input tokens), not lifetime cumulative
+        usage — the latter only grows and is not a measure of how full the
+        context window is.
         """
         pressure = self._pressure._context_pressure(record)
         context_window = pressure.get("context_window") or 0
+        window_source = pressure.get("window_source") or "unknown"
+        occupancy_source = pressure.get("occupancy_source") or "unknown"
         if not context_window:
-            return f"[Context mode: {soul_mode}; window unknown]"
-        last_turn = record.last_turn_metrics if record else {}
-        used = int((last_turn or {}).get("input_tokens", 0) or 0)
-        ratio = pressure.get("input_ratio", 0.0)
+            return f"[Context mode: {soul_mode}; window unknown; window source: {window_source}]"
+        used = int(pressure.get("occupancy_tokens", 0) or 0)
+        ratio = pressure.get("occupancy_ratio", pressure.get("input_ratio", 0.0))
         return (
             f"[Context budget: {used}/{context_window} tokens "
-            f"({ratio * 100:.1f}%); mode: {soul_mode}]"
+            f"({ratio * 100:.1f}%); window source: {window_source}; "
+            f"occupancy source: {occupancy_source}; mode: {soul_mode}]"
         )
 
     @staticmethod

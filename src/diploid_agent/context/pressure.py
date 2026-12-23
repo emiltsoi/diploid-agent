@@ -2,8 +2,8 @@
 
 Extracted from ``context/builder.py`` — owns soul-mode selection
 (normal/small/full/fresh) and the force-new-session decision, driven by the
-proactive next-prompt estimate and the last turn's input ratio.  Token math
-lives in ``context/token_estimator.py``.
+proactive next-prompt estimate and current occupancy ratio. Token math lives
+in ``context/token_estimator.py``.
 """
 
 from __future__ import annotations
@@ -70,7 +70,7 @@ class ContextPressure:
 
         pressure = self._context_pressure(record)
         context_window = pressure["context_window"]
-        input_ratio = pressure["input_ratio"]
+        occupancy_ratio = pressure.get("occupancy_ratio", pressure["input_ratio"])
 
         thresholds = self.config.harness
         estimated_ratio = 0.0
@@ -90,11 +90,11 @@ class ContextPressure:
                 return "fresh", True
 
         # Context pressure must reflect the *current* session's occupancy.
-        # `input_ratio` (last turn's input tokens / window) is that signal: the
-        # ACP child reports the full prompt it consumed, including accumulated
-        # history.  `cumulative_ratio` is lifetime chat usage and never resets,
-        # so it must not drive fresh-session decisions.
-        if input_ratio > thresholds.reinject_soul_full_threshold:
+        # Fresh server-reported ``used`` is preferred when available; otherwise
+        # the occupancy ratio falls back to last turn's prompt input tokens.
+        # `cumulative_ratio` is lifetime chat usage and never resets, so it
+        # must not drive fresh-session decisions.
+        if occupancy_ratio > thresholds.reinject_soul_full_threshold:
             return "fresh", True
 
         last_full = self._last_full_soul_turn.get(chat_id, 0)
@@ -103,7 +103,7 @@ class ContextPressure:
 
         if context_window and (
             estimated_ratio > thresholds.reinject_soul_threshold
-            or input_ratio > thresholds.reinject_soul_input_threshold
+            or occupancy_ratio > thresholds.reinject_soul_input_threshold
         ):
             return "small", False
 
