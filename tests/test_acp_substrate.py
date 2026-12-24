@@ -5,12 +5,15 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+import diploid_agent.config as config_module
 from diploid_agent.acp_client import AcpClient, AcpPromptResult, DevinSubstrateProfile
+from diploid_agent.acp_client.sandbox import AcpSandbox
 from diploid_agent.acp_client.substrate import AgySubstrateProfile, ConfigFileMcpDelivery
 from diploid_agent.config import AgyMcpPolicyConfig, AgyMcpServerGrantConfig, EngineConfig
 from diploid_agent.engine.acp import AcpEngine
@@ -922,3 +925,81 @@ def test_devin_engine_mcp_policy_update_fails_cleanly(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError, match="supported only for the agy substrate"):
         engine.update_mcp_policy(AgyMcpPolicyConfig())
+
+
+def test_agy_mcp_update_policy_object_path_rechecks_expiry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    start = datetime.now(UTC)
+    expiry = start + timedelta(hours=1)
+    grant = AgyMcpServerGrantConfig(
+        name="fixture",
+        purpose="offline lifecycle object-path test",
+        capability_classes=["local-read"],
+        command_pin="/bin/fixture",
+        args_pin=["--fixture"],
+        granted_at=start,
+        expires_at=expiry,
+    )
+    monkeypatch.setattr(config_module, "_agy_mcp_now", lambda: start)
+    expiring_policy = AgyMcpPolicyConfig(
+        trust_class="t1-persistent-provisional",
+        grants=[grant],
+    )
+    profile = _agy_test_profile(tmp_path, mcp_policy=AgyMcpPolicyConfig())
+    assert profile.mcp_delivery.policy.grants == []
+
+    monkeypatch.setattr(config_module, "_agy_mcp_now", lambda: expiry)
+    with pytest.raises(ValueError, match="expired grant"):
+        profile.update_mcp_policy(expiring_policy)
+    assert profile.mcp_delivery.policy.grants == []
+    assert profile.mcp_delivery._grant_for(expiring_policy, "fixture", "stdio") is None
+
+
+def test_agy_mcp_expired_grant_reconciles_child_out_and_fails_payload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    start = datetime.now(UTC)
+    expiry = start + timedelta(hours=1)
+    monkeypatch.setattr(config_module, "_agy_mcp_now", lambda: start)
+    fixture = str(Path(__file__).parents[1] / "probes" / "synthetic_mcp_server.py")
+    grant = AgyMcpServerGrantConfig(
+        name="fixture",
+        purpose="offline lifecycle reconcile fixture",
+        capability_classes=["local-read"],
+        command_pin=sys.executable,
+        args_pin=[fixture],
+        accept_unsandboxed_child=True,
+        child_containment={"backend": "none"},
+        methods=["tools/list", "tools/call"],
+        tools=["probe.echo"],
+        granted_at=start,
+        expires_at=expiry,
+    )
+    policy = AgyMcpPolicyConfig(trust_class="t2-trusted-persistent", grants=[grant])
+    profile = _agy_test_profile(tmp_path, mcp_policy=policy)
+    delivery = profile.mcp_delivery
+    sandbox = AcpSandbox()
+    normalized = delivery.normalize(
+        sandbox,
+        [
+            {
+                "name": "fixture",
+                "command": sys.executable,
+                "args": [fixture],
+                "env": [],
+            }
+        ],
+    )
+    try:
+        delivery.prepare_transport(sandbox, normalized)
+        assert delivery._bridge_manager.child_count() == 1
+        assert delivery.new_payload(normalized)[0]["name"] == "fixture"
+
+        monkeypatch.setattr(config_module, "_agy_mcp_now", lambda: expiry)
+        with pytest.raises(RuntimeError, match="not granted"):
+            delivery.new_payload(normalized)
+        delivery.rewrite_before_session(sandbox, normalized)
+        assert delivery._bridge_manager.child_count() == 0
+    finally:
+        delivery.close()

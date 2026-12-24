@@ -53,6 +53,7 @@ class BridgeServerPolicy:
     tools: frozenset[str] = field(default_factory=frozenset)
     request_timeout_s: float | None = None
     tool_timeouts: Mapping[str, float] = field(default_factory=dict)
+    expires_at_epoch: float | None = None
 
     def __post_init__(self) -> None:
         methods = frozenset(str(method) for method in self.methods)
@@ -67,6 +68,8 @@ class BridgeServerPolicy:
                 raise ValueError("bridge tool timeout keys must be exact nonempty tool names")
             _validate_positive_finite(timeout, "bridge tool timeout")
         object.__setattr__(self, "tool_timeouts", MappingProxyType(timeouts))
+        if self.expires_at_epoch is not None and not math.isfinite(self.expires_at_epoch):
+            raise ValueError("bridge expiry timestamp must be finite")
 
     @classmethod
     def exact(
@@ -76,6 +79,7 @@ class BridgeServerPolicy:
         tools: Iterable[str],
         request_timeout_s: float | None = None,
         tool_timeouts: Mapping[str, float] | None = None,
+        expires_at_epoch: float | None = None,
     ) -> BridgeServerPolicy:
         """Build an exact-name restrictive policy."""
         return cls(
@@ -83,6 +87,7 @@ class BridgeServerPolicy:
             tools=frozenset(tools),
             request_timeout_s=request_timeout_s,
             tool_timeouts=MappingProxyType(dict(tool_timeouts or {})),
+            expires_at_epoch=expires_at_epoch,
         )
 
     @classmethod
@@ -107,6 +112,14 @@ class BridgeServerPolicy:
             return self.tool_timeouts[tool]
         return self.request_timeout_s
 
+    def expired(self, now: float | None = None) -> bool:
+        """Return whether the bridged grant has expired at the wall clock."""
+        if self.expires_at_epoch is None:
+            return False
+        import time
+
+        return (time.time() if now is None else now) >= self.expires_at_epoch
+
 
 def _validate_positive_finite(value: float, field_name: str) -> None:
     if value <= 0 or not math.isfinite(value):
@@ -119,6 +132,7 @@ def _empty_policy_counter() -> dict[str, Any]:
         "tools": {"allowed": 0, "denied": 0},
         "notifications": {"allowed": 0, "denied": 0},
         "timeouts": 0,
+        "expired": 0,
     }
 
 
@@ -445,6 +459,8 @@ class McpHttpBridgeManager:
             counter = self._policy_counters.setdefault(name, _empty_policy_counter())
             if category == "timeouts":
                 counter["timeouts"] += 1
+            elif category == "expired":
+                counter["expired"] += 1
             elif outcome is not None:
                 counter[category][outcome] += 1
 
@@ -458,15 +474,18 @@ class McpHttpBridgeManager:
 
     @staticmethod
     def _policy_denial(
-        request: dict[str, Any], *, notification: bool
+        request: dict[str, Any], *, notification: bool, reason: str | None = None
     ) -> tuple[int, dict[str, Any]]:
+        data: dict[str, Any] = {"diploid_policy_deny": True}
+        if reason is not None:
+            data["reason"] = reason
         payload = {
             "jsonrpc": "2.0",
             "id": None if notification else request.get("id"),
             "error": {
                 "code": _POLICY_DENY_CODE,
                 "message": "MCP request denied by containment policy",
-                "data": {"diploid_policy_deny": True},
+                "data": data,
             },
         }
         return (403 if notification else 200), payload
@@ -522,6 +541,10 @@ class McpHttpBridgeManager:
                 "id": request.get("id"),
                 "error": {"code": -32000, "message": "stdio MCP server is not running"},
             }
+
+        if policy.expired():
+            self._increment_policy_counter(name, "expired")
+            return self._policy_denial(request, notification="id" not in request, reason="expired")
 
         notification = "id" not in request
         raw_method = request.get("method")

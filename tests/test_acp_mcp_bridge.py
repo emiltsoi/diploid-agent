@@ -1370,6 +1370,7 @@ def test_policy_counters_are_shaped_counts_without_sensitive_content() -> None:
                 "tools": {"allowed": 1, "denied": 1},
                 "notifications": {"allowed": 0, "denied": 1},
                 "timeouts": 0,
+                "expired": 0,
             }
         }
         serialized = json.dumps(counters)
@@ -1610,3 +1611,55 @@ def test_concurrent_policy_updates_are_serialized_through_bridge_reconcile(
         release_first_reconcile.set()
         executor.shutdown(wait=True)
         delivery.close()
+
+
+def test_expired_bridge_policy_denies_before_method_and_tool_filters() -> None:
+    manager = McpHttpBridgeManager(request_timeout=5.0)
+    policy = BridgeServerPolicy.exact(
+        methods=["tools/call"],
+        tools=["probe.echo"],
+        expires_at_epoch=time.time() - 0.1,
+    )
+    try:
+        manager.reconcile({"fixture": _fixture_spec()}, {"fixture": policy})
+        status, payload = manager.handle_post(
+            "/mcp/fixture",
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "probe.echo", "arguments": {"text": "no"}},
+                }
+            ).encode(),
+        )
+        assert status == 200
+        assert payload["error"]["data"] == {"diploid_policy_deny": True, "reason": "expired"}
+        counters = manager.policy_counters()["fixture"]
+        assert counters["expired"] == 1
+        assert counters["methods"]["allowed"] == 0
+        assert counters["tools"]["allowed"] == 0
+    finally:
+        manager.stop_all()
+
+
+def test_expired_bridge_policy_denies_notifications_and_boundary_is_inclusive() -> None:
+    expiry = time.time() - 0.1
+    policy = BridgeServerPolicy.exact(
+        methods=["notifications/probe"],
+        tools=[],
+        expires_at_epoch=expiry,
+    )
+    assert policy.expired(now=expiry) is True
+    manager = McpHttpBridgeManager(request_timeout=5.0)
+    try:
+        manager.reconcile({"fixture": _fixture_spec()}, {"fixture": policy})
+        status, payload = manager.handle_post(
+            "/mcp/fixture",
+            json.dumps({"jsonrpc": "2.0", "method": "notifications/probe"}).encode(),
+        )
+        assert status == 403
+        assert payload["error"]["data"]["reason"] == "expired"
+        assert manager.policy_counters()["fixture"]["expired"] == 1
+    finally:
+        manager.stop_all()

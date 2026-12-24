@@ -41,7 +41,12 @@ from diploid_agent.acp_client.utils import (
     _normalize_model,
     _resolve_agent_bin,
 )
-from diploid_agent.config import AgyMcpPolicyConfig, AgyMcpServerGrantConfig
+from diploid_agent.config import (
+    AgyMcpPolicyConfig,
+    AgyMcpServerGrantConfig,
+    agy_mcp_grant_expired,
+    assert_agy_mcp_policy_not_expired,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -132,10 +137,16 @@ class AgyHttpMcpDelivery:
         if policy is None:
             return AgyMcpPolicyConfig()
         if isinstance(policy, AgyMcpPolicyConfig):
-            return policy.model_copy(deep=True)
-        if isinstance(policy, dict):
-            return AgyMcpPolicyConfig.model_validate(policy)
-        raise TypeError("agy MCP policy must be an AgyMcpPolicyConfig")
+            copied = policy.model_copy(deep=True)
+        elif isinstance(policy, dict):
+            copied = AgyMcpPolicyConfig.model_validate(policy)
+        else:
+            raise TypeError("agy MCP policy must be an AgyMcpPolicyConfig")
+        # Object inputs bypass Pydantic re-validation through model_copy. Expiry
+        # is therefore re-checked at every external delivery boundary, whether
+        # the caller supplied a mapping or a previously constructed object.
+        assert_agy_mcp_policy_not_expired(copied)
+        return copied
 
     def _policy_snapshot(self) -> AgyMcpPolicyConfig:
         with self._policy_lock:
@@ -152,6 +163,10 @@ class AgyHttpMcpDelivery:
     ) -> AgyMcpServerGrantConfig | None:
         for grant in policy.grants:
             if grant.name == name and grant.transport == transport:
+                # A policy object may age in memory after construction. Expired
+                # grants are uniformly treated as ungranted at delivery edges.
+                if agy_mcp_grant_expired(grant):
+                    return None
                 return grant
         return None
 
@@ -168,6 +183,7 @@ class AgyHttpMcpDelivery:
                 else policy.default_request_timeout_s
             ),
             tool_timeouts=grant.tool_timeouts,
+            expires_at_epoch=grant.expires_at.timestamp() if grant.expires_at else None,
         )
 
     def normalize(self, sandbox: Any, servers: list[dict[str, Any]] | None) -> list[dict[str, Any]]:

@@ -1,12 +1,14 @@
 """Tests for configuration loading."""
 
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
 
+import diploid_agent.config as config_module
 from diploid_agent.config import (
     AgyMcpPolicyConfig,
     AgyMcpServerGrantConfig,
@@ -775,7 +777,7 @@ def test_agy_mcp_policy_digest_and_evidence_summary_are_privacy_minimized() -> N
 
     summary = policy.evidence_summary()
     encoded = json.dumps(summary, sort_keys=True)
-    assert summary["schema"] == "agy-mcp-policy-evidence/v1"
+    assert summary["schema"] == "agy-mcp-policy-evidence/v2"
     assert summary["policy_sha256"] == policy.policy_digest()
     assert summary["grant_count"] == 1
     evidence_grant = summary["grants"][0]
@@ -822,3 +824,146 @@ def test_agy_mcp_remote_http_requires_external_remote_capability() -> None:
             allow_unfiltered_http=True,
             allow_remote_http=True,
         )
+
+
+def _lifecycle_grant_kwargs(**overrides: Any) -> dict[str, Any]:
+    now = datetime.now(UTC)
+    values = _seatbelt_stdio_grant_kwargs(
+        granted_at=now,
+        review_after=now + timedelta(hours=1),
+        expires_at=now + timedelta(days=1),
+    )
+    values.update(overrides)
+    return values
+
+
+def test_agy_mcp_lifecycle_fields_accepted_and_visible_in_evidence() -> None:
+    now = datetime.now(UTC)
+    grant = AgyMcpServerGrantConfig(
+        **_lifecycle_grant_kwargs(
+            granted_at=now,
+            review_after=now + timedelta(hours=2),
+            expires_at=now + timedelta(days=2),
+            renewal_of="prior-decision",
+        )
+    )
+    policy = AgyMcpPolicyConfig(trust_class="t1-persistent-provisional", grants=[grant])
+    summary = policy.evidence_summary(now=now)
+    lifecycle = summary["grants"][0]["lifecycle"]
+    assert summary["schema"] == "agy-mcp-policy-evidence/v2"
+    assert summary["lifecycle_evaluated_at"] == now.isoformat()
+    assert lifecycle["granted_at"] == now.isoformat()
+    assert lifecycle["review_due"] is False
+    assert lifecycle["expired"] is False
+    assert lifecycle["expiry_enforcement"] == "mediated-stdio"
+    assert lifecycle["renewal_of_present"] is True
+    assert "prior-decision" not in json.dumps(summary)
+
+
+@pytest.mark.parametrize("field", ["granted_at", "review_after", "expires_at"])
+def test_agy_mcp_lifecycle_rejects_naive_datetimes(field: str) -> None:
+    values = _lifecycle_grant_kwargs(**{field: datetime.fromisoformat("2026-01-01T00:00:00")})
+    with pytest.raises(ValueError, match="timezone-aware"):
+        AgyMcpServerGrantConfig(**values)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("review_after", datetime.now(UTC) + timedelta(hours=1)),
+        ("expires_at", datetime.now(UTC) + timedelta(hours=1)),
+        ("renewal_of", "prior-decision"),
+    ],
+)
+def test_agy_mcp_any_lifecycle_field_requires_granted_at(field: str, value: Any) -> None:
+    values = _seatbelt_stdio_grant_kwargs(**{field: value})
+    with pytest.raises(ValueError, match="requires granted_at"):
+        AgyMcpServerGrantConfig(**values)
+
+
+def test_agy_mcp_lifecycle_chronology_is_coherent() -> None:
+    now = datetime.now(UTC)
+    with pytest.raises(ValueError, match="review_after must not precede granted_at"):
+        AgyMcpServerGrantConfig(
+            **_seatbelt_stdio_grant_kwargs(
+                granted_at=now,
+                review_after=now - timedelta(seconds=1),
+            )
+        )
+    with pytest.raises(ValueError, match="expires_at must not precede granted_at"):
+        AgyMcpServerGrantConfig(
+            **_seatbelt_stdio_grant_kwargs(
+                granted_at=now,
+                expires_at=now - timedelta(seconds=1),
+            )
+        )
+    with pytest.raises(ValueError, match="expires_at must not precede review_after"):
+        AgyMcpServerGrantConfig(
+            **_seatbelt_stdio_grant_kwargs(
+                granted_at=now,
+                review_after=now + timedelta(hours=2),
+                expires_at=now + timedelta(hours=1),
+            )
+        )
+
+
+def test_agy_mcp_direct_http_lifecycle_metadata_shape() -> None:
+    now = datetime.now(UTC)
+    base = {
+        "name": "remote",
+        "purpose": "offline lifecycle test",
+        "transport": "http",
+        "capability_classes": ["local-read"],
+        "allow_unfiltered_http": True,
+        "granted_at": now,
+        "review_after": now + timedelta(days=1),
+        "renewal_of": "prior-decision",
+    }
+    grant = AgyMcpServerGrantConfig(**base)
+    assert grant.review_after is not None
+    with pytest.raises(ValueError, match="cannot carry enforceable expires_at"):
+        AgyMcpServerGrantConfig(**base, expires_at=now + timedelta(days=2))
+
+
+def test_agy_mcp_expired_policy_rejected_at_construction() -> None:
+    now = datetime.now(UTC)
+    grant = AgyMcpServerGrantConfig(
+        **_seatbelt_stdio_grant_kwargs(
+            granted_at=now - timedelta(days=2),
+            expires_at=now - timedelta(seconds=1),
+        )
+    )
+    with pytest.raises(ValueError, match="expired grant"):
+        AgyMcpPolicyConfig(trust_class="t1-persistent-provisional", grants=[grant])
+
+
+def test_agy_mcp_expiry_boundary_is_inclusive_and_aged_evidence_remains_legible(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    start = datetime.now(UTC)
+    expiry = start + timedelta(hours=1)
+    grant = AgyMcpServerGrantConfig(
+        **_seatbelt_stdio_grant_kwargs(granted_at=start, expires_at=expiry)
+    )
+    monkeypatch.setattr(config_module, "_agy_mcp_now", lambda: start)
+    policy = AgyMcpPolicyConfig(trust_class="t1-persistent-provisional", grants=[grant])
+
+    monkeypatch.setattr(config_module, "_agy_mcp_now", lambda: expiry)
+    summary = policy.evidence_summary()
+    assert summary["grants"][0]["lifecycle"]["expired"] is True
+    with pytest.raises(ValueError, match="expired grant"):
+        AgyMcpPolicyConfig(trust_class="t1-persistent-provisional", grants=[grant])
+
+
+def test_agy_mcp_review_due_is_non_denying() -> None:
+    now = datetime.now(UTC)
+    grant = AgyMcpServerGrantConfig(
+        **_seatbelt_stdio_grant_kwargs(
+            granted_at=now - timedelta(days=2),
+            review_after=now - timedelta(seconds=1),
+        )
+    )
+    policy = AgyMcpPolicyConfig(trust_class="t1-persistent-provisional", grants=[grant])
+    lifecycle = policy.evidence_summary()["grants"][0]["lifecycle"]
+    assert lifecycle["review_due"] is True
+    assert lifecycle["expired"] is False

@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -70,6 +71,42 @@ def _positive_finite_timeout(value: float, field_name: str) -> float:
     if value <= 0 or not math.isfinite(value):
         raise ValueError(f"{field_name} must be a positive finite number of seconds")
     return value
+
+
+def _agy_mcp_now() -> datetime:
+    """Return the lifecycle evaluation clock as an aware UTC datetime."""
+    return datetime.now(UTC)
+
+
+def _validate_aware_datetime(value: datetime | None, field_name: str) -> datetime | None:
+    if value is not None and (value.tzinfo is None or value.utcoffset() is None):
+        raise ValueError(f"agy MCP {field_name} must be timezone-aware")
+    return value
+
+
+def agy_mcp_grant_expired(grant: Any, now: datetime | None = None) -> bool:
+    """Return whether one grant is expired at the evaluation clock."""
+    if grant.expires_at is None:
+        return False
+    evaluated = now or _agy_mcp_now()
+    return evaluated >= grant.expires_at
+
+
+def agy_mcp_grant_review_due(grant: Any, now: datetime | None = None) -> bool:
+    """Return whether one grant is due for non-denying operator review."""
+    if grant.review_after is None:
+        return False
+    evaluated = now or _agy_mcp_now()
+    return evaluated >= grant.review_after
+
+
+def assert_agy_mcp_policy_not_expired(policy: Any, now: datetime | None = None) -> None:
+    """Fail closed if any grant in a policy is expired at an external boundary."""
+    evaluated = now or _agy_mcp_now()
+    expired = [grant.name for grant in policy.grants if agy_mcp_grant_expired(grant, evaluated)]
+    if expired:
+        names = ", ".join(sorted(repr(name) for name in expired))
+        raise ValueError(f"agy MCP policy contains expired grant(s): {names}")
 
 
 class AgyMcpChildContainmentConfig(BaseModel):
@@ -137,6 +174,10 @@ class AgyMcpServerGrantConfig(BaseModel):
     capability_classes: list[AgyMcpCapabilityClass]
     grant_ref: str | None = None
     profile_label: str | None = None
+    granted_at: datetime | None = None
+    review_after: datetime | None = None
+    expires_at: datetime | None = None
+    renewal_of: str | None = None
     accept_provider_data_exposure: bool = False
     accept_memory_write_risk: bool = False
     accept_external_side_effects: bool = False
@@ -179,12 +220,19 @@ class AgyMcpServerGrantConfig(BaseModel):
             raise ValueError("agy MCP grant capability_classes must not contain duplicates")
         return v
 
-    @field_validator("grant_ref", "profile_label")
+    @field_validator("grant_ref", "profile_label", "renewal_of")
     @classmethod
     def _optional_nonempty_text(cls, v: str | None) -> str | None:
         if v is not None and not v.strip():
-            raise ValueError("agy MCP grant_ref and profile_label must be nonempty when present")
+            raise ValueError(
+                "agy MCP grant_ref, profile_label, and renewal_of must be nonempty when present"
+            )
         return v
+
+    @field_validator("granted_at", "review_after", "expires_at")
+    @classmethod
+    def _validate_lifecycle_datetimes(cls, v: datetime | None, info: Any) -> datetime | None:
+        return _validate_aware_datetime(v, f"{info.field_name}")
 
     @field_validator("methods")
     @classmethod
@@ -240,6 +288,26 @@ class AgyMcpServerGrantConfig(BaseModel):
 
     @model_validator(mode="after")
     def transport_acceptances_are_explicit(self) -> AgyMcpServerGrantConfig:
+        lifecycle_present = any(
+            value is not None
+            for value in (self.granted_at, self.review_after, self.expires_at, self.renewal_of)
+        )
+        if lifecycle_present and self.granted_at is None:
+            raise ValueError("agy MCP lifecycle metadata requires granted_at")
+        if self.expires_at is not None and self.transport == "http":
+            raise ValueError("http agy MCP grants cannot carry enforceable expires_at")
+        if self.granted_at is not None:
+            if self.review_after is not None and self.review_after < self.granted_at:
+                raise ValueError("agy MCP review_after must not precede granted_at")
+            if self.expires_at is not None and self.expires_at < self.granted_at:
+                raise ValueError("agy MCP expires_at must not precede granted_at")
+        if (
+            self.review_after is not None
+            and self.expires_at is not None
+            and self.expires_at < self.review_after
+        ):
+            raise ValueError("agy MCP expires_at must not precede review_after")
+
         containment_explicit = "child_containment" in self.model_fields_set
         containment = self.child_containment
         capabilities = set(self.capability_classes)
@@ -444,13 +512,14 @@ class AgyMcpPolicyConfig(BaseModel):
                         "t1 agy MCP grants must be seatbelt-contained stdio local-read grants "
                         "without write roots, extra endpoints, outbound network, or harness API-key injection"
                     )
+        assert_agy_mcp_policy_not_expired(self)
         return self
 
     def policy_digest(self) -> str:
         """Return the canonical sha256 digest of the complete policy model."""
         return _canonical_sha256(self.model_dump(mode="json", exclude_none=True))
 
-    def evidence_summary(self) -> dict[str, Any]:
+    def evidence_summary(self, now: datetime | None = None) -> dict[str, Any]:
         """Return privacy-minimized shape evidence for operator audit artifacts.
 
         Grant names are deliberate external-evidence-visible audit join keys;
@@ -459,6 +528,7 @@ class AgyMcpPolicyConfig(BaseModel):
         and filesystem paths are represented only by counts, presence booleans,
         or digests.
         """
+        evaluated_at = now or _agy_mcp_now()
         grants: list[dict[str, Any]] = []
         for grant in self.grants:
             acknowledgements = [
@@ -484,6 +554,21 @@ class AgyMcpPolicyConfig(BaseModel):
                         if grant.transport == "stdio"
                         else "http-declared-only"
                     ),
+                    "lifecycle": {
+                        "granted_at": grant.granted_at.isoformat() if grant.granted_at else None,
+                        "review_after": grant.review_after.isoformat()
+                        if grant.review_after
+                        else None,
+                        "expires_at": grant.expires_at.isoformat() if grant.expires_at else None,
+                        "renewal_of_present": grant.renewal_of is not None,
+                        "review_due": agy_mcp_grant_review_due(grant, evaluated_at),
+                        "expired": agy_mcp_grant_expired(grant, evaluated_at),
+                        "expiry_enforcement": (
+                            "mediated-stdio"
+                            if grant.transport == "stdio" and grant.expires_at is not None
+                            else "not-present"
+                        ),
+                    },
                     "purpose_sha256": hashlib.sha256(grant.purpose.encode()).hexdigest(),
                     "grant_ref_present": grant.grant_ref is not None,
                     "profile_label_present": grant.profile_label is not None,
@@ -519,9 +604,10 @@ class AgyMcpPolicyConfig(BaseModel):
                 }
             )
         return {
-            "schema": "agy-mcp-policy-evidence/v1",
+            "schema": "agy-mcp-policy-evidence/v2",
             "trust_class": self.trust_class,
             "policy_sha256": self.policy_digest(),
+            "lifecycle_evaluated_at": evaluated_at.isoformat(),
             "grant_count": len(self.grants),
             "grants": grants,
         }

@@ -12,7 +12,14 @@
   grants require exact command/argv pins, wildcard tool grants are invalid,
   and remote HTTP transport acceptance requires an explicit external-remote
   capability declaration. Policies expose a canonical digest plus a
-  privacy-minimized `agy-mcp-policy-evidence/v1` summary surface.
+  privacy-minimized `agy-mcp-policy-evidence/v2` summary surface.
+
+- **agy MCP grant lifecycle metadata**: grants may now carry timezone-aware
+  `granted_at`, `review_after`, `expires_at`, and `renewal_of` lineage.
+  Review-due state is non-denying evidence; expiry is fail-closed at policy
+  load/update, delivery admission/reconciliation, and every mediated stdio
+  bridge request/notification. Direct HTTP grants cannot carry `expires_at`
+  because the bridge cannot enforce expiry after handing URL/headers to agy.
 
 - **Server-reported ACP context truth**: standard `usage_update`
   notifications are captured centrally per exact session as privacy-safe
@@ -26,7 +33,9 @@
 - **agy MCP policy migration**: existing non-empty agy MCP grant configs must
   add an explicit trust class, capability classes, and exact stdio launch
   pins; wildcard `tools=["*"]` grants must be re-enumerated as exact tool
-  names. The empty default-deny policy is unchanged.
+  names. Lifecycle fields are additive and optional, but any lifecycle field
+  requires `granted_at`, and direct HTTP grants must not add `expires_at`.
+  The empty default-deny policy is unchanged.
 
 - **Context occupancy semantics**: fresh server-reported `used` tokens are
   preferred for occupancy and pressure when valid, falling back to the
