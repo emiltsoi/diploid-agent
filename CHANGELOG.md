@@ -4,6 +4,15 @@
 
 ### Added
 
+- **Scoped read-only file-memory MCP machinery**: offline scoped-memory routing
+  now has a network-free stdio server bound to one exact pre-existing memory
+  root. `ScopedFileMemoryBackend` hard-pins read-only file access without
+  `sessions_root`/`chat_id` derivation, exposes privacy-minimized shape-only
+  evidence, and the `diploid-scoped-memory` server exposes exactly
+  `scoped_memory_recall` and `scoped_memory_status` with no write, namespace,
+  harness endpoint, or credential surface. This is machinery only; it does not
+  wire or authorize any live seat, memory exception, or production integration.
+
 - **agy MCP trust/capability policy schema**: agy MCP policy now has an
   explicit neutral trust class (`t0` through `t3`) and every server grant
   must declare exact capability classes. Trust classes are only ceilings;

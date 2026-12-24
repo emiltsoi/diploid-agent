@@ -18,8 +18,10 @@ from diploid_agent.memory_backends import (
     FileMemoryBackend,
     HindsightMemoryBackend,
     MemoryBackend,
+    ScopedFileMemoryBackend,
     _trim_to_last_section,
     _trim_to_section,
+    scoped_file_memory_evidence,
 )
 from diploid_agent.memory_models import MemoryItem, RecallResult
 from diploid_agent.memory_promoted import PromotedMemory
@@ -36,6 +38,8 @@ __all__ = [
     "MemoryItem",
     "MemoryManager",
     "RecallResult",
+    "ScopedFileMemoryBackend",
+    "scoped_file_memory_evidence",
 ]
 
 

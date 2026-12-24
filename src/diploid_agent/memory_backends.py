@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import abc
+import hashlib
 import json
 import logging
 import re
@@ -102,16 +103,25 @@ class FileMemoryBackend(MemoryBackend):
         sessions_root: Path,
         chat_id: str,
         max_chat_memory_chars: int = 8192,
+        *,
+        read_only: bool = False,
     ):
         self.sessions_root = Path(sessions_root).expanduser()
         self.chat_id = chat_id
         self.max_chat_memory_chars = max_chat_memory_chars
+        self.read_only = read_only
         self._transcript_lock = threading.Lock()
         self._transcript_cache: tuple[int, float, list[dict[str, Any]]] | None = None
-        self._maybe_migrate_legacy_files()
+        if not self.read_only:
+            self._maybe_migrate_legacy_files()
+
+    def _ensure_writeable(self) -> None:
+        if self.read_only:
+            raise RuntimeError("file memory backend is read-only")
 
     def _maybe_migrate_legacy_files(self) -> None:
         """Rename legacy transcript/memory files to the durable chat-ledger names."""
+        self._ensure_writeable()
         self._session_dir.mkdir(parents=True, exist_ok=True)
         legacy_transcript = self._session_dir / "transcript.jsonl"
         if legacy_transcript.exists() and not self._transcript_path.exists():
@@ -192,6 +202,7 @@ class FileMemoryBackend(MemoryBackend):
         *,
         external: bool = False,
     ) -> None:
+        self._ensure_writeable()
         self._session_dir.mkdir(parents=True, exist_ok=True)
         marker = {"external": True} if external else {}
         with open(self._transcript_path, "a", encoding="utf-8") as f:
@@ -200,12 +211,14 @@ class FileMemoryBackend(MemoryBackend):
 
     def append_system_note(self, text: str) -> None:
         """Append a single system/mesh note to the transcript."""
+        self._ensure_writeable()
         self._session_dir.mkdir(parents=True, exist_ok=True)
         with open(self._transcript_path, "a", encoding="utf-8") as f:
             f.write(json.dumps({"role": "system", "content": text}) + "\n")
 
     def retain(self, items: list[MemoryItem]) -> None:
         """Append memory/summary items to MEMORY.md; turns go to transcript."""
+        self._ensure_writeable()
         self._session_dir.mkdir(parents=True, exist_ok=True)
         if not items:
             return
@@ -322,6 +335,67 @@ class FileMemoryBackend(MemoryBackend):
             "memory_bytes": memory_size,
             "archive_bytes": archive_size,
         }
+
+
+class ScopedFileMemoryBackend(FileMemoryBackend):
+    """Read-only file memory bound to one exact pre-existing memory root.
+
+    The scoped backend never derives its location through ``sessions_root``,
+    ``chat_id``, or ``safe_dir_name``. It binds the resolved root directly so a
+    scoped memory server cannot choose another namespace through its API.
+    """
+
+    def __init__(self, memory_root: Path, max_chat_memory_chars: int = 8192):
+        root = Path(memory_root).expanduser()
+        if not root.exists() or not root.is_dir():
+            raise ValueError("scoped memory root must be an existing directory")
+        self.memory_root = root.resolve()
+        super().__init__(
+            sessions_root=self.memory_root.parent,
+            chat_id=self.memory_root.name,
+            max_chat_memory_chars=max_chat_memory_chars,
+            read_only=True,
+        )
+
+    @property
+    def _session_dir(self) -> Path:
+        return self.memory_root
+
+    def _ensure_writeable(self) -> None:
+        raise RuntimeError("scoped file memory backend is read-only")
+
+    def stats(self) -> dict[str, Any]:
+        stats = super().stats()
+        stats["backend"] = "scoped-file"
+        stats["read_only"] = True
+        return stats
+
+    def scoped_evidence(self) -> dict[str, Any]:
+        """Return privacy-minimized shape evidence for this exact memory scope."""
+        stats = self.stats()
+        transcript_entries = len(self.load_transcript())
+        return {
+            "schema": "scoped-file-memory-evidence/v1",
+            "backend": "scoped-file",
+            "read_only": True,
+            "scope_realpath_sha256": hashlib.sha256(
+                str(self.memory_root).encode("utf-8")
+            ).hexdigest(),
+            "transcript_present": self._transcript_path.exists(),
+            "memory_present": self.memory_path.exists(),
+            "archive_present": self._archive_path.exists(),
+            "transcript_entries": transcript_entries,
+            "transcript_turns": stats.get("transcript_turns", 0),
+            "memory_bytes": stats.get("memory_bytes", 0),
+            "archive_bytes": stats.get("archive_bytes", 0),
+            "recall_budget_chars": self.max_chat_memory_chars,
+            "recall_budget_note": "character-capped; max_tokens is interface-compatible only, not token-precise",
+        }
+
+
+def scoped_file_memory_evidence(memory_root: Path) -> dict[str, Any]:
+    """Return privacy-minimized evidence for one exact scoped file memory root."""
+    return ScopedFileMemoryBackend(memory_root).scoped_evidence()
 
 
 class HindsightMemoryBackend(MemoryBackend):
