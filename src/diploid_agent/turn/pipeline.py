@@ -426,6 +426,11 @@ class TurnPipeline(TurnComponent):
 
         latency = time.perf_counter() - turn_start
         context_usage = self.runtime._latest_server_context_usage(session_id)
+        turn_flags: list[str] = []
+        if is_new:
+            turn_flags.append("new_session")
+        if force_new_session:
+            turn_flags.append("context_rebuild")
         turn_metrics = self.runtime._runtime_metrics._record_turn_metrics(
             chat_id,
             turn_number,
@@ -434,6 +439,9 @@ class TurnPipeline(TurnComponent):
             latency,
             prompt_chars=outcome.prompt_chars,
             context_usage=context_usage,
+            session_number=session_number,
+            session_id=session_id,
+            flags=turn_flags,
         )
 
         mcp_names = self.runtime._mcp_skills._active_mcp_server_names(chat_id)

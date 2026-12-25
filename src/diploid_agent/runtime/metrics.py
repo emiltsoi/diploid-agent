@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from collections import deque
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from diploid_agent.context_window import (
@@ -123,6 +126,9 @@ class RuntimeMetrics:
         latency_seconds: float,
         prompt_chars: int = 0,
         context_usage: Any = None,
+        session_number: int | None = None,
+        session_id: str | None = None,
+        flags: list[str] | None = None,
     ) -> dict[str, Any]:
         """Record per-turn metrics and update running totals.
 
@@ -148,6 +154,13 @@ class RuntimeMetrics:
             if context_usage_payload_dict["freshness"] == "fresh":
                 turn_metrics["server_context_used_tokens"] = context_usage_payload_dict["used"]
                 turn_metrics["server_context_window_tokens"] = context_usage_payload_dict["size"]
+
+        self._append_turn_ledger(
+            turn_metrics,
+            session_number=session_number,
+            session_id=session_id,
+            flags=flags,
+        )
 
         with self._lock:
             per_chat = self._per_chat_metrics.setdefault(
@@ -195,6 +208,36 @@ class RuntimeMetrics:
         self.metrics.inc("turn_latency_seconds_total", value=turn_metrics["latency_seconds"])
 
         return dict(turn_metrics)
+
+    def _append_turn_ledger(
+        self,
+        turn_metrics: dict[str, Any],
+        *,
+        session_number: int | None,
+        session_id: str | None,
+        flags: list[str] | None,
+    ) -> None:
+        """Append one durable per-turn row to ``turns.jsonl``.
+
+        ``sessions.jsonl`` compaction rewrites one row per session record, so
+        window sums and per-turn cache rates need a ledger compaction cannot
+        erase. The ledger is a sidecar: a write failure must never fail the
+        turn that produced the metrics.
+        """
+        try:
+            path = Path(self.config.harness.session_store_path).expanduser().parent / "turns.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            row = {
+                "ts": datetime.now(UTC).isoformat(timespec="milliseconds"),
+                **turn_metrics,
+                "session_number": session_number,
+                "session_id": session_id,
+                "flags": flags or [],
+            }
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row, default=str) + "\n")
+        except Exception:
+            logger.warning("turn ledger append failed", exc_info=True)
 
     def _metrics_context_for_prompt(self, chat_id: str, compact: bool = False) -> str | None:
         """Return a metrics notice for injection into the LLM prompt."""

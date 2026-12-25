@@ -84,3 +84,78 @@ def test_prometheus_endpoint_returns_text(client: TestClient) -> None:
     response = client.get("/prometheus")
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/plain")
+
+
+def _runtime_metrics(tmp_path: Path, store_path: Path | None = None):
+    import threading
+
+    from diploid_agent.runtime.metrics import RuntimeMetrics
+
+    config = _test_config(tmp_path)
+    if store_path is not None:
+        config.harness.session_store_path = store_path
+    return RuntimeMetrics(
+        metrics=MetricsCollector(),
+        store={},
+        lock=threading.RLock(),
+        config=config,
+        engine_fn=lambda: None,
+        instance_started_at=0.0,
+        plugins_fn=lambda: None,
+        context_builder_fn=lambda: None,
+        notifier_fn=lambda: None,
+    )
+
+
+def test_turn_ledger_appends_one_row_per_turn(tmp_path: Path) -> None:
+    """_record_turn_metrics writes one turns.jsonl row per completed turn."""
+    import json
+
+    metrics = _runtime_metrics(tmp_path)
+    result = metrics._record_turn_metrics(
+        "chat-1",
+        42,
+        "swe-2-high",
+        {"inputTokens": 100, "outputTokens": 5, "totalTokens": 105, "cachedReadTokens": 90},
+        1.5,
+        prompt_chars=350,
+        session_number=7,
+        session_id="sess-7",
+        flags=["new_session"],
+    )
+    ledger = tmp_path / "turns.jsonl"
+    rows = [json.loads(line) for line in ledger.read_text().splitlines()]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["chat_id"] == "chat-1"
+    assert row["turn_number"] == 42
+    assert row["session_number"] == 7
+    assert row["session_id"] == "sess-7"
+    assert row["model"] == "swe-2-high"
+    assert row["input_tokens"] == 100
+    assert row["output_tokens"] == 5
+    assert row["cached_tokens"] == 90
+    assert row["latency_seconds"] == 1.5
+    assert row["flags"] == ["new_session"]
+    assert "ts" in row
+    # The return contract and running totals are unchanged.
+    assert "session_number" not in result
+    assert metrics._per_chat_metrics["chat-1"]["turns"] == 1
+
+
+def test_turn_ledger_is_append_only_across_calls(tmp_path: Path) -> None:
+    metrics = _runtime_metrics(tmp_path)
+    for turn in (1, 2):
+        metrics._record_turn_metrics("chat-1", turn, "swe-2-high", {"inputTokens": 10}, 0.1)
+    lines = (tmp_path / "turns.jsonl").read_text().splitlines()
+    assert len(lines) == 2
+
+
+def test_turn_ledger_write_failure_does_not_fail_turn(tmp_path: Path) -> None:
+    """A broken ledger path must not fail the turn that produced the metrics."""
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x")
+    metrics = _runtime_metrics(tmp_path, store_path=blocker / "sessions.jsonl")
+    result = metrics._record_turn_metrics("chat-1", 1, "swe-2-high", {"inputTokens": 10}, 0.1)
+    assert result["input_tokens"] == 10
+    assert metrics._per_chat_metrics["chat-1"]["turns"] == 1

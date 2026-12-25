@@ -1536,6 +1536,7 @@ def test_prompt_chars_recorded_in_turn_metrics(tmp_path: Path) -> None:
         config=Config(
             diploid=DiploidConfig(bin="/bin/echo"),
             persona=PersonaConfig(name="test", profile_root=tmp_path),
+            harness=HarnessConfig(session_store_path=tmp_path / "sessions.jsonl"),
         ),
         engine_fn=lambda: None,
         instance_started_at=0.0,
