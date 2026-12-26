@@ -116,7 +116,12 @@ class AcpClient:
         self._state = AcpClientState()
 
         # Low-level transport state.
-        self._transport = AcpTransport(self)
+        permission_handler = None
+        if self.substrate.name == "agy":
+            permission_handler = getattr(self.substrate, "permission_response", None)
+            if permission_handler is None:
+                raise RuntimeError("agy substrate requires a fail-closed permission_response")
+        self._transport = AcpTransport(self, on_request=permission_handler)
 
         # Timing and control configuration.
         self._control_timeout = control_timeout

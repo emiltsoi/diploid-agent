@@ -50,6 +50,44 @@ from diploid_agent.config import (
 
 logger = logging.getLogger(__name__)
 
+_PERMISSION_DENY_ACTIONS = {"deny", "reject"}
+_PERMISSION_ALLOW_ACTIONS = {"allow", "accept", "approve"}
+_PERMISSION_MACHINE_FIELDS = ("optionId", "kind")
+_PERMISSION_TITLE_FIELDS = ("name", "label", "title")
+
+
+def _permission_action_tokens(value: Any) -> list[str]:
+    if not isinstance(value, str):
+        return []
+    separated = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", value.strip())
+    return [token for token in re.split(r"[^A-Za-z0-9]+", separated.lower()) if token]
+
+
+def _permission_action_polarity(value: Any) -> tuple[bool, bool]:
+    tokens = _permission_action_tokens(value)
+    return (
+        any(token in _PERMISSION_DENY_ACTIONS for token in tokens),
+        any(token in _PERMISSION_ALLOW_ACTIONS for token in tokens),
+    )
+
+
+def _agy_deny_option_id(option: Any) -> str | None:
+    if not isinstance(option, dict):
+        return None
+    option_id = option.get("optionId")
+    if not isinstance(option_id, str) or not option_id:
+        return None
+
+    negative_seen = False
+    positive_seen = False
+    for field in (*_PERMISSION_MACHINE_FIELDS, *_PERMISSION_TITLE_FIELDS):
+        negative, positive = _permission_action_polarity(option.get(field))
+        negative_seen = negative_seen or negative
+        positive_seen = positive_seen or positive
+    if negative_seen and not positive_seen:
+        return option_id
+    return None
+
 
 class McpDeliveryStrategy(Protocol):
     """How a substrate expects MCP server definitions to be delivered."""
@@ -733,6 +771,17 @@ class AgySubstrateProfile:
     def prepare_substrate_home(self, sandbox: Any) -> None:
         """Prepare the explicitly configured durable agy seat layout."""
         sandbox.use_substrate_home(self.substrate_home)
+
+    def permission_response(self, msg: dict[str, Any]) -> dict[str, Any]:
+        """Return the unattended agy permission decision, never positional approval."""
+        params = msg.get("params") if isinstance(msg, dict) else None
+        options = params.get("options") if isinstance(params, dict) else None
+        if isinstance(options, list):
+            for option in options:
+                option_id = _agy_deny_option_id(option)
+                if option_id is not None:
+                    return {"outcome": {"outcome": "selected", "optionId": option_id}}
+        return {"outcome": {"outcome": "cancelled"}}
 
     def update_mcp_policy(self, policy: AgyMcpPolicyConfig | dict[str, Any] | None) -> None:
         """Synchronously apply a replacement agy MCP containment policy."""

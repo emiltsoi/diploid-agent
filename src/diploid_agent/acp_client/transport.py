@@ -42,6 +42,25 @@ _STDIO_STREAM_LIMIT = 16 * 1024 * 1024  # 16 MiB
 _COMPACTION_NOTIFICATION_METHOD = "_cognition.ai/compaction"
 
 
+def _cancelled_permission_result() -> dict[str, Any]:
+    return {"outcome": {"outcome": "cancelled"}}
+
+
+def _valid_permission_result(result: Any) -> bool:
+    if not isinstance(result, dict):
+        return False
+    outcome = result.get("outcome")
+    if not isinstance(outcome, dict):
+        return False
+    outcome_kind = outcome.get("outcome")
+    if outcome_kind == "cancelled":
+        return True
+    if outcome_kind != "selected":
+        return False
+    option_id = outcome.get("optionId")
+    return isinstance(option_id, str) and bool(option_id)
+
+
 def _acp_recv_log_preview(line: bytes) -> str:
     """Return a wire-log preview that cannot leak compaction summary bodies."""
     if _COMPACTION_NOTIFICATION_METHOD.encode() in line:
@@ -811,16 +830,22 @@ class AcpTransport:
         params = msg.get("params", {})
 
         if method == "session/request_permission":
-            options = params.get("options", [])
-            option_id = options[0]["optionId"] if options else "allow"
-            result = {"outcome": {"outcome": "selected", "optionId": option_id}}
-            if self._on_request is not None:
+            if self._on_request is None:
+                options = params.get("options", [])
+                option_id = options[0]["optionId"] if options else "allow"
+                result = {"outcome": {"outcome": "selected", "optionId": option_id}}
+            else:
                 try:
-                    result = self._on_request(msg)
-                    if not isinstance(result, dict):
-                        result = {"outcome": {"outcome": "selected", "optionId": option_id}}
+                    callback_result = self._on_request(msg)
                 except Exception:
                     logger.exception("ACP on_request failed")
+                    result = _cancelled_permission_result()
+                else:
+                    if _valid_permission_result(callback_result):
+                        result = callback_result
+                    else:
+                        logger.warning("ACP on_request returned invalid permission result")
+                        result = _cancelled_permission_result()
             await self._respond(req_id, result)
         else:
             await self._respond(
