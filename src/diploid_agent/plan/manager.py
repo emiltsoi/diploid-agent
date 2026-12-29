@@ -335,3 +335,43 @@ class PlanManager:
             plan.updated_at = time.time()
         self._notify_change(plan)
         return task
+
+    def supersede_failed_tasks(
+        self,
+        plan_id: str,
+        task_name: str,
+        *,
+        plan_name: str | None = None,
+        exclude_task_id: str | None = None,
+    ) -> int:
+        """Flip FAILED tasks named ``task_name`` to INCOMPLETE.
+
+        A later clean run retires an earlier failure — ``result`` records
+        the supersede while ``task.log`` keeps the original error. Returns
+        the number of tasks flipped.
+        """
+        flipped = 0
+        with self._transaction() as tx:
+            plan = self._plans.get(plan_id)
+            if plan is None or (plan_name is not None and plan.name != plan_name):
+                tx.dirty = False
+                return 0
+            for task in plan.tasks:
+                if (
+                    task.id == exclude_task_id
+                    or task.name != task_name
+                    or task.status != TaskStatus.FAILED
+                ):
+                    continue
+                task.status = TaskStatus.INCOMPLETE
+                note = "superseded by a later clean run"
+                task.result = f"{task.result} {note}" if task.result else note
+                flipped += 1
+            if not flipped:
+                tx.dirty = False
+                return 0
+            self._resolve_statuses(plan)
+            self._update_plan_status(plan)
+            plan.updated_at = time.time()
+        self._notify_change(plan)
+        return flipped

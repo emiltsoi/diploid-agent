@@ -1043,6 +1043,15 @@ class CronService:
             ok = task.status == TaskStatus.DONE and not task.timed_out
             if event is not None and event.type == "task.failed":
                 ok = False
+            if ok and state.running_plan_id is not None:
+                # A clean run retires the job's earlier failures — one stale
+                # loss must not pin the standing __cron__ plan at FAILED.
+                self._plan_manager.supersede_failed_tasks(
+                    state.running_plan_id,
+                    f"cron:{state.job_id}",
+                    plan_name=CRON_PLAN_NAME,
+                    exclude_task_id=task.id,
+                )
             summary = (task.result or task.log or "").strip().splitlines()
             state.last_summary = summary[0][:200] if summary else ""
             state.last_status = "ok" if ok else "failed"

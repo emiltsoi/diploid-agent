@@ -1647,6 +1647,87 @@ def test_cron_plan_prunes_completed_tasks(tmp_path: Path) -> None:
     assert any(t.id == active.id for t in plan.tasks)
 
 
+def _finalize_run(svc: CronService, plan_id: str, job_id: str, outcome: str):
+    """Drive a ``cron:<job_id>`` task to a terminal state and finalize it."""
+    from diploid_agent.plan.models import Task
+
+    task = svc._plan_manager.add_task(plan_id, Task(name=f"cron:{job_id}"))
+    svc._plan_manager.start_task(plan_id, task.id)
+    state = svc._state.ensure(job_id)
+    state.running_task_id = task.id
+    state.running_plan_id = plan_id
+    svc._state.update(state)
+    svc._task_to_job[task.id] = job_id
+    if outcome == "done":
+        svc._plan_manager.complete_task(plan_id, task.id, result="ok")
+        event_type = "task.completed"
+    elif outcome == "incomplete":
+        svc._plan_manager.complete_task(plan_id, task.id, timed_out=True)
+        event_type = "task.completed"
+    else:
+        svc._plan_manager.fail_task(plan_id, task.id, log="boom")
+        event_type = "task.failed"
+    svc._on_event(Event(type=event_type, payload={"plan_id": plan_id, "task_id": task.id}))
+    return svc._plan_manager.get_task(plan_id, task.id)
+
+
+def test_clean_run_supersedes_prior_same_job_failure(tmp_path: Path) -> None:
+    """A clean DONE retires the job's earlier FAILEDs — a stale loss must
+    not hold the standing __cron__ plan FAILED."""
+    config = _make_config(tmp_path, persona_crons={"jobs": [_script_job()]})
+    svc = _make_service(config, tmp_path)
+    plan_id = svc._cron_plan_id("chat-1")
+
+    failed = _finalize_run(svc, plan_id, "tidy", "failed")
+    done = _finalize_run(svc, plan_id, "tidy", "done")
+
+    failed = svc._plan_manager.get_task(plan_id, failed.id)
+    assert failed.status == TaskStatus.INCOMPLETE
+    assert "boom" in failed.log  # the real error stays readable
+    assert "superseded" in (failed.result or "")
+    assert svc._plan_manager.get_task(plan_id, done.id).status == TaskStatus.DONE
+
+
+def test_clean_run_leaves_other_job_failures_alone(tmp_path: Path) -> None:
+    config = _make_config(
+        tmp_path,
+        persona_crons={"jobs": [_script_job(), _script_job(id="sweep")]},
+    )
+    svc = _make_service(config, tmp_path)
+    plan_id = svc._cron_plan_id("chat-1")
+
+    sweep = _finalize_run(svc, plan_id, "sweep", "failed")
+    _finalize_run(svc, plan_id, "tidy", "done")
+
+    assert svc._plan_manager.get_task(plan_id, sweep.id).status == TaskStatus.FAILED
+
+
+def test_supersede_restores_cron_plan_completed(tmp_path: Path) -> None:
+    from diploid_agent.plan.models import PlanStatus
+
+    config = _make_config(tmp_path, persona_crons={"jobs": [_script_job()]})
+    svc = _make_service(config, tmp_path)
+    plan_id = svc._cron_plan_id("chat-1")
+
+    _finalize_run(svc, plan_id, "tidy", "failed")
+    assert svc._plan_manager.get_plan(plan_id).status == PlanStatus.FAILED
+    _finalize_run(svc, plan_id, "tidy", "done")
+    assert svc._plan_manager.get_plan(plan_id).status == PlanStatus.COMPLETED
+
+
+def test_unclean_run_does_not_supersede_prior_failure(tmp_path: Path) -> None:
+    config = _make_config(tmp_path, persona_crons={"jobs": [_script_job()]})
+    svc = _make_service(config, tmp_path)
+    plan_id = svc._cron_plan_id("chat-1")
+
+    first = _finalize_run(svc, plan_id, "tidy", "failed")
+    _finalize_run(svc, plan_id, "tidy", "incomplete")
+    assert svc._plan_manager.get_task(plan_id, first.id).status == TaskStatus.FAILED
+    second = _finalize_run(svc, plan_id, "tidy", "failed")
+    assert svc._plan_manager.get_task(plan_id, first.id).status == TaskStatus.FAILED
+    assert svc._plan_manager.get_task(plan_id, second.id).status == TaskStatus.FAILED
+
+
 def test_next_due_uses_iana_timezone(tmp_path: Path, monkeypatch) -> None:
     from datetime import datetime
     from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
