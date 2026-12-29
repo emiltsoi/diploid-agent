@@ -31,6 +31,7 @@ from diploid_agent.acp_client.errors import (
     AcpError,
     AcpModelError,
     AcpSessionStaleError,
+    AcpTransportError,
     _acp_error_from_response,
 )
 from diploid_agent.acp_client.types import (
@@ -72,6 +73,13 @@ class AcpSessionOps:
         # Shared mutable state; a test fake without ``_state`` is used as the
         # state namespace directly (its ``_x`` attrs stand in for the fields).
         self._state = getattr(client, "_state", None) or client
+        # Models rejected by session/set_config_option per (transport_gen, session_id).
+        # Prevents follow-up turns from retrying a doomed set and invalidating fresh
+        # server-reported context usage.
+        self._rejected_models: dict[tuple[int, str], set[str]] = {}
+        # Sessions for which we already warned that follow-up model/thought
+        # re-apply was skipped due to missing server-advertised configOptions.
+        self._unadvertised_model_warned: set[tuple[int, str]] = set()
 
     @contextmanager
     def _report_outcome(
@@ -190,7 +198,11 @@ class AcpSessionOps:
             except TimeoutError as exc:
                 last_exc = exc
             if attempt < max_attempts - 1:
-                await asyncio.sleep(self._client._resume_jitter(attempt))
+                delay = self._client._resume_jitter(attempt)
+                if budget is not None:
+                    delay = min(delay, budget())
+                if delay > 0:
+                    await asyncio.sleep(delay)
         if last_exc is None:
             raise RuntimeError(f"resume call made zero attempts for {method}")
         raise last_exc
@@ -448,6 +460,8 @@ class AcpSessionOps:
             # account catalog — a model the launch flag accepts can be missing
             # from configOptions (e.g. swe-2-max on 3000.11.x). A rejection
             # must not brick session start.
+            gen = getattr(self._state, "generation", 0)
+            self._rejected_models.setdefault((gen, session_id), set()).add(use_model)
             effective = self._extract_model_current(session_result or {}) or use_model
             logger.warning(
                 "Model %r rejected by session/set_config_option; session %s "
@@ -569,6 +583,10 @@ class AcpSessionOps:
             if applied is not None:
                 self._state._session_efforts[session_id] = applied
         self._state._session_models[session_id] = use_model
+        gen = getattr(self._state, "generation", 0)
+        rejected = self._rejected_models.get((gen, session_id))
+        if rejected is not None:
+            rejected.discard(use_model)
         return use_model
 
     async def _set_session_config_option(
@@ -666,8 +684,10 @@ class AcpSessionOps:
             session_id = session["sessionId"]
             ctx["log_fields"]["session_id"] = session_id
 
-        if self._state._model_options is None:
-            self._state._model_options = self._extract_model_options(session)
+        if not self._state._model_options:
+            extracted_models = self._extract_model_options(session)
+            if extracted_models:
+                self._state._model_options = extracted_models
         # Honor the requested mode and model for this session.
         effective, applied_effort = await self._client._apply_session_config(
             session_id, use_model, timeout=session_new_timeout, session_result=session
@@ -700,13 +720,20 @@ class AcpSessionOps:
         use_model = self._client.substrate.normalize_model(model or self._client.model)
         # Only set the session model on follow-up when it has changed. Repeated
         # no-op model changes can re-render the session's system prefix and
-        # destabilize the ACP subprocess.
-        if self._state._session_models.get(session_id) != use_model:
+        # destabilize the ACP subprocess. Also skip models already rejected for
+        # this (transport_gen, session_id) so follow-ups neither spam failed RPCs
+        # nor invalidate fresh context usage.
+        gen = getattr(self._state, "generation", 0)
+        rejected = self._rejected_models.get((gen, session_id))
+        if self._state._session_models.get(session_id) != use_model and (
+            rejected is None or use_model not in rejected
+        ):
             try:
                 await self._client._set_session_model(session_id, use_model)
             except AcpModelError:
                 if self._client.substrate.requires_observed_thought_readback():
                     raise
+                self._rejected_models.setdefault((gen, session_id), set()).add(use_model)
                 # The recorded model left the child's curated picker since it
                 # was stored — the turn must not die for an unpinnable model.
                 # The session keeps whatever model it already runs.
@@ -722,6 +749,23 @@ class AcpSessionOps:
                         session_id=session_id,
                         model=use_model,
                     )
+            except ValueError as exc:
+                if (
+                    getattr(self._client.substrate, "kind", None) == "agy"
+                    or not self._state._model_options
+                ) and "requires server-advertised configOptions" in str(exc):
+                    warn_key = (gen, session_id)
+                    if warn_key not in self._unadvertised_model_warned:
+                        self._unadvertised_model_warned.add(warn_key)
+                        logger.warning(
+                            "Session %s did not advertise configOptions for model %r; "
+                            "skipping model/thought re-apply on follow-up (%s)",
+                            session_id,
+                            use_model,
+                            exc,
+                        )
+                else:
+                    raise
 
         result = await self._client._prompt(
             session_id,
@@ -747,8 +791,10 @@ class AcpSessionOps:
                 "mcpServers": self._client.substrate.mcp_delivery.new_payload([]),
             },
         )
-        self._state._model_options = self._extract_model_options(session)
-        return self._state._model_options
+        options = self._extract_model_options(session)
+        if options:
+            self._state._model_options = options
+        return options
 
     @staticmethod
     def _extract_model_options(session_result: dict[str, Any]) -> list[str]:
@@ -815,6 +861,11 @@ class AcpSessionOps:
         on_wire_written: Callable[[], None] | None = None,
     ) -> AcpPromptResult:
         """Send `session/prompt` and return the streamed reply."""
+        if session_id in self._state._active_prompts:
+            raise AcpTransportError(
+                "session/prompt",
+                msg=f"Session {session_id} already has an active prompt",
+            )
         client = self._client
         client._next_id += 1
         prompt_id = client._next_id
@@ -847,17 +898,18 @@ class AcpSessionOps:
                 prompt.cancel_done.set_result(None)
             self._state._loop.create_task(client._send_cancel_notification(session_id))
 
-        # If the caller cancelled before we started, just return.
-        if prompt.cancelled:
-            return AcpPromptResult(
-                reply="",
-                session_id=session_id,
-                cancelled=True,
-                partial=True,
-            )
-
         timeout_task: asyncio.Task[None] | None = None
         try:
+            # If the caller cancelled before we started, return inside try/finally
+            # so _active_prompts and _pending are always cleaned up.
+            if prompt.cancelled:
+                return AcpPromptResult(
+                    reply="",
+                    session_id=session_id,
+                    cancelled=True,
+                    partial=True,
+                )
+
             await client._transport._send(
                 {
                     "jsonrpc": "2.0",
@@ -966,6 +1018,8 @@ class AcpSessionOps:
                 updates=list(prompt.updates),
             )
         except asyncio.CancelledError:
+            if not prompt.cancelled and not prompt.timed_out:
+                raise
             logger.warning("ACP prompt cancelled by watchdog/timeout")
             return AcpPromptResult(
                 reply="".join(prompt.chunks),

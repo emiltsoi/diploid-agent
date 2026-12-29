@@ -32,6 +32,9 @@ def test_substrate_home_layout_environment_profile_and_wrapper(
     monkeypatch.setattr(
         "diploid_agent.acp_client.substrate_home._supports_sandbox_exec", lambda: True
     )
+    monkeypatch.setattr(
+        "diploid_agent.acp_client.substrate_home._sandbox_exec_exists", lambda: True
+    )
     root = tmp_path / "seat"
     home = _isolated_home(root)
 
@@ -53,7 +56,11 @@ def test_substrate_home_layout_environment_profile_and_wrapper(
     assert set(home.environment()) == {"HOME", "PATH", "TMPDIR"}
 
     profile = home.profile_path.read_text()
-    assert f'(subpath "{home.root}")' in profile
+    assert f'(subpath "{home.root}")' not in profile
+    assert f'(subpath "{home.home_dir}")' in profile
+    assert f'(subpath "{home.workspace_dir}")' in profile
+    assert f'(subpath "{home.tmp_dir}")' in profile
+    assert f'(deny file-write* (literal "{home.profile_path}"))' in profile
     assert '(literal "/dev/null")' in profile
     assert "(deny file-write*)" in profile
     assert ".gemini" not in profile
@@ -96,9 +103,12 @@ def test_shared_operator_layout_environment_profile_and_no_seat_home(
     assert home.tmp_dir.is_dir()
 
     profile = home.profile_path.read_text()
-    assert f'(subpath "{root.resolve()}")' in profile
+    assert f'(subpath "{root.resolve()}")' not in profile
+    assert f'(subpath "{home.workspace_dir}")' in profile
+    assert f'(subpath "{home.tmp_dir}")' in profile
     assert f'(subpath "{operator_home.resolve() / ".gemini"}")' in profile
-    assert profile.count("(subpath ") == 2
+    assert profile.count("(subpath ") == 3
+    assert f'(deny file-write* (literal "{home.profile_path}"))' in profile
 
     sandbox = AcpSandbox()
     sandbox.use_substrate_home(home)
@@ -426,3 +436,91 @@ def test_substrate_home_fields_rejected_for_devin_kind(tmp_path: Path) -> None:
             kind="acp",
             substrate={"kind": "devin", "containment": "none"},
         )
+
+
+def test_wrap_launch_argv_rejects_tampered_mode_digest_and_symlink_profile(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(
+        "diploid_agent.acp_client.substrate_home._supports_sandbox_exec", lambda: True
+    )
+    monkeypatch.setattr(
+        "diploid_agent.acp_client.substrate_home._sandbox_exec_exists", lambda: True
+    )
+    home = _isolated_home(tmp_path / "seat")
+    home.ensure()
+
+    home.profile_path.write_text(home.profile_path.read_text() + "\n;; tampered\n")
+    os.chmod(home.profile_path, 0o600)
+    with pytest.raises(ValueError, match="digest mismatch"):
+        home.wrap_launch_argv(["/bin/agy", "acp"])
+
+    home.profile_path.write_text(home.profile_text())
+    os.chmod(home.profile_path, 0o644)
+    with pytest.raises(ValueError, match="mode 0600"):
+        home.wrap_launch_argv(["/bin/agy", "acp"])
+
+    home.profile_path.unlink()
+    home.profile_path.symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(ValueError, match="must not be a symlink"):
+        home.wrap_launch_argv(["/bin/agy", "acp"])
+
+
+def test_wrap_launch_argv_fails_when_sandbox_exec_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(
+        "diploid_agent.acp_client.substrate_home._supports_sandbox_exec", lambda: True
+    )
+    monkeypatch.setattr(
+        "diploid_agent.acp_client.substrate_home._sandbox_exec_exists", lambda: False
+    )
+    home = _isolated_home(tmp_path / "seat")
+    with pytest.raises(ValueError, match="requires /usr/bin/sandbox-exec"):
+        home.wrap_launch_argv(["/bin/agy", "acp"])
+
+
+def test_operator_gemini_symlink_rejected_in_shared_layout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    operator_home = tmp_path / "operator-home"
+    operator_home.mkdir()
+    target = tmp_path / "other-dir"
+    target.mkdir()
+    (operator_home / ".gemini").symlink_to(target, target_is_directory=True)
+    monkeypatch.setattr(
+        "diploid_agent.acp_client.substrate_home._operator_home",
+        lambda: operator_home.resolve(),
+    )
+    home = SubstrateHome(tmp_path / "seat", state_layout="shared-operator")
+    with pytest.raises(ValueError, match=r"\.gemini directory must not be a symlink"):
+        home.ensure()
+
+
+def test_substrate_home_rejects_wrong_uid_on_posix(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    if not hasattr(os, "getuid"):
+        pytest.skip("POSIX getuid unavailable")
+    monkeypatch.setattr(
+        "diploid_agent.acp_client.substrate_home._supports_sandbox_exec", lambda: True
+    )
+    monkeypatch.setattr(
+        "diploid_agent.acp_client.substrate_home._sandbox_exec_exists", lambda: True
+    )
+    home = _isolated_home(tmp_path / "seat")
+    home.ensure()
+
+    real_lstat = os.lstat
+
+    def fake_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        st = real_lstat(path, *args, **kwargs)
+        if not kwargs.get("dir_fd") and Path(path) == home.profile_path:
+            values = list(st)
+            values[4] = os.getuid() + 1
+            return os.stat_result(values)
+        return st
+
+    monkeypatch.setattr("diploid_agent.acp_client.substrate_home.os.lstat", fake_lstat)
+    with pytest.raises(ValueError, match="owned by current user"):
+        home.wrap_launch_argv(["/bin/agy", "acp"])

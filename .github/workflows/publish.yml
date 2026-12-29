@@ -9,7 +9,47 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      # Dummy key for tests that instantiate AcpClient but never start a real ACP subprocess.
+      WINDSURF_API_KEY: ci-test-key-not-real
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/checkout@v4
+        with:
+          repository: emiltsoi/diploid-plugins
+          # TODO: pin to a release tag or commit SHA once diploid-plugins cuts versioned refs.
+          ref: main
+          path: diploid-plugins
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Privacy scan
+        run: python probes/privacy_scan.py --worktree
+
+      - name: Install package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          pip install -e ./diploid-plugins --no-deps
+
+      - name: Lint
+        run: ruff check src tests probes
+
+      - name: Format check
+        run: ruff format --check src tests probes
+
+      - name: Test
+        run: pytest tests -q
+
   build:
+    needs: [verify]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

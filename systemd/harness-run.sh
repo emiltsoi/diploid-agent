@@ -29,8 +29,8 @@ _load_env_file() {
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in ''|'#'*) continue;; esac
     line="${line#export }"
+    [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || continue
     key="${line%%=*}"
-    [ "$key" = "$line" ] && continue
     if [ -z "${!key+x}" ]; then
       val="${line#*=}"
       val="${val%\"}"; val="${val#\"}"
@@ -126,24 +126,60 @@ POLLER_PID=$!
 
 # Start the FastAPI ingress in the background.
 .venv/bin/python -m diploid_agent.telegram_ingress \
-  --config "$CONFIG" &
+  --config "$CONFIG" \
+  --port "$PORT" &
 INGRESS_PID=$!
 
 # If the script is stopped, forward TERM to both subprocesses and wait for them.
 # Under KillMode=mixed systemd signals only this wrapper first; the ingress then
 # gets a chance to drain active turns before the cgroup is SIGKILLed.
+CLEANED_UP=0
+STOPPED_BY_SIGNAL=0
+SLEEP_PID=""
+
 cleanup() {
+  if [ "$CLEANED_UP" -eq 1 ]; then
+    return 0
+  fi
+  CLEANED_UP=1
+  if [ -n "$SLEEP_PID" ]; then
+    kill "$SLEEP_PID" 2>/dev/null || true
+  fi
   kill -TERM "$POLLER_PID" "$INGRESS_PID" 2>/dev/null || true
   for pid in "$POLLER_PID" "$INGRESS_PID"; do
     wait "$pid" 2>/dev/null || true
   done
 }
-trap cleanup EXIT INT TERM
 
-# Wait for either subprocess to exit. As soon as one dies, the script exits with
-# that subprocess's exit code so systemd can restart the pair on failure.
+on_signal() {
+  STOPPED_BY_SIGNAL=1
+  cleanup
+  exit 0
+}
+
+trap cleanup EXIT
+trap on_signal INT TERM
+
+# Bash 3.2 / POSIX-compatible monitor loop (stock macOS /bin/bash lacks wait -n).
+while kill -0 "$INGRESS_PID" 2>/dev/null && kill -0 "$POLLER_PID" 2>/dev/null; do
+  sleep 1 &
+  SLEEP_PID=$!
+  wait "$SLEEP_PID" 2>/dev/null || true
+  SLEEP_PID=""
+done
+
+if [ "$STOPPED_BY_SIGNAL" -eq 1 ]; then
+  exit 0
+fi
+
 set +e
-wait -n
-EXIT_CODE=$?
+EXIT_CODE=0
+if ! kill -0 "$INGRESS_PID" 2>/dev/null; then
+  wait "$INGRESS_PID"
+  EXIT_CODE=$?
+elif ! kill -0 "$POLLER_PID" 2>/dev/null; then
+  wait "$POLLER_PID"
+  EXIT_CODE=$?
+fi
 set -e
-exit $EXIT_CODE
+exit "$EXIT_CODE"

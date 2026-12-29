@@ -125,8 +125,31 @@ def test_second_attempt_by_same_manager_is_reentrant(tmp_path: Path) -> None:
     assert im.acquire("chat-1") is True
     assert im.acquire("chat-1") is True
     assert im.is_ours("chat-1") is True
+    # First release decrements reentrancy depth without dropping the lock.
+    im.release("chat-1")
+    assert im.is_held("chat-1") is True
+    assert im.is_ours("chat-1") is True
+    # Second release drops depth to 0 and unlocks.
     im.release("chat-1")
     assert im.is_held("chat-1") is False
+
+
+def test_release_and_reacquire_keeps_heartbeat_alive(tmp_path: Path) -> None:
+    im = InstanceManager(tmp_path, "i-1", ttl_seconds=0.3, heartbeat_interval=0.05)
+    try:
+        for _ in range(25):
+            assert im.acquire("chat-1") is True
+            im.release("chat-1")
+            assert im.acquire("chat-1") is True
+            im.release("chat-1")
+        assert im.acquire("chat-1") is True
+        time.sleep(0.4)
+        assert im.is_held("chat-1") is True
+        assert im._heartbeat_thread is not None
+        assert im._heartbeat_thread.is_alive()
+    finally:
+        im.release("chat-1")
+        im.stop_heartbeat()
 
 
 def test_different_thread_in_same_process_cannot_reenter(tmp_path: Path) -> None:
@@ -165,3 +188,28 @@ def test_pid_alive_treats_zombie_as_dead() -> None:
     # The subprocess PID may still exist as a zombie before join() reaps it.
     assert im._pid_alive(subprocess.pid) is False
     subprocess.join(timeout=5)
+
+
+def test_cross_thread_release_does_not_unlock_owner(tmp_path: Path, caplog) -> None:
+    im = InstanceManager(tmp_path, "i-1", ttl_seconds=2.0)
+    try:
+        assert im.acquire("chat-1") is True
+        assert im.acquire("chat-1") is True  # depth 2
+
+        def foreign_release() -> None:
+            im.release("chat-1")
+
+        with caplog.at_level("WARNING"):
+            t = threading.Thread(target=foreign_release)
+            t.start()
+            t.join(timeout=3)
+
+        assert "Ignoring cross-thread release" in caplog.text
+        assert "chat-1" in im._held
+        assert im._depth["chat-1"] == 2
+        assert im.is_held("chat-1") is True
+        assert im.is_ours("chat-1") is True
+    finally:
+        im.release("chat-1")
+        im.release("chat-1")
+    assert im.is_held("chat-1") is False

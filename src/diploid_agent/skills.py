@@ -14,7 +14,36 @@ from typing import Any
 
 import yaml
 
+from diploid_agent._compat import safe_dir_name
+
 logger = logging.getLogger(__name__)
+
+_SAFE_SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+def _is_safe_skill_name(name: object) -> bool:
+    return (
+        isinstance(name, str)
+        and bool(_SAFE_SKILL_NAME_RE.fullmatch(name))
+        and ".." not in name
+        and "\x00" not in name
+    )
+
+
+def _validate_skill_name(name: object) -> str:
+    if not _is_safe_skill_name(name):
+        raise ValueError(f"Invalid skill name: {name!r}")
+    assert isinstance(name, str)
+    return name
+
+
+def _safe_child_path(base: Path, name: str) -> Path:
+    _validate_skill_name(name)
+    base_resolved = base.resolve()
+    target = (base / name).resolve()
+    if not target.is_relative_to(base_resolved) or target == base_resolved:
+        raise ValueError(f"Skill path escapes root: {name!r}")
+    return target
 
 
 @dataclass
@@ -73,7 +102,12 @@ class SkillManager:
     def _chat_skill_root(self, chat_id: str) -> Path | None:
         if self.chat_cwd_root is None:
             return None
-        return self.chat_cwd_root / chat_id / ".devin" / "skills"
+        safe_chat = safe_dir_name(chat_id)
+        base_resolved = self.chat_cwd_root.resolve()
+        chat_dir = (self.chat_cwd_root / safe_chat).resolve()
+        if not chat_dir.is_relative_to(base_resolved) or chat_dir == base_resolved:
+            raise ValueError(f"Chat skill root escapes chat_cwd_root: {chat_id!r}")
+        return chat_dir / ".devin" / "skills"
 
     def _skill_dirs(self, chat_id: str | None) -> list[Path]:
         dirs: list[Path] = []
@@ -83,8 +117,21 @@ class SkillManager:
                 dirs.append(chat_root)
         if (self.shared_root / "skills").exists():
             dirs.append(self.shared_root / "skills")
-        if self.personas_root.exists():
-            for persona_dir in self.personas_root.iterdir():
+        if self.persona_profile_root is not None:
+            persona_skills = self.persona_profile_root / "skills"
+            if persona_skills.exists():
+                dirs.append(persona_skills)
+        elif self.active_persona:
+            if _is_safe_skill_name(self.active_persona) and self.personas_root.exists():
+                persona_dir = self.personas_root / self.active_persona
+                persona_skills = persona_dir / "skills"
+                if (
+                    persona_dir.resolve().is_relative_to(self.personas_root.resolve())
+                    and persona_skills.exists()
+                ):
+                    dirs.append(persona_skills)
+        elif self.personas_root.exists():
+            for persona_dir in sorted(self.personas_root.iterdir()):
                 if persona_dir.is_dir() and (persona_dir / "skills").exists():
                     dirs.append(persona_dir / "skills")
         return dirs
@@ -95,10 +142,10 @@ class SkillManager:
         skill_md = path / "SKILL.md"
         if not skill_md.exists():
             return None
-        text = skill_md.read_text(encoding="utf-8")
-        if not text.startswith("---"):
+        text = skill_md.read_text(encoding="utf-8").replace("\r\n", "\n")
+        if not text.startswith("---\n"):
             return None
-        parts = re.split(r"\n---\n", text.removeprefix("---"), maxsplit=1)
+        parts = re.split(r"\n---(?:\n|$)", text.removeprefix("---"), maxsplit=1)
         if len(parts) != 2:
             return None
         try:
@@ -108,9 +155,41 @@ class SkillManager:
             return None
         if not isinstance(front, dict):
             return None
+        raw_name = front.get("name", path.name)
+        if not _is_safe_skill_name(raw_name):
+            logger.warning("Invalid skill name %r in %s", raw_name, skill_md)
+            return None
+        raw_triggers = front.get("triggers", ["user", "model"])
+        if raw_triggers is None:
+            triggers = ["user", "model"]
+        elif isinstance(raw_triggers, str):
+            triggers = [raw_triggers] if raw_triggers.strip() else []
+        elif isinstance(raw_triggers, list) and all(isinstance(t, str) for t in raw_triggers):
+            triggers = list(raw_triggers)
+        else:
+            logger.warning("Invalid triggers field %r in %s", raw_triggers, skill_md)
+            return None
+        raw_allowed = front.get("allowed-tools", [])
+        if raw_allowed is None:
+            allowed_tools: list[str] = []
+        elif isinstance(raw_allowed, str):
+            allowed_tools = [raw_allowed] if raw_allowed.strip() else []
+        elif isinstance(raw_allowed, list) and all(isinstance(t, str) for t in raw_allowed):
+            allowed_tools = list(raw_allowed)
+        else:
+            logger.warning("Invalid allowed-tools field %r in %s", raw_allowed, skill_md)
+            return None
+        raw_permissions = front.get("permissions", {})
+        if raw_permissions is None:
+            permissions: dict[str, Any] = {}
+        elif isinstance(raw_permissions, dict):
+            permissions = raw_permissions
+        else:
+            logger.warning("Invalid permissions field %r in %s", raw_permissions, skill_md)
+            return None
         content = self._expand_content(parts[1].strip(), chat_id)
         return Skill(
-            name=front.get("name", path.name),
+            name=raw_name,
             source=source,
             path=skill_md,
             description=front.get("description"),
@@ -118,9 +197,9 @@ class SkillManager:
             model=front.get("model"),
             subagent=bool(front.get("subagent", False)),
             agent=front.get("agent"),
-            allowed_tools=front.get("allowed-tools", []),
-            permissions=front.get("permissions", {}),
-            triggers=front.get("triggers", ["user", "model"]),
+            allowed_tools=allowed_tools,
+            permissions=permissions,
+            triggers=triggers,
             content=content,
             front_matter=parts[0].strip(),
         )
@@ -141,7 +220,7 @@ class SkillManager:
         return vars
 
     def _expand_content(self, content: str, chat_id: str | None) -> str:
-        """Replace known {placeholders} in skill content with template vars."""
+        """Replace known {placeholders} in skill content outside fenced code blocks."""
         template_vars = self._template_vars(chat_id)
         if not template_vars:
             return content
@@ -153,7 +232,19 @@ class SkillManager:
                 return match.group(0)
             return str(value)
 
-        return re.sub(r"\{(\w+)\}", _repl, content)
+        in_fence = False
+        out: list[str] = []
+        for line in content.splitlines(keepends=True):
+            stripped = line.lstrip()
+            if stripped.startswith("```"):
+                in_fence = not in_fence
+                out.append(line)
+                continue
+            if in_fence:
+                out.append(line)
+            else:
+                out.append(re.sub(r"\{(\w+)\}", _repl, line))
+        return "".join(out)
 
     @contextmanager
     def scan_scope(self) -> Iterator[None]:
@@ -182,6 +273,13 @@ class SkillManager:
             source = "shared"
             if chat_id and self.chat_cwd_root and self._chat_skill_root(chat_id) == root:
                 source = f"chat/{chat_id}"
+            elif root == self.shared_root / "skills":
+                source = "shared"
+            elif (
+                self.persona_profile_root is not None
+                and root == self.persona_profile_root / "skills"
+            ):
+                source = f"persona/{self.active_persona or self.persona_profile_root.name}"
             elif self.personas_root in root.parents:
                 source = f"persona/{root.parent.name}"
             for path in root.iterdir():
@@ -203,11 +301,19 @@ class SkillManager:
 
     def _source_skill(self, name: str, chat_id: str | None = None) -> Skill | None:
         """Return the skill from shared/persona roots, ignoring the chat copy."""
+        if not _is_safe_skill_name(name):
+            logger.warning("Ignoring unsafe skill name in _source_skill: %r", name)
+            return None
         chat_root = self._chat_skill_root(chat_id) if chat_id else None
         for root in self._skill_dirs(chat_id):
             if chat_root is not None and root == chat_root:
                 continue
-            skill = self._load_skill(root / name, "source", chat_id)
+            try:
+                candidate = _safe_child_path(root, name)
+            except ValueError:
+                logger.warning("Skipping unsafe source skill path %r under %s", name, root)
+                continue
+            skill = self._load_skill(candidate, "source", chat_id)
             if skill:
                 return skill
         return None
@@ -225,11 +331,23 @@ class SkillManager:
             enabled = {s.name for s in self.list_skills(chat_id)}
         target = cwd / ".devin" / "skills"
         for name in enabled:
+            if not _is_safe_skill_name(name):
+                logger.warning("Skipping unsafe skill name in refresh_to_chat: %r", name)
+                continue
             skill = self._source_skill(name, chat_id)
             if not skill:
                 continue
             text = skill.to_file()
-            path = target / name / "SKILL.md"
+            raw_dir = target / name
+            if raw_dir.is_symlink():
+                logger.warning("Skipping symlinked skill dir in refresh_to_chat: %s", raw_dir)
+                continue
+            try:
+                skill_dir = _safe_child_path(target, name)
+            except ValueError:
+                logger.warning("Skipping escaping skill path in refresh_to_chat: %r", name)
+                continue
+            path = skill_dir / "SKILL.md"
             try:
                 if path.exists() and path.read_text(encoding="utf-8") == text:
                     continue
@@ -242,28 +360,77 @@ class SkillManager:
                 continue
 
     def sync_to_chat(self, chat_id: str, cwd: Path, enabled: set[str] | None = None) -> None:
-        """Copy enabled skills into chat cwd/.devin/skills so devin acp discovers them."""
+        """Copy enabled skills into chat cwd/.devin/skills so devin acp discovers them.
+
+        Chat-only skills (present in ``target`` with no source counterpart) are
+        preserved across syncs so ``/new``, model switches, and skill toggles
+        never destroy chat-created skills.
+        """
         if enabled is None:
             enabled = {s.name for s in self.list_skills(chat_id)}
         target = cwd / ".devin" / "skills"
-        if target.exists():
-            shutil.rmtree(target)
-        target.mkdir(parents=True, exist_ok=True)
+        target_resolved = target.resolve()
 
+        # Identify chat-only skills to preserve before modifying target.
+        preserved_chat_only: set[str] = set()
+        if target.exists():
+            for entry in target.iterdir():
+                if (
+                    entry.is_dir()
+                    and not entry.is_symlink()
+                    and _is_safe_skill_name(entry.name)
+                    and entry.resolve().is_relative_to(target_resolved)
+                    and self._source_skill(entry.name, chat_id) is None
+                ):
+                    preserved_chat_only.add(entry.name)
+
+        # Resolve skills to sync before modifying target.
+        to_write: dict[str, tuple[Skill, bool]] = {}
         for name in enabled:
+            if not _is_safe_skill_name(name):
+                logger.warning("Skipping unsafe skill name in sync_to_chat: %r", name)
+                continue
             # Prefer the shared/persona source so edits propagate; fall back to
             # the chat copy for chat-only skills with no source counterpart.
-            skill = self._source_skill(name, chat_id) or self.skill(name, chat_id)
-            if not skill:
+            source_skill = self._source_skill(name, chat_id)
+            if source_skill is not None:
+                to_write[name] = (source_skill, True)
+            else:
+                chat_skill = self.skill(name, chat_id)
+                if chat_skill is not None:
+                    to_write[name] = (chat_skill, False)
+
+        target.mkdir(parents=True, exist_ok=True)
+        for entry in list(target.iterdir()):
+            if entry.name in preserved_chat_only:
                 continue
-            skill_target = target / name
+            if entry.is_symlink() or entry.is_file():
+                entry.unlink(missing_ok=True)
+                continue
+            if entry.name not in to_write and entry.resolve().is_relative_to(target_resolved):
+                shutil.rmtree(entry)
+
+        for name, (skill, is_source) in to_write.items():
+            raw_dir = target / name
+            if raw_dir.is_symlink():
+                raw_dir.unlink(missing_ok=True)
+            try:
+                skill_target = _safe_child_path(target, name)
+            except ValueError:
+                logger.warning("Skipping escaping skill path in sync_to_chat: %r", name)
+                continue
+            skill_md = skill_target / "SKILL.md"
+            if not is_source and name in preserved_chat_only and skill_md.exists():
+                continue
             skill_target.mkdir(parents=True, exist_ok=True)
-            (skill_target / "SKILL.md").write_text(skill.to_file(), encoding="utf-8")
+            skill_md.write_text(skill.to_file(), encoding="utf-8")
 
     def create_chat_skill(self, chat_id: str, name: str, content: str) -> Path:
         if self.chat_cwd_root is None:
             raise RuntimeError("chat_cwd_root not set")
-        target = self._chat_skill_root(chat_id) / name
+        chat_root = self._chat_skill_root(chat_id)
+        assert chat_root is not None
+        target = _safe_child_path(chat_root, name)
         target.mkdir(parents=True, exist_ok=True)
         target.joinpath("SKILL.md").write_text(content, encoding="utf-8")
         return target
@@ -288,8 +455,7 @@ class SkillManager:
 
         matched: set[str] = set()
         for skill in candidates:
-            slash = f"/{skill.name.lower()}"
-            if slash in text:
+            if re.search(rf"(?:^|\s)/{re.escape(skill.name.lower())}(?=\s|$)", text):
                 matched.add(skill.name)
                 continue
             for trigger in skill.triggers:

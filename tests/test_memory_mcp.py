@@ -207,3 +207,68 @@ def test_memory_mcp_recall_kind_schema_is_closed(tmp_path: Path, monkeypatch) ->
     assert "decision" in kinds
     assert "watchpoint" in kinds
     assert len(kinds) == len(set(kinds))
+
+
+@respx.mock
+def test_memory_mcp_status_url_encodes_chat_id(monkeypatch) -> None:
+    route = respx.get("http://127.0.0.1:4003/status/mesh%3Apeer%2F1").mock(
+        return_value=Response(200, json={"backend": "file"})
+    )
+    responses = _exchange(
+        monkeypatch,
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "memory_status", "arguments": {}},
+            }
+        ],
+        chat_id="mesh:peer/1",
+    )
+    assert route.called
+    assert not responses[0]["result"]["isError"]
+
+
+def test_memory_mcp_guards_invalid_types_and_notifications(monkeypatch) -> None:
+    responses = _exchange(
+        monkeypatch,
+        [
+            "not-a-dict",
+            {"jsonrpc": "2.0", "id": 1, "method": "ping", "params": "bad"},
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "memory_recall", "arguments": "bad"},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_recall",
+                    "arguments": {"query": "x", "max_tokens": True},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_recall",
+                    "arguments": {"query": "x", "max_tokens": "abc"},
+                },
+            },
+            {"jsonrpc": "2.0", "method": "notifications/unknown", "params": {}},
+            {"jsonrpc": "2.0", "method": "unknown_notification"},
+        ],
+    )
+    assert len(responses) == 5
+    assert "Invalid request" in responses[0]["error"]["message"]
+    assert "Invalid params" in responses[1]["error"]["message"]
+    assert "Invalid arguments" in responses[2]["error"]["message"]
+    assert responses[3]["result"]["isError"] is True
+    assert "max_tokens" in responses[3]["result"]["content"][0]["text"]
+    assert responses[4]["result"]["isError"] is True
+    assert "max_tokens" in responses[4]["result"]["content"][0]["text"]

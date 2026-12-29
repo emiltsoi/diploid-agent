@@ -13,6 +13,8 @@ WorkingDirectory=/home/USER/diploid-agent
 ExecStart=/home/USER/diploid-agent/systemd/harness-run.sh
 Restart=on-failure
 RestartSec=10
+KillMode=mixed
+TimeoutStopSec=150
 EnvironmentFile=-/home/USER/diploid-agent/config/secrets.env
 
 # Authentication: `devin acp` uses either `WINDSURF_API_KEY` from

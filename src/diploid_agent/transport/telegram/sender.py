@@ -14,11 +14,10 @@ import json
 import logging
 import mimetypes
 import re
-import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 import httpx
 
@@ -32,7 +31,7 @@ from diploid_agent.transport.interactive import (
     extract_file_blocks,
     extract_say_block,
 )
-from diploid_agent.transport.telegram.voice import synthesize_bounded
+from diploid_agent.transport.telegram.voice import synthesized_audio
 from diploid_agent.transport.telegram_format import (
     _prefix_within_utf16_limit,
     _strip_mdv2,
@@ -43,6 +42,38 @@ from diploid_agent.transport.telegram_format import (
 )
 
 logger = logging.getLogger("telegram_poll")
+
+_TOKEN_RE = re.compile(r"bot\d{6,}:[A-Za-z0-9_-]{10,}")
+
+# Telegram 400 descriptions indicating the target message can never be edited.
+_UNEDITABLE_MARKERS = (
+    "can't be edited",
+    "message to edit not found",
+    "message_id_invalid",
+    "message identifier is not specified",
+)
+
+# Internal harness durable files that must never be exfiltrated via ```file blocks.
+_DENIED_WORKSPACE_FILES = frozenset(
+    {
+        "chat_transcript.jsonl",
+        "chat_events.jsonl",
+        "chat_MEMORY.md",
+        "chat_MEMORY_archive.md",
+        "chat_PROMOTED.md",
+        "chat_last_turn.json",
+        "chat_active_turn.json",
+        "chat_interrupted_turn.json",
+        "telegram_messages.jsonl",
+        "chat_mesh_history.jsonl",
+        "chat_body_state.json",
+    }
+)
+
+
+def _redact_token(text: str) -> str:
+    """Redact Telegram bot tokens from URLs or exception messages."""
+    return _TOKEN_RE.sub("bot<REDACTED>", text)
 
 
 class TelegramSenderMixin:
@@ -94,10 +125,10 @@ class TelegramSenderMixin:
                 # query strings and to side-step GET URL-length limits for long
                 # replies.
                 resp = self.client.post(f"{self.base_url}/{method}", data=params, files=files)
-                resp.raise_for_status()
                 with self._rate_limit_lock:
                     if chat_id is not None:
                         self._chat_last_telegram_api_call[chat_id] = time.monotonic()
+                resp.raise_for_status()
                 data = resp.json()
                 if not data.get("ok"):
                     raise RuntimeError(f"Telegram API {method} failed: {data}")
@@ -164,12 +195,25 @@ class TelegramSenderMixin:
 
                 if self.metrics is not None:
                     self.metrics.inc("telegram_api_errors_total", method=method)
-                logger.error(
-                    "Telegram API %s failed: %s - %s",
-                    method,
-                    exc.response.status_code,
-                    body,
+                is_expected_uneditable = (
+                    exc.response.status_code == 400
+                    and method == "editMessageText"
+                    and any(marker in description for marker in _UNEDITABLE_MARKERS)
                 )
+                if is_expected_uneditable:
+                    logger.warning(
+                        "Telegram API %s failed: %s - %s",
+                        method,
+                        exc.response.status_code,
+                        body,
+                    )
+                else:
+                    logger.error(
+                        "Telegram API %s failed: %s - %s",
+                        method,
+                        exc.response.status_code,
+                        body,
+                    )
                 raise
 
             except httpx.RequestError as exc:
@@ -179,17 +223,24 @@ class TelegramSenderMixin:
                         self._method_backoff_until.get(method, 0.0),
                         time.monotonic() + delay,
                     )
+                redacted = _redact_token(str(exc))
                 logger.warning(
                     "Telegram %s request error on attempt %d/%d: %s; retrying in %.1fs",
                     method,
                     attempt,
                     self._max_telegram_retries,
-                    exc,
+                    redacted,
                     delay,
                 )
                 if attempt < self._max_telegram_retries:
                     continue
-                logger.exception("Telegram %s request failed after %d attempts", method, attempt)
+                logger.error(
+                    "Telegram %s request failed after %d attempts: %s: %s",
+                    method,
+                    attempt,
+                    type(exc).__name__,
+                    redacted,
+                )
                 raise
 
     def _send_message(
@@ -200,14 +251,16 @@ class TelegramSenderMixin:
         reply_to_message_id: int | None = None,
         parse_mode: str | None = None,
         reply_markup: dict[str, Any] | None = None,
+        sweep_keyboard: bool = True,
     ) -> int | None:
         """Send a Telegram message and return its message_id."""
-        text = text[:4096]
+        text = _prefix_within_utf16_limit(text, 4096)
         # Piggyback a keyboard sweep on the first markup-free send per chat:
         # legacy ReplyKeyboardMarkup fossils persist client-side until a
         # message carries remove_keyboard. Skipped when a pending question
-        # may legitimately own the keyboard.
-        if reply_markup is None and chat_id not in self._keyboard_swept:
+        # may legitimately own the keyboard, or when sending an editable
+        # streaming placeholder (Telegram forbids editing ReplyKeyboardRemove).
+        if sweep_keyboard and reply_markup is None and chat_id not in self._keyboard_swept:
             self._keyboard_swept.add(chat_id)
             if self._load_pending_question(chat_id) is None:
                 reply_markup = build_keyboard_remove()
@@ -247,30 +300,56 @@ class TelegramSenderMixin:
                         plain,
                         reply_to_message_id=reply_to_message_id,
                         reply_markup=reply_markup,
+                        sweep_keyboard=sweep_keyboard,
                     )
-                except Exception:
-                    logger.exception("Failed to send plain-text fallback to chat %s", chat_id)
+                except Exception as fallback_exc:  # noqa: BLE001
+                    logger.error(
+                        "Failed to send plain-text fallback to chat %s: %s: %s",
+                        chat_id,
+                        type(fallback_exc).__name__,
+                        _redact_token(str(fallback_exc)),
+                    )
             else:
-                logger.exception("Failed to send Telegram message")
+                logger.error(
+                    "Failed to send Telegram message: %s: %s",
+                    type(exc).__name__,
+                    _redact_token(str(exc)),
+                )
             return None
-        except Exception:
-            logger.exception("Failed to send Telegram message")
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "Failed to send Telegram message: %s: %s",
+                type(exc).__name__,
+                _redact_token(str(exc)),
+            )
             return None
 
-    def _edit_message_text(
+    def _mark_uneditable(self, chat_id: int, message_id: int) -> None:
+        uneditable: set[tuple[int, int]] | None = getattr(self, "_uneditable_messages", None)
+        if uneditable is None:
+            uneditable = set()
+            self._uneditable_messages = uneditable
+        if len(uneditable) >= 2048:
+            uneditable.clear()
+        uneditable.add((chat_id, message_id))
+
+    def _edit_message_text_status(
         self,
         chat_id: int,
         message_id: int,
         text: str,
         *,
         parse_mode: str | None = None,
-    ) -> bool:
-        """Edit an existing Telegram message in place. Return True on success."""
+    ) -> Literal["ok", "uneditable", "error"]:
+        """Edit an existing Telegram message, returning ``ok | uneditable | error``."""
         if message_id is None:
-            return False
-        text = text[:4096]
+            return "error"
+        uneditable: set[tuple[int, int]] = getattr(self, "_uneditable_messages", set())
+        if (chat_id, message_id) in uneditable:
+            return "uneditable"
+        text = _prefix_within_utf16_limit(text, 4096)
         if not text:
-            return False
+            return "error"
         try:
             params: dict[str, Any] = {
                 "chat_id": chat_id,
@@ -280,7 +359,7 @@ class TelegramSenderMixin:
             if parse_mode:
                 params["parse_mode"] = parse_mode
             self._api("editMessageText", **params)
-            return True
+            return "ok"
         except httpx.HTTPStatusError as exc:
             body: dict[str, Any] = {}
             try:
@@ -288,6 +367,17 @@ class TelegramSenderMixin:
             except (ValueError, TypeError):
                 pass
             description = (body.get("description") or "").lower()
+            if exc.response.status_code == 400 and any(
+                marker in description for marker in _UNEDITABLE_MARKERS
+            ):
+                self._mark_uneditable(chat_id, message_id)
+                logger.warning(
+                    "Telegram message %s in chat %s is uneditable: %s",
+                    message_id,
+                    chat_id,
+                    body.get("description", ""),
+                )
+                return "uneditable"
             is_parse_error = (
                 exc.response.status_code == 400
                 and ("parse" in description or "markdown" in description)
@@ -307,15 +397,82 @@ class TelegramSenderMixin:
                         message_id=message_id,
                         text=plain,
                     )
-                    return True
-                except Exception:
-                    logger.exception("Failed to edit plain-text fallback in chat %s", chat_id)
+                    return "ok"
+                except httpx.HTTPStatusError as fb_exc:
+                    fb_desc = ""
+                    try:
+                        fb_desc = (fb_exc.response.json().get("description") or "").lower()
+                    except (ValueError, TypeError):
+                        pass
+                    if fb_exc.response.status_code == 400 and any(
+                        marker in fb_desc for marker in _UNEDITABLE_MARKERS
+                    ):
+                        self._mark_uneditable(chat_id, message_id)
+                        logger.warning(
+                            "Telegram message %s in chat %s is uneditable on fallback: %s",
+                            message_id,
+                            chat_id,
+                            fb_desc,
+                        )
+                        return "uneditable"
+                    logger.warning(
+                        "Failed to edit plain-text fallback in chat %s: %s",
+                        chat_id,
+                        fb_exc.response.status_code,
+                    )
+                    return "error"
+                except Exception as fb_exc:  # noqa: BLE001
+                    logger.error(
+                        "Failed to edit plain-text fallback in chat %s: %s: %s",
+                        chat_id,
+                        type(fb_exc).__name__,
+                        _redact_token(str(fb_exc)),
+                    )
+                    return "error"
+            if exc.response.status_code == 400:
+                logger.warning(
+                    "Failed to edit Telegram message %s in chat %s: 400 - %s",
+                    message_id,
+                    chat_id,
+                    body.get("description", ""),
+                )
             else:
-                logger.exception("Failed to edit Telegram message")
-            return False
-        except Exception:
-            logger.exception("Failed to edit Telegram message")
-            return False
+                logger.error(
+                    "Failed to edit Telegram message %s in chat %s: %s: %s",
+                    message_id,
+                    chat_id,
+                    type(exc).__name__,
+                    _redact_token(str(exc)),
+                )
+            return "error"
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "Failed to edit Telegram message %s in chat %s: %s: %s",
+                message_id,
+                chat_id,
+                type(exc).__name__,
+                _redact_token(str(exc)),
+            )
+            return "error"
+
+    def _edit_message_text(
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        *,
+        parse_mode: str | None = None,
+    ) -> bool:
+        """Edit an existing Telegram message in place. Return True on success."""
+        return (
+            self._edit_message_text_status(
+                chat_id,
+                message_id,
+                text,
+                parse_mode=parse_mode,
+            )
+            == "ok"
+        )
 
     def _send_audio_file(
         self,
@@ -365,8 +522,7 @@ class TelegramSenderMixin:
         sent = False
         if config.tts_provider != "none" and len(say_text) <= config.tts_max_chars:
             try:
-                with tempfile.TemporaryDirectory(prefix="tts-") as td:
-                    path = synthesize_bounded(say_text, config, Path(td))
+                with synthesized_audio(say_text, config) as path:
                     if path is not None:
                         sent = (
                             self._send_audio_file(
@@ -374,8 +530,13 @@ class TelegramSenderMixin:
                             )
                             is not None
                         )
-            except Exception:
-                logger.exception("Voice send failed for chat %s", chat_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.error(
+                    "Voice send failed for chat %s: %s: %s",
+                    chat_id,
+                    type(exc).__name__,
+                    _redact_token(str(exc)),
+                )
         if not sent:
             self._send_message(
                 chat_id, f"[say] {say_text}", reply_to_message_id=reply_to_message_id
@@ -442,11 +603,13 @@ class TelegramSenderMixin:
                     full = candidate.resolve()
                 else:
                     full = (workspace / candidate).resolve()
-                if (
-                    full.is_relative_to(workspace)
-                    and full.is_file()
-                    and full.stat().st_size <= max_bytes
-                ):
+                is_safe = False
+                if full.is_relative_to(workspace):
+                    rel = full.relative_to(workspace)
+                    has_dot_segment = any(part.startswith(".") for part in rel.parts)
+                    is_internal = full.name in _DENIED_WORKSPACE_FILES
+                    is_safe = not has_dot_segment and not is_internal
+                if is_safe and full.is_file() and full.stat().st_size <= max_bytes:
                     sent = (
                         self._send_workspace_file(
                             chat_id,
@@ -666,6 +829,9 @@ class TelegramSenderMixin:
             display_text, ask_block = extract_ask_block(text)
             display_text, say_text = extract_say_block(display_text)
             display_text, file_refs = extract_file_blocks(display_text)
+
+        if ask_block is not None and not display_text.strip():
+            display_text = ask_block.question or "Please choose an option:"
 
         if ask_block is not None and first_message_id is not None:
             self._delete_message(chat_id, first_message_id)

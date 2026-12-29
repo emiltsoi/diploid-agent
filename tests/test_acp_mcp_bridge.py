@@ -1663,3 +1663,249 @@ def test_expired_bridge_policy_denies_notifications_and_boundary_is_inclusive() 
         assert manager.policy_counters()["fixture"]["expired"] == 1
     finally:
         manager.stop_all()
+
+
+def test_bridge_http_server_uses_daemon_threads_and_compare_digest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import secrets
+
+    calls: list[tuple[str, str]] = []
+    real_compare = secrets.compare_digest
+
+    def spy_compare(a: Any, b: Any) -> bool:
+        calls.append((str(a), str(b)))
+        return real_compare(a, b)
+
+    monkeypatch.setattr(secrets, "compare_digest", spy_compare)
+    manager = McpHttpBridgeManager(request_timeout=5.0)
+    try:
+        manager.reconcile(
+            {"fixture": _fixture_spec()}, {"fixture": BridgeServerPolicy.permissive()}
+        )
+        url = manager.endpoint("fixture")
+        assert manager._httpd is not None
+        assert manager._httpd.daemon_threads is True
+        status, _ = _post(
+            url, {"jsonrpc": "2.0", "id": 1, "method": "ping"}, manager.auth_header["value"]
+        )
+        assert status == 200
+        assert calls
+        status_bad, _ = _post(url, {"jsonrpc": "2.0", "id": 2, "method": "ping"}, "wrong")
+        assert status_bad == 403
+        assert len(calls) >= 2
+    finally:
+        manager.stop_all()
+
+
+def test_stdio_child_stop_closes_all_streams() -> None:
+    from diploid_agent.acp_client.mcp_bridge import StdioMcpChild
+
+    child = StdioMcpChild("fixture", _fixture_spec(), request_timeout=5.0)
+    child.start()
+    proc = child._proc
+    assert proc is not None
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    child.stop()
+    assert proc.stdin.closed
+    assert proc.stdout.closed
+    assert proc.stderr.closed
+
+
+def test_stdio_child_write_sanitizes_lone_surrogates() -> None:
+    from diploid_agent.acp_client.mcp_bridge import StdioMcpChild
+
+    child = StdioMcpChild("fixture", _fixture_spec(), request_timeout=5.0)
+    try:
+        child.start()
+        response = child.request(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "probe.echo", "arguments": {"text": "a\ud800b"}},
+            },
+            timeout=5.0,
+        )
+        assert response["result"]["content"][0]["text"] == "a\ufffdb"
+    finally:
+        child.stop()
+
+
+def test_concurrent_initialize_calls_are_serialized() -> None:
+    from diploid_agent.acp_client.mcp_bridge import StdioMcpChild
+
+    child = StdioMcpChild("fixture", _fixture_spec(), request_timeout=5.0)
+    child.start()
+    send_count = 0
+    count_lock = threading.Lock()
+    original_send = child._send_request
+
+    def counting_send(message: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
+        nonlocal send_count
+        if message.get("method") == "initialize":
+            time.sleep(0.1)
+            with count_lock:
+                send_count += 1
+        return original_send(message, timeout=timeout)
+
+    child._send_request = counting_send  # type: ignore[method-assign]
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(
+                child.request,
+                {"jsonrpc": "2.0", "id": "first", "method": "initialize", "params": {}},
+                5.0,
+            )
+            f2 = pool.submit(
+                child.request,
+                {"jsonrpc": "2.0", "id": "second", "method": "initialize", "params": {}},
+                5.0,
+            )
+            r1 = f1.result(timeout=5.0)
+            r2 = f2.result(timeout=5.0)
+        assert send_count == 1
+        assert {r1["id"], r2["id"]} == {"first", "second"}
+        assert r1["result"] == r2["result"]
+    finally:
+        child.stop()
+
+
+def test_reconcile_does_not_hold_lock_across_child_stop_and_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from diploid_agent.acp_client.mcp_bridge import StdioMcpChild
+
+    manager = McpHttpBridgeManager(request_timeout=5.0)
+    start_entered = threading.Event()
+    release_start = threading.Event()
+    original_start = StdioMcpChild.start
+    original_stop = StdioMcpChild.stop
+    lock_free_during_start = False
+    lock_free_during_stop = False
+
+    def spy_start(self: StdioMcpChild) -> None:
+        nonlocal lock_free_during_start
+        # From another thread we check whether manager._lock is held.
+        start_entered.set()
+        assert release_start.wait(timeout=2.0)
+        original_start(self)
+
+    def spy_stop(self: StdioMcpChild) -> None:
+        nonlocal lock_free_during_stop
+        acquired_holder: list[bool] = []
+
+        def probe() -> None:
+            got = manager._lock.acquire(blocking=False)
+            if got:
+                manager._lock.release()
+            acquired_holder.append(got)
+
+        t = threading.Thread(target=probe)
+        t.start()
+        t.join(timeout=1.0)
+        lock_free_during_stop = bool(acquired_holder and acquired_holder[0])
+        original_stop(self)
+
+    monkeypatch.setattr(StdioMcpChild, "start", spy_start)
+    monkeypatch.setattr(StdioMcpChild, "stop", spy_stop)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            manager.reconcile,
+            {"fixture": _fixture_spec()},
+            {"fixture": BridgeServerPolicy.permissive()},
+        )
+        try:
+            assert start_entered.wait(timeout=2.0)
+            got = manager._lock.acquire(blocking=False)
+            if got:
+                manager._lock.release()
+            lock_free_during_start = got
+            release_start.set()
+            future.result(timeout=5.0)
+            assert lock_free_during_start is True
+
+            manager.reconcile({}, {})
+            assert lock_free_during_stop is True
+        finally:
+            release_start.set()
+            manager.stop_all()
+
+
+def test_stdio_mcp_child_start_resets_cached_initialize_response() -> None:
+    from diploid_agent.acp_client.mcp_bridge import StdioMcpChild
+
+    child = StdioMcpChild("fixture", _fixture_spec(), request_timeout=5.0)
+    child._initialize_response = {"jsonrpc": "2.0", "result": {"serverInfo": {"name": "stale"}}}
+    try:
+        child.start()
+        assert child._initialize_response is None
+        resp = child.request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        assert resp["result"]["serverInfo"]["name"] == "synthetic-probe-mcp"
+    finally:
+        child.stop()
+
+
+def test_stdio_mcp_child_reader_duplicate_id_does_not_deadlock() -> None:
+    import io
+    import queue
+
+    from diploid_agent.acp_client.mcp_bridge import StdioMcpChild
+
+    child = StdioMcpChild("fixture", _fixture_spec(), request_timeout=5.0)
+    dup_lines = (
+        b'{"jsonrpc":"2.0","id":1,"result":{"seq":1}}\n'
+        b'{"jsonrpc":"2.0","id":1,"result":{"seq":2}}\n'
+    )
+
+    class FakeProc:
+        stdout = io.BytesIO(dup_lines)
+
+    waiter: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
+    child._proc = FakeProc()  # type: ignore[assignment]
+    child._pending["1"] = waiter
+
+    reader_thread = threading.Thread(target=child._reader, daemon=True)
+    reader_thread.start()
+    reader_thread.join(timeout=2.0)
+    assert not reader_thread.is_alive()
+    assert waiter.get_nowait()["result"]["seq"] == 1
+
+
+def test_prune_inactive_servers_skips_bad_entry_and_continues(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    import hashlib
+    import logging
+
+    import diploid_agent.acp_client.agy_child_containment as containment_mod
+    from diploid_agent.acp_client.agy_child_containment import (
+        AgyMcpChildContainmentBuilder,
+        _server_key,
+    )
+
+    op_home = tmp_path / "operator-home"
+    op_home.mkdir()
+    monkeypatch.setattr(containment_mod, "_operator_home", lambda: op_home)
+
+    seat_root = tmp_path / "seat"
+    seat_root.mkdir()
+    base_root = tmp_path / "containment"
+    builder = AgyMcpChildContainmentBuilder(base_root=base_root, seat_root=seat_root)
+    seat_dir = base_root / hashlib.sha256(str(builder.seat_root).encode()).hexdigest()[:16]
+    seat_dir.mkdir(parents=True)
+
+    active_dir = seat_dir / _server_key("keep")
+    active_dir.mkdir()
+    stale_dir = seat_dir / _server_key("stale")
+    stale_dir.mkdir()
+    rogue_file = seat_dir / "not-a-directory"
+    rogue_file.write_text("bad", encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING, logger="diploid_agent.acp_client.agy_child_containment"):
+        builder.prune_inactive_servers({"keep"})
+
+    assert active_dir.exists()
+    assert not stale_dir.exists()
+    assert any("Failed to prune inactive" in rec.message for rec in caplog.records)

@@ -15,6 +15,7 @@ from diploid_agent.manual_fold import (
     ManualFoldError,
     cancel_pending_restoration,
     manual_fold_status,
+    pending_path,
     read_pending_restoration,
     recover_pending_restoration,
     write_manual_fold,
@@ -49,8 +50,12 @@ class TurnSession(TurnComponent):
         ``session_op`` wake instead of refusing — the wake retries until the
         chat goes idle and then replays the op (``run_session_op``).
         """
-        if chat_id not in self.runtime._active_turns and chat_id not in self.runtime._session_ops:
-            return None
+        with self._lock:
+            if (
+                chat_id not in self.runtime._active_turns
+                and chat_id not in self.runtime._session_ops
+            ):
+                return None
         if queue is not None:
             return self._queue_session_op(chat_id, queue)
         return ChatResult(
@@ -105,11 +110,15 @@ class TurnSession(TurnComponent):
         Keeps the busy gate at ``process``/``continue_turn``/other session ops
         closed across this op's ``_call_unlocked`` windows.
         """
-        self.runtime._session_ops.add(chat_id)
+        with self._lock:
+            if chat_id in self.runtime._session_ops:
+                raise RuntimeError(f"Session operation already in progress for {chat_id}")
+            self.runtime._session_ops.add(chat_id)
         try:
             yield
         finally:
-            self.runtime._session_ops.discard(chat_id)
+            with self._lock:
+                self.runtime._session_ops.discard(chat_id)
 
     def _can_resume_record(
         self,
@@ -182,6 +191,19 @@ class TurnSession(TurnComponent):
             turn_number=record.turn_number,
         )
 
+    def _pending_fold_refusal(self, chat_id: str) -> ChatResult | None:
+        """Refuse session creation or switching while a manual-fold restoration is pending."""
+        marker = pending_path(self.runtime.chat_dir(chat_id))
+        if marker.exists() or marker.is_symlink():
+            return ChatResult(
+                reply="Cannot start or change sessions while a manual-fold restoration is pending.",
+                notice=(
+                    "Use /fold cancel to clear the pending restoration, "
+                    "or send a normal turn first."
+                ),
+            )
+        return None
+
     def _start_fresh_session(
         self,
         chat_id: str,
@@ -199,24 +221,15 @@ class TurnSession(TurnComponent):
         """Archive any active session and start a fresh ACP session for the chat."""
         record = self.runtime.active_record(chat_id)
         current_model = self.runtime._prompts.model(record)
-        if record and desired_model == current_model and kind == "switch_model" and effort is None:
+        if (
+            record
+            and _normalize_model(desired_model) == _normalize_model(current_model)
+            and kind == "switch_model"
+            and effort is None
+        ):
             return ChatResult(reply=f"Already using model `{desired_model}` for this chat.")
 
         use_model = desired_model or current_model
-
-        if record:
-            self.runtime._plugins.before_session_archive(
-                chat_id,
-                SessionArchiveContext(chat_id=chat_id, old_record=record),
-            )
-            self.runtime.archive_active_session(chat_id, record)
-
-        if clear_active:
-            self.runtime._plugins.before_session_clear(
-                chat_id,
-                SessionClearContext(chat_id=chat_id, old_record=record),
-            )
-            self.runtime.clear_active_session(chat_id)
 
         user_message = (
             "Continue the conversation as your true self. "
@@ -242,13 +255,38 @@ class TurnSession(TurnComponent):
             return start_ctx
         use_model = start_ctx.model or use_model
         user_message = start_ctx.user_message
+        effective_mcp_servers = (
+            start_ctx.mcp_servers
+            if start_ctx.mcp_servers is not None
+            else self.runtime._mcp_skills._active_mcp_servers(chat_id)
+        )
+        effective_skill_names = (
+            set(start_ctx.skill_names)
+            if start_ctx.skill_names is not None
+            else set(self.runtime._mcp_skills._active_skill_names(chat_id))
+        )
+
+        # Destructive archive/clear only runs after before_session_start approves.
+        if record:
+            self.runtime._plugins.before_session_archive(
+                chat_id,
+                SessionArchiveContext(chat_id=chat_id, old_record=record),
+            )
+            self.runtime.archive_active_session(chat_id, record)
+
+        if clear_active:
+            self.runtime._plugins.before_session_clear(
+                chat_id,
+                SessionClearContext(chat_id=chat_id, old_record=record),
+            )
+            self.runtime.clear_active_session(chat_id)
 
         pctx = self.runtime.context_builder.build_first(
             chat_id,
             user_message,
             record,
             model=use_model,
-            skill_names=start_ctx.skill_names,
+            skill_names=effective_skill_names,
             mcp_names=None,
         )
         prompt = pctx.prompt
@@ -261,10 +299,8 @@ class TurnSession(TurnComponent):
             chat_id,
             prompt,
             use_model,
-            mcp_servers=start_ctx.mcp_servers
-            or self.runtime._mcp_skills._active_mcp_servers(chat_id),
-            skill_names=start_ctx.skill_names
-            or set(self.runtime._mcp_skills._active_skill_names(chat_id)),
+            mcp_servers=effective_mcp_servers,
+            skill_names=effective_skill_names,
         )
         reply = result.reply
         # The child may have rejected the requested model and kept its own —
@@ -328,7 +364,11 @@ class TurnSession(TurnComponent):
             new_record.applied_effort = applied_effort
         elif pin_definitely_not_applied or (effort is None and not pin_outcome_ambiguous):
             new_record.applied_effort = result.applied_effort
-        new_record.enabled_mcp_servers = self.runtime._mcp_skills._active_mcp_server_names(chat_id)
+        new_record.enabled_mcp_servers = (
+            sorted(s["name"] for s in start_ctx.mcp_servers)
+            if start_ctx.mcp_servers is not None
+            else self.runtime._mcp_skills._active_mcp_server_names(chat_id)
+        )
         # Per-chat MCP disables are explicit config (like plugin_overrides)
         # and survive the session boundary — otherwise the default-server
         # union in _active_mcp_server_names would re-add them. Copy the list
@@ -336,7 +376,7 @@ class TurnSession(TurnComponent):
         if record is not None:
             new_record.disabled_mcp_servers = list(record.disabled_mcp_servers or [])
             new_record.disabled_skills = list(record.disabled_skills or [])
-        new_record.enabled_skills = sorted(self.runtime._mcp_skills._active_skill_names(chat_id))
+        new_record.enabled_skills = sorted(effective_skill_names)
         # The synthetic activation prompt is the first sample of this ACP
         # session's context; stash it so _chars_per_token can calibrate from a
         # prompt that session history has not yet diluted. Not routed through
@@ -405,6 +445,8 @@ class TurnSession(TurnComponent):
         if (busy := self._session_op_busy(chat_id, queue=queue)) is not None:
             return busy
         with self._hold_session_op(chat_id):
+            if (refusal := self._pending_fold_refusal(chat_id)) is not None:
+                return refusal
             record = self.runtime.active_record(chat_id)
             current_model = self.runtime._prompts.model(record)
             if in_place and record is not None and record.session_id:
@@ -465,6 +507,10 @@ class TurnSession(TurnComponent):
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("In-place effort pin failed for %s: %s", chat_id, exc)
+                if self.runtime.active_record(chat_id) is record:
+                    record.model = applied or desired
+                    record.updated_at = time.time()
+                    self.runtime.append_record(record)
                 return ChatResult(
                     reply=(
                         f"Model switched to `{applied or desired}`, but could not "
@@ -481,7 +527,7 @@ class TurnSession(TurnComponent):
                 notice="Retry the model switch to update the current session.",
             )
         record.model = applied or desired
-        if applied_effort is not None:
+        if effort is not None:
             record.applied_effort = applied_effort
         record.updated_at = time.time()
         self.runtime.append_record(record)
@@ -513,10 +559,17 @@ class TurnSession(TurnComponent):
         self, chat_id: str, model: str | None = None, *, queue_on_busy: bool = True
     ) -> ChatResult:
         """Start a fresh ACP session for a chat, clearing the active context."""
+        if self.runtime._restart_draining.is_set():
+            return ChatResult(
+                reply="The service is draining for a restart; please retry in a moment.",
+                notice="Restart in progress; a new session was not started.",
+            )
         queue = {"op": "new", "model": model, "label": "New session"} if queue_on_busy else None
         if (busy := self._session_op_busy(chat_id, queue=queue)) is not None:
             return busy
         with self._hold_session_op(chat_id):
+            if (refusal := self._pending_fold_refusal(chat_id)) is not None:
+                return refusal
             record = self.runtime.active_record(chat_id)
             plugin_overrides = record.plugin_overrides if record else None
             return self._start_fresh_session(
@@ -689,10 +742,11 @@ class TurnSession(TurnComponent):
                     chars_per_token=estimator.chars_per_token(record.model, record),
                     window_source=window_resolution.source,
                 )
-                write_pending_marker(chat_dir, artifact)
             except ManualFoldError as exc:
                 return ChatResult(reply="Manual fold failed closed.", notice=str(exc))
 
+            # Archive, clear, and persist manual_folded BEFORE writing pending.json
+            # so a crash can never leave both pending.json and a live active record.
             try:
                 self.runtime._plugins.before_session_archive(
                     chat_id,
@@ -704,33 +758,51 @@ class TurnSession(TurnComponent):
                     SessionClearContext(chat_id=chat_id, old_record=record),
                 )
                 self.runtime.clear_active_session(chat_id)
+                prior_manual_folded = record.manual_folded
+                prior_updated_at = record.updated_at
                 record.manual_folded = True
                 record.updated_at = time.time()
-                self.runtime.append_record(record)
-                if self.runtime.lifecycle_log is not None:
-                    self.runtime.lifecycle_log.write(
-                        "manual_fold",
-                        chat_id=chat_id,
-                        session_id=record.session_id,
-                        model=record.model,
-                        detail={
-                            "fold_id": artifact.fold_id,
-                            "session_number": record.session_number,
-                            "manifest_sha256": artifact.manifest_sha256,
-                            "restoration_sha256": artifact.restoration_sha256,
-                            "degradation": artifact.manifest["degradation"],
-                            "next_safe_action": artifact.manifest["next_safe_action"],
-                            "substrate_compact_invoked": False,
-                        },
-                    )
-            except Exception as exc:  # noqa: BLE001 — fail closed and disarm the pending injection
                 try:
-                    cancel_pending_restoration(chat_dir)
-                except (ManualFoldError, OSError):
-                    pass
+                    self.runtime.append_record(record)
+                except Exception:
+                    record.manual_folded = prior_manual_folded
+                    record.updated_at = prior_updated_at
+                    raise
+            except Exception as exc:  # noqa: BLE001 — pending.json was never armed
                 return ChatResult(
                     reply="Manual fold failed while archiving the active session.",
-                    notice=f"Pending restoration was disarmed where possible: {exc}",
+                    notice=f"Pending restoration was not armed: {exc}",
+                )
+
+            try:
+                write_pending_marker(chat_dir, artifact)
+            except Exception as exc:  # noqa: BLE001 — session is already archived/folded
+                return ChatResult(
+                    reply="Session was folded and archived, but pending restoration could not be armed.",
+                    notice=(
+                        f"Artifact written at {artifact.manifest_path}, "
+                        f"but pending.json failed: {exc}"
+                    ),
+                    session_id=record.session_id,
+                    session_number=record.session_number,
+                    turn_number=record.turn_number,
+                )
+
+            if self.runtime.lifecycle_log is not None:
+                self.runtime.lifecycle_log.write(
+                    "manual_fold",
+                    chat_id=chat_id,
+                    session_id=record.session_id,
+                    model=record.model,
+                    detail={
+                        "fold_id": artifact.fold_id,
+                        "session_number": record.session_number,
+                        "manifest_sha256": artifact.manifest_sha256,
+                        "restoration_sha256": artifact.restoration_sha256,
+                        "degradation": artifact.manifest["degradation"],
+                        "next_safe_action": artifact.manifest["next_safe_action"],
+                        "substrate_compact_invoked": False,
+                    },
                 )
 
             degradation = artifact.manifest["degradation"]
@@ -758,6 +830,11 @@ class TurnSession(TurnComponent):
         self, chat_id: str, session_number: int, *, queue_on_busy: bool = True
     ) -> ChatResult:
         """Resume an archived session as the active one."""
+        if self.runtime._restart_draining.is_set():
+            return ChatResult(
+                reply="The service is draining for a restart; please retry in a moment.",
+                notice="Restart in progress; session was not resumed.",
+            )
         queue = (
             {
                 "op": "resume",
@@ -770,6 +847,8 @@ class TurnSession(TurnComponent):
         if (busy := self._session_op_busy(chat_id, queue=queue)) is not None:
             return busy
         with self._hold_session_op(chat_id):
+            if (refusal := self._pending_fold_refusal(chat_id)) is not None:
+                return refusal
             return self._resume_session(chat_id, session_number)
 
     def _resume_session(self, chat_id: str, session_number: int) -> ChatResult:
@@ -782,6 +861,13 @@ class TurnSession(TurnComponent):
         if active and active.session_number == session_number:
             return ChatResult(reply=f"Session {session_number} is already active.")
 
+        archive_path = self.runtime.archive_dir(chat_id, session_number)
+        if not archive_path.exists():
+            return ChatResult(
+                reply=f"Archive directory for session {session_number} is missing; cannot resume.",
+                notice="The active session was left unchanged.",
+            )
+
         # Archive the current active session before replacing it.
         if active:
             self.runtime._plugins.before_session_archive(
@@ -791,12 +877,10 @@ class TurnSession(TurnComponent):
             self.runtime.archive_active_session(chat_id, active)
 
         # Copy the source session into the active directory.
-        self.runtime.copy_session_dir(
-            self.runtime.archive_dir(chat_id, session_number), self.runtime.chat_dir(chat_id)
-        )
+        self.runtime.copy_session_dir(archive_path, self.runtime.chat_dir(chat_id))
 
         source_mcp_names = (
-            source.enabled_mcp_servers
+            list(source.enabled_mcp_servers)
             if source.enabled_mcp_servers is not None
             else self.runtime._mcp_skills._default_mcp_names()
         )
@@ -811,7 +895,10 @@ class TurnSession(TurnComponent):
         memory_flags: dict[str, bool] = {}
         use_model = source.model
 
-        if self.runtime.config.engine.acp_resume_enabled:
+        # A record rejected by consistency rules (e.g. timeout-flagged or no
+        # session_id) must not be resumed or revived by session_alive.
+        can_resume = self._can_resume_record(chat_id, source, expected_skills=source_skill_names)
+        if self.runtime.config.engine.acp_resume_enabled and can_resume:
             self.runtime._restore_plugin_states(chat_id)
             try:
                 logger.debug("Attempting ACP session resume for %s", source.session_id)
@@ -832,13 +919,7 @@ class TurnSession(TurnComponent):
             self.runtime._call_unlocked(self.runtime.engine.drain_session_replay, resumed_id)
 
         if not resumed_id:
-            # Fall back to the legacy probe/rehydrate path — but a record
-            # rejected by the consistency rules (timeout-flagged, no
-            # session_id) must not be revived by the probe. The source is
-            # judged by its own skill baseline: its skills are the set the
-            # session actually ran with.
-            can_probe = self._can_resume_record(chat_id, source, expected_skills=source_skill_names)
-            if can_probe:
+            if can_resume:
                 try:
                     alive = self.runtime._call_unlocked(
                         self.runtime.engine.session_alive, source.session_id
@@ -854,6 +935,7 @@ class TurnSession(TurnComponent):
                 source.cwd = str(self.runtime.chat_dir(chat_id))
                 source.enabled_mcp_servers = source_mcp_names
                 source.enabled_skills = sorted(source_skill_names)
+                source.last_stop_reason = "completed"
                 self.runtime.skills.sync_to_chat(
                     chat_id, self.runtime.chat_dir(chat_id), source_skill_names
                 )
@@ -877,14 +959,24 @@ class TurnSession(TurnComponent):
                     return start_ctx
                 use_model = start_ctx.model or source.model
                 user_message = start_ctx.user_message
+                effective_mcp_servers = (
+                    start_ctx.mcp_servers
+                    if start_ctx.mcp_servers is not None
+                    else self.runtime.mcp.enabled_servers(chat_id, source_mcp_names)
+                )
+                effective_skill_names = (
+                    set(start_ctx.skill_names)
+                    if start_ctx.skill_names is not None
+                    else source_skill_names
+                )
 
                 self.runtime._restore_plugin_states(chat_id)
                 pctx = self.runtime.context_builder.build_first(
                     chat_id,
                     user_message,
-                    active,
+                    source,
                     model=use_model,
-                    skill_names=start_ctx.skill_names,
+                    skill_names=effective_skill_names,
                     mcp_names=None,
                     rehydrated=True,
                     rehydration_reason=RehydrationReason.STALE,
@@ -901,9 +993,8 @@ class TurnSession(TurnComponent):
                     chat_id,
                     prompt,
                     use_model,
-                    mcp_servers=start_ctx.mcp_servers
-                    or self.runtime.mcp.enabled_servers(chat_id, source_mcp_names),
-                    skill_names=start_ctx.skill_names or source_skill_names,
+                    mcp_servers=effective_mcp_servers,
+                    skill_names=effective_skill_names,
                 )
                 reply = result.reply
                 source.session_id = session_id
@@ -911,9 +1002,15 @@ class TurnSession(TurnComponent):
                 source.cwd = str(self.runtime.chat_dir(chat_id))
                 source.chat_memory_exceeded = memory_flags.get("chat_memory_exceeded", False)
                 source.persona_memory_exceeded = memory_flags.get("persona_memory_exceeded", False)
-                source.enabled_mcp_servers = source_mcp_names
-                source.enabled_skills = sorted(source_skill_names)
+                source.enabled_mcp_servers = (
+                    sorted(s["name"] for s in start_ctx.mcp_servers)
+                    if start_ctx.mcp_servers is not None
+                    else source_mcp_names
+                )
+                source.enabled_skills = sorted(effective_skill_names)
                 source.model = result.model or use_model
+                source.applied_effort = result.applied_effort
+                source.last_stop_reason = result.stop_reason or "completed"
         else:
             # ACP resume succeeded; send a follow-up on the resumed session.
             user_message = "Continue the conversation as your true self."
@@ -933,12 +1030,17 @@ class TurnSession(TurnComponent):
                 return start_ctx
             use_model = start_ctx.model or source.model
             user_message = start_ctx.user_message
+            effective_skill_names = (
+                set(start_ctx.skill_names)
+                if start_ctx.skill_names is not None
+                else source_skill_names
+            )
 
             pctx = self.runtime.context_builder.build_follow_up(
                 chat_id,
                 user_message,
                 source,
-                skill_names=source_skill_names,
+                skill_names=effective_skill_names,
                 rehydrated=True,
                 rehydration_reason=RehydrationReason.RESUMED,
             )
@@ -954,6 +1056,7 @@ class TurnSession(TurnComponent):
                 cwd=self.runtime.chat_dir(chat_id),
                 model=use_model,
                 mcp_servers=None,
+                timeout=self.runtime.config.engine.timeout,
                 soft_timeout=self.runtime.config.engine.soft_timeout,
                 chat_id=chat_id,
             )
@@ -968,11 +1071,17 @@ class TurnSession(TurnComponent):
             source.cwd = str(self.runtime.chat_dir(chat_id))
             source.chat_memory_exceeded = memory_flags.get("chat_memory_exceeded", False)
             source.persona_memory_exceeded = memory_flags.get("persona_memory_exceeded", False)
-            source.enabled_mcp_servers = source_mcp_names
-            source.enabled_skills = sorted(source_skill_names)
-            source.model = use_model
+            source.enabled_mcp_servers = (
+                sorted(s["name"] for s in start_ctx.mcp_servers)
+                if start_ctx.mcp_servers is not None
+                else source_mcp_names
+            )
+            source.enabled_skills = sorted(effective_skill_names)
+            source.model = result.model or use_model
+            source.applied_effort = result.applied_effort
+            source.last_stop_reason = result.stop_reason or "completed"
             self.runtime.skills.sync_to_chat(
-                chat_id, self.runtime.chat_dir(chat_id), source_skill_names
+                chat_id, self.runtime.chat_dir(chat_id), effective_skill_names
             )
 
         return self._finalize_session_activation(
@@ -988,6 +1097,11 @@ class TurnSession(TurnComponent):
         self, chat_id: str, session_number: int, *, queue_on_busy: bool = True
     ) -> ChatResult:
         """Branch from an archived session, creating a new active session."""
+        if self.runtime._restart_draining.is_set():
+            return ChatResult(
+                reply="The service is draining for a restart; please retry in a moment.",
+                notice="Restart in progress; session was not branched.",
+            )
         queue = (
             {
                 "op": "branch",
@@ -1000,6 +1114,8 @@ class TurnSession(TurnComponent):
         if (busy := self._session_op_busy(chat_id, queue=queue)) is not None:
             return busy
         with self._hold_session_op(chat_id):
+            if (refusal := self._pending_fold_refusal(chat_id)) is not None:
+                return refusal
             return self._branch_session(chat_id, session_number)
 
     def _branch_session(self, chat_id: str, session_number: int) -> ChatResult:
@@ -1008,18 +1124,12 @@ class TurnSession(TurnComponent):
         if source is None:
             return ChatResult(reply=f"Session {session_number} not found for this chat.")
 
-        active = self.runtime.active_record(chat_id)
-        if active:
-            self.runtime._plugins.before_session_archive(
-                chat_id,
-                SessionArchiveContext(chat_id=chat_id, old_record=active),
+        archive_path = self.runtime.archive_dir(chat_id, session_number)
+        if not archive_path.exists():
+            return ChatResult(
+                reply=f"Archive directory for session {session_number} is missing; cannot branch.",
+                notice="The active session was left unchanged.",
             )
-            self.runtime.archive_active_session(chat_id, active)
-
-        # Copy the source session into the active directory.
-        self.runtime.copy_session_dir(
-            self.runtime.archive_dir(chat_id, session_number), self.runtime.chat_dir(chat_id)
-        )
 
         user_message = "Continue the conversation as your true self."
         new_number = self.runtime.next_session_number(chat_id)
@@ -1033,7 +1143,7 @@ class TurnSession(TurnComponent):
                 session_number=new_number,
                 skill_names=set(source.enabled_skills)
                 if source.enabled_skills is not None
-                else self.runtime._mcp_skills._active_skill_names(chat_id),
+                else set(self.runtime._mcp_skills._active_skill_names(chat_id)),
                 mcp_servers=self.runtime.mcp.enabled_servers(
                     chat_id,
                     source.enabled_mcp_servers
@@ -1048,96 +1158,63 @@ class TurnSession(TurnComponent):
         user_message = start_ctx.user_message
 
         source_mcp_names = (
-            [s["name"] for s in start_ctx.mcp_servers]
+            sorted(s["name"] for s in start_ctx.mcp_servers)
             if start_ctx.mcp_servers is not None
-            else source.enabled_mcp_servers
+            else list(source.enabled_mcp_servers)
             if source.enabled_mcp_servers is not None
             else self.runtime._mcp_skills._default_mcp_names()
         )
         source_skill_names = (
-            start_ctx.skill_names
+            set(start_ctx.skill_names)
             if start_ctx.skill_names is not None
             else set(source.enabled_skills)
             if source.enabled_skills is not None
-            else self.runtime._mcp_skills._active_skill_names(chat_id)
+            else set(self.runtime._mcp_skills._active_skill_names(chat_id))
+        )
+        effective_mcp_servers = (
+            start_ctx.mcp_servers
+            if start_ctx.mcp_servers is not None
+            else self.runtime.mcp.enabled_servers(chat_id, source_mcp_names)
         )
 
-        resumed_id: str | None = None
-        if self.runtime.config.engine.acp_resume_enabled and self._can_resume_record(
-            chat_id, source, expected_skills=source_skill_names
-        ):
-            try:
-                logger.debug("Attempting ACP session resume for branch of %s", source.session_id)
-                resumed_id = self.runtime._call_unlocked(
-                    self.runtime.engine.resume_session,
-                    source.session_id,
-                    cwd=self.runtime.chat_dir(chat_id),
-                    model=use_model,
-                    mcp_servers=start_ctx.mcp_servers
-                    or self.runtime.mcp.enabled_servers(chat_id, source_mcp_names),
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Failed to resume ACP session for branch %s: %s", chat_id, exc)
+        active = self.runtime.active_record(chat_id)
+        if active:
+            self.runtime._plugins.before_session_archive(
+                chat_id,
+                SessionArchiveContext(chat_id=chat_id, old_record=active),
+            )
+            self.runtime.archive_active_session(chat_id, active)
 
-        if resumed_id:
-            # Same replay-discard as the switch path above — rehydrate is the
-            # only site that reconciles buffered replay.
-            self.runtime._call_unlocked(self.runtime.engine.drain_session_replay, resumed_id)
+        # Copy the source session into the active directory.
+        self.runtime.copy_session_dir(archive_path, self.runtime.chat_dir(chat_id))
 
-        if resumed_id:
-            pctx = self.runtime.context_builder.build_follow_up(
-                chat_id,
-                user_message,
-                source,
-                skill_names=source_skill_names,
-                rehydrated=True,
-                rehydration_reason=RehydrationReason.RESUMED,
-            )
-            prompt = pctx.prompt
-            notice = pctx.notice
-            memory_flags = pctx.memory_flags
-            use_model = pctx.model or use_model
-            request = TurnRequest(
-                prompt=prompt,
-                cwd=self.runtime.chat_dir(chat_id),
-                model=use_model,
-                mcp_servers=None,
-                soft_timeout=self.runtime.config.engine.soft_timeout,
-                chat_id=chat_id,
-            )
-            result = self.runtime.call_engine_unlocked(
-                self.runtime.engine.prompt,
-                request,
-                session_id=resumed_id,
-            )
-            session_id = resumed_id
-            reply = result.reply
-        else:
-            pctx = self.runtime.context_builder.build_first(
-                chat_id,
-                user_message,
-                active,
-                model=use_model,
-                skill_names=start_ctx.skill_names,
-                mcp_names=None,
-                rehydrated=True,
-                rehydration_reason=RehydrationReason.STALE,
-            )
-            prompt = pctx.prompt
-            notice = pctx.notice
-            memory_flags = pctx.memory_flags
-            use_model = pctx.model or use_model
-            result, session_id = self.runtime._call_unlocked(
-                self.runtime._prompts._start_new_session,
-                chat_id,
-                prompt,
-                use_model,
-                mcp_servers=start_ctx.mcp_servers
-                or self.runtime.mcp.enabled_servers(chat_id, source_mcp_names),
-                skill_names=start_ctx.skill_names or source_skill_names,
-            )
-            reply = result.reply
-            use_model = result.model or use_model
+        # Never resume source.session_id in place on the server: doing so mutates
+        # the parent session's ACP history and breaks branch isolation. Always
+        # start a fresh ACP session seeded with the branched source context.
+        pctx = self.runtime.context_builder.build_first(
+            chat_id,
+            user_message,
+            source,
+            model=use_model,
+            skill_names=source_skill_names,
+            mcp_names=None,
+            rehydrated=True,
+            rehydration_reason=RehydrationReason.STALE,
+        )
+        prompt = pctx.prompt
+        notice = pctx.notice
+        memory_flags = pctx.memory_flags
+        use_model = pctx.model or use_model
+        result, session_id = self.runtime._call_unlocked(
+            self.runtime._prompts._start_new_session,
+            chat_id,
+            prompt,
+            use_model,
+            mcp_servers=effective_mcp_servers,
+            skill_names=source_skill_names,
+        )
+        reply = result.reply
+        use_model = result.model or use_model
 
         new_record = self.runtime._prompts._create_record(
             chat_id,
@@ -1150,9 +1227,10 @@ class TurnSession(TurnComponent):
             label=f"branch of {session_number}",
         )
         new_record.applied_effort = result.applied_effort
-        new_record.enabled_mcp_servers = source_mcp_names
+        new_record.enabled_mcp_servers = list(source_mcp_names)
         new_record.disabled_mcp_servers = list(source.disabled_mcp_servers or [])
         new_record.enabled_skills = sorted(source_skill_names)
+        new_record.disabled_skills = list(source.disabled_skills or [])
         new_record.plugin_overrides = dict(source.plugin_overrides or {})
         self.runtime.chat_state(chat_id).sessions[new_record.session_number] = new_record
         return self._finalize_session_activation(

@@ -19,34 +19,47 @@ class PromptWatchdog:
         # state namespace directly (its ``_x`` attrs stand in for the fields).
         self._state = getattr(client, "_state", None) or client
         self._running = False
+        self._ctrl_lock = threading.Lock()
+        self._stop_event: threading.Event | None = None
         self._thread: threading.Thread | None = None
         self._last_silence_warn = 0.0
 
     def start(self) -> None:
         """Start the watchdog thread if it is not already running."""
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._running = True
-        self._thread = threading.Thread(
-            target=self._watchdog,
-            daemon=True,
-            name="acp-watchdog",
-        )
-        self._thread.start()
+        with self._ctrl_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._running = True
+            stop_event = threading.Event()
+            self._stop_event = stop_event
+            self._thread = threading.Thread(
+                target=self._watchdog,
+                args=(stop_event,),
+                daemon=True,
+                name="acp-watchdog",
+            )
+            self._thread.start()
 
     def stop(self) -> None:
         """Signal the watchdog thread to stop and wait briefly."""
-        self._running = False
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=1.0)
-        self._thread = None
+        with self._ctrl_lock:
+            self._running = False
+            stop_event = self._stop_event
+            self._stop_event = None
+            thread = self._thread
+            self._thread = None
+        if stop_event is not None:
+            stop_event.set()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.0)
 
-    def _watchdog(self) -> None:
+    def _watchdog(self, stop_event: threading.Event) -> None:
         """Watchdog loop."""
-        while True:
-            if not self._running:
+        while self._running and not stop_event.is_set():
+            if stop_event.wait(self._client._watchdog_interval):
                 break
-            time.sleep(self._client._watchdog_interval)
+            if not self._running or stop_event.is_set():
+                break
             try:
                 self.check()
             except Exception:
@@ -67,6 +80,7 @@ class PromptWatchdog:
             last_stdout = getattr(client, "_last_stdout_at", 0.0)
             call_deadline = self._state._last_control_call_deadline
             has_prompt = bool(self._state._active_prompts)
+            first_active_session = next(iter(self._state._active_prompts), None)
             has_pending = bool(self._state._pending)
             proc = self._state._proc
             proc_dead = proc is not None and proc.returncode is not None
@@ -130,7 +144,7 @@ class PromptWatchdog:
             silence = now - last_stdout
             if silence >= silence_after and now - self._last_silence_warn >= silence_after:
                 self._last_silence_warn = now
-                session_id = next(iter(self._state._active_prompts), None)
+                session_id = first_active_session
                 logger.warning(
                     "ACP prompt for session %s has produced no stdout for %.0fs "
                     "(child alive; not auto-killing)",
@@ -262,10 +276,28 @@ class PromptWatchdog:
             record_restart = getattr(client, "_record_restart_attempt", None)
             if record_restart is not None:
                 record_restart()
+                if observed_gen is not None:
+                    self._state._watchdog_recorded_gen = observed_gen
 
         client._unblock_inflight("ACP transport watchdog detected a stall")
 
         with self._state._lock:
+            transport = getattr(client, "_transport", None)
+            current_gen = getattr(
+                transport if transport is not None else client, "generation", None
+            )
+            if (observed_gen is not None and current_gen != observed_gen) or (
+                observed_proc is not None and self._state._proc is not observed_proc
+            ):
+                logger.warning(
+                    "Watchdog skipped killing replacement transport "
+                    "(observed gen %s pid %s -> current gen %s pid %s)",
+                    observed_gen,
+                    getattr(observed_proc, "pid", None),
+                    current_gen,
+                    getattr(self._state._proc, "pid", None),
+                )
+                return
             # Kill the process and stop the loop.
             self._state._transport_healthy = False
             self._state._initialized = False

@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from diploid_agent._compat import subprocess_hidden_kwargs
+from diploid_agent._compat import atomic_replace, fcntl, subprocess_hidden_kwargs
 
 SEEN_KEY = "_seen"
 DAY_SECONDS = 86400.0
@@ -61,35 +61,50 @@ def count_appends(args: argparse.Namespace) -> int:
         print(f"count-appends: {target} unreadable", file=sys.stderr)
         return 1
 
-    state = _load_state(state_path)
-    days = state.setdefault("days", {})
-    seen = state.setdefault(SEEN_KEY, {})
-    seen_key = f"{target.name}@{bucket}"
-    last = seen.get(seen_key)
-    appended = 0 if last is None else max(0, line_count - int(last))
-    # A smaller file means a fold/compaction happened. The budget bounds
-    # growth pressure — a folded page already paid its debt, so discharge
-    # the day's count and let the pen keep moving instead of nagging
-    # "over budget" for the rest of the day.
-    folded = last is not None and line_count < int(last)
-    seen[seen_key] = line_count
-
-    today = _local_day(now)
-    day = days.setdefault(today, {})
-    if folded:
-        day[bucket] = 0
-    else:
-        day[bucket] = int(day.get(bucket, 0)) + appended
-
-    # Keep the ledger small: yesterday's counts are already history.
-    stale = [d for d in days if (now - time.mktime(time.strptime(d, "%Y-%m-%d"))) > 7 * DAY_SECONDS]
-    for d in stale:
-        del days[d]
-
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+    lock_path = state_path.with_suffix(state_path.suffix + ".lock")
+    with open(lock_path, "a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            state = _load_state(state_path)
+            days = state.setdefault("days", {})
+            seen = state.setdefault(SEEN_KEY, {})
+            seen_key = f"{target.name}@{bucket}"
+            last = seen.get(seen_key)
+            appended = 0 if last is None else max(0, line_count - int(last))
+            # A smaller file means a fold/compaction happened. The budget bounds
+            # growth pressure — a folded page already paid its debt, so discharge
+            # the day's count and let the pen keep moving instead of nagging
+            # "over budget" for the rest of the day.
+            folded = last is not None and line_count < int(last)
+            seen[seen_key] = line_count
 
-    total = int(day.get(bucket, 0))
+            today = _local_day(now)
+            day = days.setdefault(today, {})
+            if folded:
+                day[bucket] = 0
+            else:
+                day[bucket] = int(day.get(bucket, 0)) + appended
+
+            # Keep the ledger small: yesterday's counts are already history.
+            stale: list[str] = []
+            for d in list(days):
+                try:
+                    day_ts = time.mktime(time.strptime(d, "%Y-%m-%d"))
+                except (ValueError, TypeError, OverflowError):
+                    stale.append(d)
+                    continue
+                if (now - day_ts) > 7 * DAY_SECONDS:
+                    stale.append(d)
+            for d in stale:
+                del days[d]
+
+            tmp = state_path.with_suffix(state_path.suffix + ".new")
+            tmp.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+            atomic_replace(tmp, state_path)
+            total = int(day.get(bucket, 0))
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
     status = f"{bucket}: +{appended} appended, {total}/{args.budget} today"
     if folded:
         status += " — fold detected; budget reset"
@@ -153,10 +168,14 @@ def guarded_digest(args: argparse.Namespace) -> int:
 
 def _ping(host: str, timeout: int) -> bool | None:
     """Reachability probe. Returns True/False, or None if ping never ran."""
-    wait_flag = "-t" if sys.platform == "darwin" else "-W"
+    if sys.platform == "win32":
+        cmd = ["ping", "-n", "1", "-w", str(max(100, int(timeout * 1000))), host]
+    else:
+        wait_flag = "-t" if sys.platform == "darwin" else "-W"
+        cmd = ["ping", "-c", "1", wait_flag, str(timeout), host]
     try:
         out = subprocess.run(
-            ["ping", "-c", "1", wait_flag, str(timeout), host],
+            cmd,
             capture_output=True,
             timeout=timeout + 3,
             check=False,
@@ -527,7 +546,7 @@ def quarantine_lint(args: argparse.Namespace) -> int:
 
     findings = []
     if rows:
-        oldest = min(r.get("quarantined_at", 0.0) for r in rows)
+        oldest = min((r.get("quarantined_at") or 0.0) for r in rows)
         findings.append(
             f"{len(rows)} dead-lettered wake event(s), oldest quarantined_at {oldest:.0f} — "
             f"inspect {target.name}, fix or drop, re-enqueue"

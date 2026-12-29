@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
-from diploid_agent._compat import atomic_replace, fcntl
+from diploid_agent._compat import atomic_replace, fcntl, fsync_dir
 from diploid_agent.models import WakeEvent
 from diploid_agent.sanitize import sanitize_json_value
 
@@ -22,6 +22,13 @@ logger = logging.getLogger(__name__)
 # self-wakes and cron turn deliveries are one accounting pool, so neither
 # can stack armed interrupts on top of the other.
 WAKE_BUDGET_REASON_PREFIXES = ("self_wake", "cron:")
+
+
+class _TxState:
+    __slots__ = ("dirty",)
+
+    def __init__(self, dirty: bool) -> None:
+        self.dirty = dirty
 
 
 class WakeQueue:
@@ -81,22 +88,25 @@ class WakeQueue:
             f.flush()
             os.fsync(f.fileno())
         atomic_replace(tmp, self._path)
-        dir_fd = os.open(self._path.parent, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        fsync_dir(self._path.parent)
 
     @contextmanager
-    def _transaction(self):
-        """Acquire the cross-process lock, re-read the file, yield, then save."""
+    def _transaction(self, *, save: bool = True):
+        """Acquire the cross-process lock, re-read the file, yield, then save.
+
+        When ``save=False`` the backing file is never rewritten. When
+        ``save=True`` the file is rewritten unless the caller sets
+        ``tx.dirty = False`` on the yielded state object.
+        """
         self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+        tx = _TxState(dirty=save)
         with self._lock, open(self._lock_path, "a+", encoding="utf-8") as lock_file:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             try:
                 self._load()
-                yield
-                self._save()
+                yield tx
+                if save and tx.dirty:
+                    self._save()
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
@@ -126,9 +136,10 @@ class WakeQueue:
         if not event.id:
             event.id = self._unique_id()
         event.payload = sanitize_json_value(event.payload)
-        with self._transaction():
+        with self._transaction() as tx:
             existing = self._in_memory.get(event.id)
             if existing is not None:
+                tx.dirty = False
                 return existing, False
             self._in_memory[event.id] = event
             return event, True
@@ -146,11 +157,13 @@ class WakeQueue:
         are by definition not executing, so there is no lease check — a row
         that somehow became ready or leased is left alone here.
         """
-        with self._transaction():
+        with self._transaction() as tx:
             event = self._in_memory.get(event_id)
             if event is None or event.ready or event.leased_until is not None:
+                tx.dirty = False
                 return None
             if reason is not None and event.reason != reason:
+                tx.dirty = False
                 return None
             return self._in_memory.pop(event_id)
 
@@ -178,9 +191,10 @@ class WakeQueue:
         if not event.id:
             event.id = self._unique_id()
         event.payload = sanitize_json_value(event.payload)
-        with self._transaction():
+        with self._transaction() as tx:
             existing = self._in_memory.get(event.id)
             if existing is not None:
+                tx.dirty = False
                 return [], existing, False
             superseded = []
             for row_id, row in list(self._in_memory.items()):
@@ -230,7 +244,7 @@ class WakeQueue:
         absorbing event (caller must not enqueue `event`), or ``None``.
         """
         now = time.time()
-        with self._transaction():
+        with self._transaction() as tx:
             candidates = [
                 e
                 for e in self._in_memory.values()
@@ -241,6 +255,7 @@ class WakeQueue:
                 and e.payload.get(key_field) == key
             ]
             if not candidates:
+                tx.dirty = False
                 return None
             # Newest armed digest wins if two ever coexist (e.g. a parked
             # arrival created a second digest while the first was leased);
@@ -255,17 +270,32 @@ class WakeQueue:
             return target
 
     def get(self, event_id: str) -> WakeEvent | None:
-        with self._transaction():
+        with self._transaction(save=False):
             return self._in_memory.get(event_id)
 
-    def ready(self, event_id: str, now: float | None = None) -> WakeEvent | None:
-        with self._transaction():
+    def ready(
+        self,
+        event_id: str,
+        now: float | None = None,
+        payload_updates: dict | None = None,
+    ) -> WakeEvent | None:
+        with self._transaction() as tx:
             event = self._in_memory.get(event_id)
-            if event is None or event.ready:
-                return event
-            event.ready = True
-            event.scheduled_at = now if now is not None else time.time()
-            event.leased_until = None
+            if event is None:
+                tx.dirty = False
+                return None
+            changed = False
+            if payload_updates:
+                updated_payload = dict(event.payload) if event.payload is not None else {}
+                updated_payload.update(payload_updates)
+                event.payload = sanitize_json_value(updated_payload)
+                changed = True
+            if not event.ready:
+                event.ready = True
+                event.scheduled_at = now if now is not None else time.time()
+                event.leased_until = None
+                changed = True
+            tx.dirty = changed
             return event
 
     def pending(
@@ -273,7 +303,7 @@ class WakeQueue:
         chat_id: str | None = None,
         now: float | None = None,
     ) -> list[WakeEvent]:
-        with self._transaction():
+        with self._transaction(save=False):
             events = list(self._in_memory.values())
         if chat_id is not None:
             events = [e for e in events if e.chat_id == chat_id]
@@ -288,7 +318,7 @@ class WakeQueue:
     ) -> list[WakeEvent]:
         if now is None:
             now = time.time()
-        with self._transaction():
+        with self._transaction() as tx:
             due = [
                 e
                 for e in self._in_memory.values()
@@ -299,6 +329,7 @@ class WakeQueue:
             due = sorted(due, key=lambda e: (-e.priority, e.scheduled_at, e.created_at))
             for event in due:
                 event.leased_until = now + lease_seconds
+            tx.dirty = bool(due)
             return due
 
     def fire_now(self, event_id: str, now: float | None = None) -> WakeEvent | None:
@@ -312,11 +343,13 @@ class WakeQueue:
         """
         if now is None:
             now = time.time()
-        with self._transaction():
+        with self._transaction() as tx:
             event = self._in_memory.get(event_id)
             if event is None or not event.ready:
+                tx.dirty = False
                 return None
             if event.leased_until is not None and event.leased_until > now:
+                tx.dirty = False
                 return event
             event.scheduled_at = now
             return event
@@ -340,7 +373,7 @@ class WakeQueue:
         """
         if now is None:
             now = time.time()
-        with self._transaction():
+        with self._transaction() as tx:
             fired = []
             for e in self._in_memory.values():
                 if (
@@ -352,11 +385,13 @@ class WakeQueue:
                 ):
                     e.scheduled_at = now
                     fired.append(e)
+            tx.dirty = bool(fired)
             return fired
 
     def complete(self, event_id: str) -> WakeEvent | None:
-        with self._transaction():
+        with self._transaction() as tx:
             event = self._in_memory.pop(event_id, None)
+            tx.dirty = event is not None
             return event
 
     def fail(
@@ -378,9 +413,10 @@ class WakeQueue:
         """
         if now is None:
             now = time.time()
-        with self._transaction():
+        with self._transaction() as tx:
             event = self._in_memory.get(event_id)
             if event is None:
+                tx.dirty = False
                 return None
             event.attempts += 1
             if max_retries is not None and event.attempts > max_retries:
@@ -416,9 +452,10 @@ class WakeQueue:
         """
         if now is None:
             now = time.time()
-        with self._transaction():
+        with self._transaction() as tx:
             event = self._in_memory.get(event_id)
             if event is None:
+                tx.dirty = False
                 return None
             event.scheduled_at = now + retry_after
             event.leased_until = None
@@ -439,11 +476,7 @@ class WakeQueue:
             f.write(json.dumps(row, default=str) + "\n")
             f.flush()
             os.fsync(f.fileno())
-        dir_fd = os.open(self._quarantine_path.parent, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        fsync_dir(self._quarantine_path.parent)
 
     def quarantined(self) -> list[dict]:
         """Read the dead-letter file. Returns [] when nothing quarantined."""
@@ -471,7 +504,7 @@ class WakeQueue:
             return list(self._in_memory.values())
 
     def pending_count(self) -> int:
-        with self._transaction():
+        with self._transaction(save=False):
             return sum(
                 1
                 for e in self._in_memory.values()
@@ -481,7 +514,7 @@ class WakeQueue:
     def due_count(self, now: float | None = None) -> int:
         if now is None:
             now = time.time()
-        with self._transaction():
+        with self._transaction(save=False):
             return sum(
                 1
                 for e in self._in_memory.values()
@@ -504,7 +537,7 @@ class WakeQueue:
         """
         if now is None:
             now = time.time()
-        with self._transaction():
+        with self._transaction() as tx:
             event = self._in_memory.get(event_id)
             if (
                 event is None
@@ -512,6 +545,7 @@ class WakeQueue:
                 or (chat_id is not None and event.chat_id != chat_id)
                 or (event.leased_until is not None and event.leased_until > now)
             ):
+                tx.dirty = False
                 return None
             return self._in_memory.pop(event_id)
 
@@ -528,7 +562,7 @@ class WakeQueue:
         """
         if now is None:
             now = time.time()
-        with self._transaction():
+        with self._transaction() as tx:
             to_remove = [
                 event_id
                 for event_id, event in self._in_memory.items()
@@ -539,6 +573,7 @@ class WakeQueue:
             ]
             for event_id in to_remove:
                 self._in_memory.pop(event_id)
+            tx.dirty = bool(to_remove)
             return len(to_remove)
 
     def cancel_older_than(
@@ -554,7 +589,7 @@ class WakeQueue:
         """
         if now is None:
             now = time.time()
-        with self._transaction():
+        with self._transaction() as tx:
             to_remove = [
                 event_id
                 for event_id, event in self._in_memory.items()
@@ -565,4 +600,5 @@ class WakeQueue:
             ]
             for event_id in to_remove:
                 self._in_memory.pop(event_id)
+            tx.dirty = bool(to_remove)
             return len(to_remove)

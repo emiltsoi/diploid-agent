@@ -1223,3 +1223,214 @@ def test_superseded_linkage_backfills_missing_obsolete_journal_on_boot(tmp_path:
     assert obsolete["outcome"] == "obsolete"
     assert obsolete["evidence"]["superseded_by"] == second_id
     assert obsolete["evidence"]["recovered_from_replacement_row"] is True
+
+
+# --- Wave 3B: injection safety, fail-closed launchd, watchdog gen, peer drain, cooldown ---
+
+
+def test_unsafe_unit_names_rejected_by_backends_and_gate(tmp_path: Path) -> None:
+    import pytest
+
+    unsafe = [
+        "foo; id",
+        "foo$(whoami)",
+        "foo'bar",
+        "foo`id`",
+        "foo bar",
+        "foo|bar",
+        "foo&bar",
+        "../evil.service",
+        "foo\nbar",
+        "foo\rbar",
+        "",
+    ]
+    for bad in unsafe:
+        assert restart_mod._is_safe_unit_name(bad) is False, f"should reject {bad!r}"
+        for backend in (
+            restart_mod._SystemdBackend(),
+            restart_mod._LaunchdBackend(),
+            restart_mod._WindowsBackend(),
+        ):
+            assert backend.exists(bad) is False
+            ok, evidence = backend.active(bad)
+            assert ok is False and "error" in evidence
+            with pytest.raises(ValueError, match="invalid service/unit name"):
+                backend.schedule(bad, 5.0)
+
+    restart = _make_restart(_make_config(tmp_path), _Incidents(), [])
+    scheduled, refusal = restart.schedule_draining_restart(
+        "test-pilot.service; id", chat_id="chat-1", reason="evil", door="operator"
+    )
+    assert scheduled is False
+    assert refusal is not None and "invalid service name" in refusal
+    assert not restart._state.restart_draining.is_set()
+
+
+def test_launchd_exists_fails_closed_on_unexpected_nonzero(monkeypatch) -> None:
+    backend = restart_mod._LaunchdBackend()
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **k: _FakeProc(1, stderr="Unrecognized target specifier"),
+    )
+    assert backend.exists("local.devin.agent.test-pilot") is False
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **k: _FakeProc(64, stderr="usage: launchctl print"),
+    )
+    assert backend.exists("local.devin.agent.test-pilot") is False
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _FakeProc(0))
+    assert backend.exists("local.devin.agent.test-pilot") is True
+
+
+def test_launchd_schedule_formats_delay_and_quotes_target(monkeypatch) -> None:
+    captured: dict[str, list[str]] = {}
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        return _FakeProc(0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    restart_mod._LaunchdBackend().schedule("local.devin.agent.test-pilot", -3.0)
+    assert "sleep 0.000;" in captured["argv"][2]
+    assert "launchctl kickstart -k gui/" in captured["argv"][2]
+
+
+def test_windows_schedule_sanitizes_delay_and_rejects_injection(monkeypatch) -> None:
+    import pytest
+
+    captured: dict[str, list[str]] = {}
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        return _FakeProc(0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    restart_mod._WindowsBackend().schedule("test-pilot", 0.2)
+    assert "Start-Sleep -Seconds 1;" in captured["argv"][-1]
+    with pytest.raises(ValueError, match="invalid service/unit name"):
+        restart_mod._WindowsBackend().schedule("svc'; Remove-Item -Recurse / #", 5.0)
+
+
+def test_stale_watchdog_does_not_abort_newer_restart(tmp_path: Path) -> None:
+    incidents = _Incidents()
+    notices: list[tuple[str, str]] = []
+    restart, queue, journal, _inc = _continuation_restart(tmp_path)
+    restart._incidents = incidents
+    restart._notify_fn = lambda cid, text: notices.append((cid, text))
+    restart._arm_restart_watchdog = RuntimeRestart._arm_restart_watchdog.__get__(restart)  # type: ignore[method-assign]
+    restart._state.started = True
+
+    # Restart #1 arms a fast watchdog tied to generation 1.
+    scheduled1, _ = restart.schedule_draining_restart(
+        "test-pilot.service",
+        chat_id="chat-1",
+        reason="first",
+        door="operator",
+        continuation={"intent": {"probes": ["health_endpoint"]}},
+    )
+    assert scheduled1 is True
+    gen1 = restart._state.pending_restart["generation"]
+
+    # Restart #2 supersedes restart #1 with generation 2.
+    scheduled2, _ = restart.schedule_draining_restart(
+        "test-pilot.service",
+        chat_id="chat-1",
+        reason="second",
+        door="operator",
+        continuation={"intent": {"probes": ["service_active"]}},
+    )
+    assert scheduled2 is True
+    wake2 = restart._state.pending_restart["continuation_wake_id"]
+    gen2 = restart._state.pending_restart["generation"]
+    assert gen2 > gen1
+
+    # Now fire stale watchdog from generation 1.
+    restart._arm_restart_watchdog(
+        "test-pilot.service", due_in=0.02, chat_id="chat-1", margin=0.02, generation=gen1
+    )
+    time.sleep(0.15)
+
+    # Restart #2 must remain completely intact!
+    assert restart._state.restart_draining.is_set()
+    assert restart._state.pending_restart is not None
+    assert restart._state.pending_restart["generation"] == gen2
+    assert queue.get(wake2) is not None
+    assert journal.terminal_outcome(wake2) is None
+    assert not notices
+
+
+def test_peer_restart_does_not_set_drain_or_flush_plugins(tmp_path: Path, monkeypatch) -> None:
+    restart = _unstub(_make_restart(_make_config(tmp_path), _Incidents(), []))
+    flush_calls: list[int] = []
+    restart._flush_plugins_for_restart = lambda: flush_calls.append(1)  # type: ignore[method-assign]
+    monkeypatch.setattr(restart_mod, "_service_backend", lambda: restart_mod._SystemdBackend())
+    scheduled_evt = threading.Event()
+
+    def fake_run(*a, **k):
+        scheduled_evt.set()
+        return _FakeProc(0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    scheduled, refusal = restart.schedule_draining_restart(
+        "peer.service", chat_id="chat-1", reason="peer bounce", door="operator"
+    )
+    assert scheduled is True
+    assert refusal is None
+    assert not restart._state.restart_draining.is_set()
+    assert restart._state.pending_restart is None
+    assert scheduled_evt.wait(timeout=3.0)
+    assert flush_calls == []
+
+
+def test_cooldown_reservation_is_atomic_and_rolls_back_on_error(tmp_path: Path) -> None:
+    restart = _make_restart(_make_config(tmp_path), _Incidents(), [])
+    barrier = threading.Barrier(2)
+    results: list[str] = []
+    results_lock = threading.Lock()
+
+    orig_schedule = restart.schedule_draining_restart
+
+    def slow_schedule(*args, **kwargs):
+        time.sleep(0.1)
+        return orig_schedule(*args, **kwargs)
+
+    restart.schedule_draining_restart = slow_schedule  # type: ignore[method-assign]
+
+    def worker() -> None:
+        barrier.wait()
+        out = restart._on_service_restart(
+            "test-pilot.service",
+            "race test",
+            chat_id="chat-1",
+            continuation={"no_continuation": True},
+        )
+        with results_lock:
+            results.append(out)
+
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert sorted(results) == ["cooldown", "scheduled"]
+
+    # Exception during schedule rolls back cooldown reservation.
+    restart._state.last_service_restart_at = 0.0
+
+    def exploding_schedule(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    restart.schedule_draining_restart = exploding_schedule  # type: ignore[method-assign]
+    import pytest
+
+    with pytest.raises(RuntimeError, match="boom"):
+        restart._on_service_restart(
+            "test-pilot.service",
+            "boom",
+            chat_id="chat-1",
+            continuation={"no_continuation": True},
+        )
+    assert restart._state.last_service_restart_at == 0.0

@@ -55,16 +55,18 @@ def main() -> int:
             failures.append(f"AGENTS.md verify block missing CI gate: {gate}")
 
     for cmd in (
-        [str(RUFF), "check", "src", "tests"],
-        [str(RUFF), "format", "--check", "src", "tests"],
+        [str(RUFF), "check", "src", "tests", "probes"],
+        [str(RUFF), "format", "--check", "src", "tests", "probes"],
     ):
-        proc = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True)
+        proc = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
-            failures.append(f"`{' '.join(cmd[1:])}` exited {proc.returncode}\n{proc.stdout.strip()}")
+            failures.append(
+                f"`{' '.join(cmd[1:])}` exited {proc.returncode}\n{proc.stdout.strip()}"
+            )
 
     if with_tests:
         proc = subprocess.run(
-            PYTEST_CMD.split(), cwd=REPO, capture_output=True, text=True
+            PYTEST_CMD.split(), cwd=REPO, capture_output=True, text=True, check=False
         )
         if proc.returncode != 0:
             failures.append(f"pytest exited {proc.returncode}\n{proc.stdout.strip()[-500:]}")
@@ -74,7 +76,9 @@ def main() -> int:
         for f in failures:
             print(f"  - {f}")
         return 1
-    print(f"format-gate probe: GREEN ({len(gates)} CI gates mirrored in AGENTS.md; tree format-clean)")
+    print(
+        f"format-gate probe: GREEN ({len(gates)} CI gates mirrored in AGENTS.md; tree format-clean)"
+    )
     return 0
 
 

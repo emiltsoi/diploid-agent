@@ -19,7 +19,8 @@ from diploid_agent.config import (
 )
 
 
-def test_config_loads_windsurf_api_key(tmp_path: Path) -> None:
+def test_config_loads_windsurf_api_key(tmp_path: Path, monkeypatch: Any) -> None:
+    monkeypatch.delenv("WINDSURF_API_KEY", raising=False)
     config_path = tmp_path / "config.yaml"
     secrets_path = tmp_path / "secrets.env"
     secrets_path.write_text("WINDSURF_API_KEY='test-key'\n")
@@ -967,3 +968,157 @@ def test_agy_mcp_review_due_is_non_denying() -> None:
     lifecycle = policy.evidence_summary()["grants"][0]["lifecycle"]
     assert lifecycle["review_due"] is True
     assert lifecycle["expired"] is False
+
+
+def test_config_env_overrides_secrets_env(tmp_path: Path, monkeypatch: Any) -> None:
+    config_path = tmp_path / "config.yaml"
+    secrets_path = tmp_path / "secrets.env"
+    secrets_path.write_text(
+        "WINDSURF_API_KEY=from-file-ws\nHARNESS_API_KEY=from-file-hk\nACP_API_KEY=from-file-acp\n"
+    )
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "persona": {"name": "test-pilot", "profile_root": str(tmp_path / "profile")},
+                "harness": None,
+            }
+        )
+    )
+    monkeypatch.setenv("WINDSURF_API_KEY", "from-env-ws")
+    monkeypatch.setenv("HARNESS_API_KEY", "from-env-hk")
+    monkeypatch.setenv("ACP_API_KEY", "from-env-acp")
+
+    cfg = Config.load(config_path, secrets_path)
+    assert cfg.secrets is not None
+    assert cfg.secrets.windsurf_api_key == "from-env-ws"
+    assert cfg.secrets.harness_api_key == "from-env-hk"
+    assert cfg.secrets.acp_api_key == "from-env-acp"
+
+
+def test_config_load_handles_null_yaml_sections(tmp_path: Path, monkeypatch: Any) -> None:
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "env-tg-tok")
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "persona:\n  name: test-pilot\n  profile_root: /tmp/profile\nharness:\n  telegram: null\n"
+    )
+    cfg = Config.load(config_path, tmp_path / "missing.env")
+    assert cfg.harness.telegram.token == "env-tg-tok"
+
+
+def test_secret_fields_have_repr_false() -> None:
+    from diploid_agent.config import HindsightConfig
+
+    tg = TelegramConfig(token="super-secret-tg", webhook_secret="super-secret-wh")
+    hs = HindsightConfig(api_key="super-secret-hs")
+    assert "super-secret-tg" not in repr(tg)
+    assert "super-secret-wh" not in repr(tg)
+    assert "super-secret-hs" not in repr(hs)
+
+
+@pytest.mark.parametrize(
+    "bad_state_file",
+    ["../escape.json", "/abs/file.json", "sub/file.json", "sub\\file.json", "a..b.json", ".", ""],
+)
+def test_plugin_config_rejects_traversal_state_file(bad_state_file: str) -> None:
+    from diploid_agent.config import PluginConfig
+
+    with pytest.raises(ValueError, match="bare filename"):
+        PluginConfig(name="p", state_file=bad_state_file)
+
+
+def test_config_numeric_bounds() -> None:
+    from diploid_agent.config import CronCallSpec, CronScheduleSpec, HarnessConfig
+
+    assert HarnessConfig(listen_port=8080, instance_ttl_seconds=10.0).listen_port == 8080
+    for bad_port in (0, -1, 65536):
+        with pytest.raises(ValueError):
+            HarnessConfig(listen_port=bad_port)
+    for bad_ttl in (0.0, -5.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError):
+            HarnessConfig(instance_ttl_seconds=bad_ttl)
+    for bad_every in (0.0, -1.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError):
+            CronScheduleSpec(every_seconds=bad_every)
+    for bad_timeout in (0.0, -1.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError):
+            CronCallSpec(type="script", command="echo ok", timeout_seconds=bad_timeout)
+
+
+def test_engine_config_timeout_ordering_validation() -> None:
+    from diploid_agent.config import EngineConfig
+
+    # Explicit soft_timeout >= timeout (explicit or default) is rejected.
+    with pytest.raises(ValueError, match="soft_timeout must be strictly less than timeout"):
+        EngineConfig(timeout=10.0, soft_timeout=10.0)
+    with pytest.raises(ValueError, match="soft_timeout must be strictly less than timeout"):
+        EngineConfig(timeout=10.0, soft_timeout=20.0)
+    with pytest.raises(ValueError, match="soft_timeout must be strictly less than timeout"):
+        EngineConfig(soft_timeout=900.0)
+
+    # Valid combinations remain accepted.
+    assert EngineConfig(timeout=10.0, soft_timeout=5.0).soft_timeout == 5.0
+    assert EngineConfig(timeout=None, soft_timeout=1200.0).soft_timeout == 1200.0
+    assert EngineConfig(timeout=10.0, soft_timeout=None).soft_timeout is None
+    # Only timeout set below default soft_timeout keeps backward compatibility.
+    assert EngineConfig(timeout=10.0).timeout == 10.0
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "../MEMORY.md",
+        "/abs/MEMORY.md",
+        "sub/MEMORY.md",
+        "sub\\MEMORY.md",
+        "a..b.md",
+        ".",
+        "",
+        "a\x00b",
+    ],
+)
+def test_persona_config_rejects_invalid_memory_filename(bad_name: str) -> None:
+    with pytest.raises(ValueError, match="bare filename"):
+        PersonaConfig(name="test", profile_root=Path("/tmp/profile"), memory_filename=bad_name)
+
+
+def test_load_dotenv_strips_keys_export_and_matching_quotes(tmp_path: Path) -> None:
+    env_file = tmp_path / "secrets.env"
+    env_file.write_text(
+        "  FOO  =  'bar'  \n"
+        'export BAZ = "qux"\n'
+        "exported_key=plain\n"
+        "MISMATCH=\"abc'\n"
+        "EMPTY_EXPORT_PREFIX=   \n"
+        "  =skip_empty_key\n"
+        "  # comment=ignored\n",
+        encoding="utf-8",
+    )
+    parsed = config_module._load_dotenv(env_file)
+    assert parsed["FOO"] == "bar"
+    assert parsed["BAZ"] == "qux"
+    assert parsed["exported_key"] == "plain"
+    assert parsed["MISMATCH"] == "\"abc'"
+    assert parsed["EMPTY_EXPORT_PREFIX"] == ""
+    assert "" not in parsed
+
+
+@pytest.mark.parametrize(
+    "payload,match",
+    [
+        ({"persona": {"name": "p", "profile_root": "/tmp/p"}, "harness": ["bad"]}, "harness"),
+        (
+            {
+                "persona": {"name": "p", "profile_root": "/tmp/p"},
+                "harness": {"telegram": "bad"},
+            },
+            "harness.telegram",
+        ),
+    ],
+)
+def test_config_load_rejects_non_dict_harness_or_telegram(
+    tmp_path: Path, payload: dict[str, Any], match: str
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match=match):
+        Config.load(config_path)

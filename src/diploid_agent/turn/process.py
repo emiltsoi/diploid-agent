@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 
@@ -14,6 +15,7 @@ from diploid_agent.manual_fold import (
 from diploid_agent.models import (
     ActiveTurn,
     ChatResult,
+    PartialTurn,
     SessionRecord,
     WakeEvent,
 )
@@ -236,13 +238,23 @@ class TurnProcess(TurnPipeline):
                     chat_id, control_plane_parent
                 )
                 control_plane_scope["token"] = token
-            current_model = self.runtime._prompts.model(record)
+            current_model = self.runtime._prompts.model(
+                record if record is not None else control_plane_parent
+            )
             route = self.runtime._prompts.resolve_model(chat_id, user_message, record)
             if route.budget_exceeded:
                 return ChatResult(reply="", notice=route.notice)
             budget_notice = route.notice
             if model is None:
-                current_model = route.model
+                if (
+                    record is None
+                    and control_plane_parent is not None
+                    and control_plane_parent.model
+                    and route.model == self.runtime.config.engine.model
+                ):
+                    current_model = control_plane_parent.model
+                else:
+                    current_model = route.model
             start_ctx = self.runtime._plugins.before_turn(
                 chat_id,
                 TurnStartContext(
@@ -317,6 +329,44 @@ class TurnProcess(TurnPipeline):
                 if record and (model_changed or hard_timeout_before or skills_changed):
                     self.runtime.archive_active_session(chat_id, record)
                 self.runtime._restore_plugin_states(chat_id)
+                timeout_interrupted_turn: str | None = None
+                if hard_timeout_before and record is not None:
+                    is_cont = self.runtime.context_builder.is_continuation_message(user_message)
+                    partial = None
+                    if is_cont:
+                        chat_dir = self.runtime.chat_dir(chat_id)
+                        for snap_name in ("chat_interrupted_turn.json", "chat_active_turn.json"):
+                            try:
+                                data = json.loads(
+                                    (chat_dir / snap_name).read_text(encoding="utf-8")
+                                )
+                            except (OSError, json.JSONDecodeError):
+                                continue
+                            if not isinstance(data, dict):
+                                continue
+                            try:
+                                snap_session = int(data.get("session_number") or 0)
+                            except (TypeError, ValueError):
+                                continue
+                            if snap_session == record.session_number:
+                                snap_msg = data.get("user_message")
+                                if isinstance(snap_msg, str):
+                                    partial = PartialTurn.from_persisted(chat_id, data, snap_msg)
+                                    if partial is not None:
+                                        break
+                    else:
+                        partial = self.controller.rehydrate._persisted_partial(
+                            chat_id, user_message
+                        )
+                    if partial is not None and (
+                        partial.session_number == 0
+                        or partial.session_number == record.session_number
+                    ):
+                        timeout_interrupted_turn = (
+                            self.runtime.context_builder.interrupted_turn_anchor(
+                                partial, RehydrationReason.TIMEOUT
+                            )
+                        )
                 pctx = self.runtime.context_builder.build_first(
                     chat_id,
                     user_message,
@@ -326,6 +376,7 @@ class TurnProcess(TurnPipeline):
                     reply_to_is_bot=reply_to_is_bot,
                     reply_to_message_id=reply_to_message_id,
                     continuation_anchor=continuation_anchor,
+                    interrupted_turn=timeout_interrupted_turn,
                     wake_event=wake_event,
                     other_instance_running=other_instance_running,
                     rehydrated=hard_timeout_before or pending_restoration is not None,
@@ -395,38 +446,47 @@ class TurnProcess(TurnPipeline):
                 session_number = record.session_number
                 old_record = record
 
-            # Reserve a turn number up front and persist it. If the turn is
-            # killed, the record on disk will carry the reserved number so the
-            # next wake does not reuse it.
+            # Reserve a turn number up front and persist it on same-session
+            # turns. Do NOT stamp pending_turn_number onto an archived old
+            # record when crossing an implicit new-session boundary.
+            # Wrap immediately so any append_record failure still cleans up
+            # _active_turns[chat_id].
             turn_number = 1
             previous_updated_at = 0.0
-            if record is not None:
-                previous_updated_at = record.updated_at if record.turn_number > 0 else 0.0
-                turn_number = record.reserve_turn_number()
-                self.runtime.append_record(record)
-
-        telegram_config = self.runtime.config.harness.telegram
-        notifier_stream = _NotifyStream(
-            self.controller,
-            chat_id,
-            notify,
-            telegram_config.stream_thoughts,
-            telegram_config.min_edit_message_interval,
-            wake_event=wake_event,
-        )
-        notifier_stream.start()
+            try:
+                if record is not None:
+                    previous_updated_at = record.updated_at if record.turn_number > 0 else 0.0
+                    if not is_new:
+                        turn_number = record.reserve_turn_number()
+                        self.runtime.append_record(record)
+            except Exception as exc:
+                self._cleanup_turn(chat_id, record)
+                self._emit_turn_error(chat_id, record, user_message, exc)
+                raise
 
         outbox_heartbeat: _OutboxHeartbeat | None = None
-        if notify and self.runtime._outbox_delivery_enabled:
-            outbox_heartbeat = _OutboxHeartbeat(self.runtime, chat_id, active)
-            outbox_heartbeat.start()
-
-        stream = TurnStream(self.runtime, chat_id)
-
+        chat_result: ChatResult | None = None
         turn_start = time.perf_counter()
         _rc_metas = self._receipt_metas(wake_event)
 
         try:
+            telegram_config = self.runtime.config.harness.telegram
+            notifier_stream = _NotifyStream(
+                self.controller,
+                chat_id,
+                notify,
+                telegram_config.stream_thoughts,
+                telegram_config.min_edit_message_interval,
+                wake_event=wake_event,
+            )
+            notifier_stream.start()
+
+            if notify and self.runtime._outbox_delivery_enabled:
+                outbox_heartbeat = _OutboxHeartbeat(self.runtime, chat_id, active)
+                outbox_heartbeat.start()
+
+            stream = TurnStream(self.runtime, chat_id)
+
             # Start inside the try so the finally's _cleanup_turn always
             # drains the count; a failure before this point leaves nothing.
             self.runtime._events.append(
@@ -482,40 +542,42 @@ class TurnProcess(TurnPipeline):
                     # Engine path aborted before finalize (ACP error,
                     # transport dead, rehydrate/fold early return).
                     self._receipt_write(_rc_metas, "turn_aborted", session=chat_id)
-                return outcome
+                chat_result = outcome
+            else:
 
-            def _set_continuation(cr: ChatResult, _record: SessionRecord) -> None:
-                cr.continuation = self._has_pending_continuation(chat_id, wake_event)
+                def _set_continuation(cr: ChatResult, _record: SessionRecord) -> None:
+                    cr.continuation = self._has_pending_continuation(chat_id, wake_event)
 
-            chat_result, record = self._finalize_turn(
-                chat_id=chat_id,
-                user_message=user_message,
-                old_record=old_record,
-                outcome=outcome,
-                turn_number=turn_number,
-                session_number=session_number,
-                previous_updated_at=previous_updated_at,
-                continue_word=continue_word,
-                turn_start=turn_start,
-                force_new_session=force_new_session,
-                inheritance_record=control_plane_parent,
-                system_note=resend_system_note,
-                budget_notice=budget_notice,
-                notice=notice,
-                after_result=_set_continuation,
-            )
-            if _rc_metas:
-                # consume_turn_number() ran — record.last_stop_reason is THIS
-                # turn's truth: completed vs stopped/cancelled/timeout/error.
-                self._receipt_write(
-                    _rc_metas,
-                    (
-                        "turn_completed"
-                        if getattr(record, "last_stop_reason", None) == "completed"
-                        else "turn_aborted"
-                    ),
-                    session=chat_id,
+                chat_result, record = self._finalize_turn(
+                    chat_id=chat_id,
+                    user_message=user_message,
+                    old_record=old_record,
+                    outcome=outcome,
+                    turn_number=turn_number,
+                    session_number=session_number,
+                    previous_updated_at=previous_updated_at,
+                    continue_word=continue_word,
+                    turn_start=turn_start,
+                    force_new_session=force_new_session,
+                    inheritance_record=control_plane_parent,
+                    system_note=resend_system_note,
+                    budget_notice=budget_notice,
+                    notice=notice,
+                    manual_fold_pending=pending_restoration,
+                    after_result=_set_continuation,
                 )
+                if _rc_metas:
+                    # consume_turn_number() ran — record.last_stop_reason is THIS
+                    # turn's truth: completed vs stopped/cancelled/timeout/error.
+                    self._receipt_write(
+                        _rc_metas,
+                        (
+                            "turn_completed"
+                            if getattr(record, "last_stop_reason", None) == "completed"
+                            else "turn_aborted"
+                        ),
+                        session=chat_id,
+                    )
         except Exception as exc:
             self._emit_turn_error(chat_id, record, user_message, exc)
             raise
@@ -524,23 +586,32 @@ class TurnProcess(TurnPipeline):
                 outbox_heartbeat.stop()
             self._cleanup_turn(chat_id, record)
             if notifier_stream is not None:
-                if "chat_result" in vars():
-                    notifier_stream.finish(chat_result)
-                else:
-                    notifier_stream.finish(ChatResult(reply=""))
+                notifier_stream.finish(
+                    chat_result if chat_result is not None else ChatResult(reply="")
+                )
 
-        if "chat_result" in vars():
+        if chat_result is not None:
+            event_session_number = (
+                chat_result.session_number
+                if chat_result.session_number is not None
+                else (record.session_number if record is not None else session_number)
+            )
+            event_turn_number = (
+                chat_result.turn_number
+                if chat_result.turn_number is not None
+                else (record.turn_number if record is not None else turn_number)
+            )
             self.runtime._events.append(
                 chat_id,
                 "result",
                 {
-                    "session_number": session_number,
-                    "turn_number": turn_number,
+                    "session_number": event_session_number,
+                    "turn_number": event_turn_number,
                     "reply": chat_result.reply,
                     "notice": chat_result.notice,
                 },
             )
-        if notify and "chat_result" in vars() and self.runtime._outbox_delivery_enabled:
+        if notify and chat_result is not None and self.runtime._outbox_delivery_enabled:
             self.runtime._deliver_chat_result(chat_id, chat_result)
 
         return chat_result

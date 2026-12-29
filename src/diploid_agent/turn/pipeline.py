@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from diploid_agent.acp_client import AcpSessionStaleError
+from diploid_agent.context_window import context_usage_payload
 from diploid_agent.engine import TurnRequest, TurnResult
 from diploid_agent.manual_fold import (
     ManualFoldError,
@@ -28,6 +29,7 @@ from diploid_agent.plugins.contexts import (
     EngineCallContext,
     EngineResultContext,
     RecordTurnContext,
+    SessionArchiveContext,
     TurnErrorContext,
 )
 from diploid_agent.turn.base import TurnComponent
@@ -83,7 +85,31 @@ class TurnPipeline(TurnComponent):
         rehydrate_notice: str | None = None
         session_id: str | None = None
         request: TurnRequest | None = None
+        executed_prompt_chars = 0
         reply = ""
+
+        def _apply_after_engine_call(
+            cur_result: TurnResult, cur_session_id: str | None
+        ) -> tuple[TurnResult, str | None, str]:
+            result_ctx = self.runtime._plugins.after_engine_call(
+                chat_id,
+                EngineResultContext(
+                    chat_id=chat_id,
+                    record=record,
+                    result=cur_result,
+                    reply=cur_result.reply,
+                    usage=cur_result.usage,
+                    stop_reason=cur_result.stop_reason,
+                ),
+            )
+            updated = result_ctx.result
+            updated.reply = result_ctx.reply
+            updated.usage = result_ctx.usage
+            updated.stop_reason = result_ctx.stop_reason
+            updated_sid = updated.session_id or cur_session_id
+            active.session_id = updated.session_id
+            return updated, updated_sid, active.final_reply_text(updated.reply)
+
         # A deliberate session boundary (model/skills change, context-pressure
         # fresh) means old_record was already abandoned — rehydrate must not
         # resurrect it. A failed resync means the session is unreachable, so
@@ -104,6 +130,7 @@ class TurnPipeline(TurnComponent):
                 timeout=request_timeout,
                 chat_id=chat_id,
             )
+            executed_prompt_chars = len(request.prompt) if request.prompt else 0
             call_ctx = self.runtime._plugins.before_engine_call(
                 chat_id,
                 EngineCallContext(
@@ -137,6 +164,8 @@ class TurnPipeline(TurnComponent):
                 is_short_circuit = True
             else:
                 is_short_circuit = False
+                if call_ctx.request and call_ctx.request.prompt:
+                    executed_prompt_chars = len(call_ctx.request.prompt)
                 if is_new or force_new_session:
                     if manual_fold_pending is not None:
                         try:
@@ -159,19 +188,6 @@ class TurnPipeline(TurnComponent):
                         on_chunk=call_ctx.on_chunk,
                         on_update=call_ctx.on_update,
                     )
-                    if manual_fold_pending is not None:
-                        try:
-                            consume_pending_restoration(
-                                self.runtime.chat_dir(chat_id), manual_fold_pending.fold_id
-                            )
-                        except (ManualFoldError, OSError) as exc:
-                            return ChatResult(
-                                reply="Manual-fold delivery evidence could not be completed safely.",
-                                notice=(
-                                    f"{exc}. The engine invocation returned, but completion bookkeeping failed; "
-                                    "the marker remains fail-closed. Inspect /fold status."
-                                ),
-                            )
                     active.session_id = result.session_id
                     session_id = result.session_id
                 else:
@@ -265,7 +281,20 @@ class TurnPipeline(TurnComponent):
                 result.stop_reason = result_ctx.stop_reason
                 session_id = result.session_id or session_id
             reply = active.final_reply_text(result.reply)
-        except (RuntimeError, TimeoutError) as exc:
+        except (RuntimeError, TimeoutError, ValueError, KeyError) as exc:
+            if isinstance(exc, (ValueError, KeyError)):
+                logger.exception(
+                    "Unexpected %s during ACP call for %s", type(exc).__name__, chat_id
+                )
+                if record is not None:
+                    with self._lock:
+                        record.last_stop_reason = "error"
+                        self.runtime.append_record(record)
+                self._emit_turn_error(chat_id, record, user_message, exc)
+                return ChatResult(
+                    reply=f"Unexpected error: {exc}",
+                    notice="The turn stopped due to an unexpected error.",
+                )
             if isinstance(exc, TimeoutError) or self.runtime.engine.is_transport_error(exc):
                 log_prefix = "ACP transport unresponsive"
                 restart_first = True
@@ -277,13 +306,19 @@ class TurnPipeline(TurnComponent):
             elif self.runtime.engine.is_acp_error(exc):
                 logger.exception("Unrecoverable ACP error for %s", chat_id)
                 if record is not None:
-                    record.last_stop_reason = "error"
+                    with self._lock:
+                        record.last_stop_reason = "error"
+                        self.runtime.append_record(record)
                 return ChatResult(
                     reply=f"Could not continue: {exc}",
                     notice="An ACP error prevented the turn from completing.",
                 )
             else:
                 logger.exception("Unexpected RuntimeError during ACP call for %s", chat_id)
+                if record is not None:
+                    with self._lock:
+                        record.last_stop_reason = "error"
+                        self.runtime.append_record(record)
                 return ChatResult(
                     reply=f"Unexpected error: {exc}",
                     notice="The turn stopped due to an unexpected error.",
@@ -317,8 +352,8 @@ class TurnPipeline(TurnComponent):
             memory_flags = pctx.memory_flags
             use_model = pctx.model or use_model
             is_new = session_id != (old_record.session_id if old_record else None)
-            active.session_id = result.session_id
-            reply = active.final_reply_text(result.reply)
+            executed_prompt_chars = len(pctx.prompt) if pctx.prompt else 0
+            result, session_id, reply = _apply_after_engine_call(result, session_id)
 
         if manual_fold_pending is not None and not result.reply and not result.partial:
             rehydrate_notice = join_notices(
@@ -361,8 +396,8 @@ class TurnPipeline(TurnComponent):
             memory_flags = pctx.memory_flags
             use_model = pctx.model or use_model
             is_new = session_id != (old_record.session_id if old_record else None)
-            active.session_id = result.session_id
-            reply = active.final_reply_text(result.reply)
+            executed_prompt_chars = len(pctx.prompt) if pctx.prompt else 0
+            result, session_id, reply = _apply_after_engine_call(result, session_id)
 
         return EngineCallOutcome(
             result=result,
@@ -372,7 +407,7 @@ class TurnPipeline(TurnComponent):
             is_new=is_new,
             rehydrate_notice=rehydrate_notice,
             memory_flags=memory_flags,
-            prompt_chars=len(request.prompt) if request and request.prompt else 0,
+            prompt_chars=executed_prompt_chars,
         )
 
     def _finalize_turn(
@@ -393,6 +428,7 @@ class TurnPipeline(TurnComponent):
         system_note: str | None = None,
         budget_notice: str | None = None,
         notice: str | None = None,
+        manual_fold_pending: Any | None = None,
         after_turn_end: Callable[[], None] | None = None,
         after_append: Callable[[], None] | None = None,
         after_result: Callable[[ChatResult, SessionRecord], None] | None = None,
@@ -431,6 +467,20 @@ class TurnPipeline(TurnComponent):
             turn_flags.append("new_session")
         if force_new_session:
             turn_flags.append("context_rebuild")
+
+        # Allocate the new session_number (and archive the old session) BEFORE
+        # recording turn metrics / turns.jsonl so the ledger never pairs the
+        # old session_number with the new session_id.
+        if record_is_new and not is_new:
+            with self._lock:
+                if old_record is not None:
+                    self.runtime._plugins.before_session_archive(
+                        chat_id,
+                        SessionArchiveContext(chat_id=chat_id, old_record=old_record),
+                    )
+                    self.runtime.archive_active_session(chat_id, old_record)
+                session_number = self.runtime.next_session_number(chat_id)
+
         turn_metrics = self.runtime._runtime_metrics._record_turn_metrics(
             chat_id,
             turn_number,
@@ -452,8 +502,6 @@ class TurnPipeline(TurnComponent):
             # path — give it a new record so session_number tracks real ACP
             # sessions instead of mutating the old record's session_id.
             if record_is_new:
-                if not is_new:
-                    session_number = self.runtime.next_session_number(chat_id)
                 record = self.runtime._prompts._create_record(
                     chat_id,
                     session_number,
@@ -475,6 +523,8 @@ class TurnPipeline(TurnComponent):
                 record.enabled_skills = sorted(skill_names)
                 control_plane_source = old_record if old_record is not None else inheritance_record
                 if control_plane_source is not None:
+                    if old_record is None and inheritance_record is not None:
+                        record.parent = inheritance_record.session_number
                     # Per-chat config survives implicit and manual-fold session
                     # boundaries — otherwise the next turn's default union
                     # re-adds a disabled MCP and toggles silently reset. Copy
@@ -500,10 +550,10 @@ class TurnPipeline(TurnComponent):
 
             if record is not None and context_usage is not None:
                 # Persist the same privacy-safe snapshot that went into turn
-                # metrics. Its freshness label is evidence, not standalone
-                # proof: runtime resolution revalidates it against the live
-                # transport before allowing it to drive pressure.
-                record.server_context_usage = dict(context_usage)
+                # metrics, stripping process-local monotonic/generation fields.
+                persisted_usage = context_usage_payload(context_usage, persisted=True)
+                if persisted_usage is not None:
+                    record.server_context_usage = persisted_usage
 
             record.consume_turn_number()
             record.updated_at = time.time()
@@ -600,6 +650,37 @@ class TurnPipeline(TurnComponent):
                 turn.notice = join_notices(turn.notice, transition)
 
             self.runtime.append_record(record)
+            if manual_fold_pending is not None:
+                if result.partial and not result.reply.strip():
+                    # Do not mark restoration delivery completed on an empty
+                    # timed-out/cancelled partial reply.
+                    turn.notice = join_notices(
+                        turn.notice,
+                        "Manual-fold delivery was not marked completed because the "
+                        "first post-fold prompt returned an empty partial result. "
+                        "Inspect /fold status.",
+                    )
+                else:
+                    try:
+                        consume_pending_restoration(
+                            self.runtime.chat_dir(chat_id),
+                            manual_fold_pending.fold_id,
+                        )
+                    except (ManualFoldError, OSError) as exc:
+                        return (
+                            ChatResult(
+                                reply="Manual-fold delivery evidence could not be completed safely.",
+                                notice=(
+                                    f"{exc}. The engine invocation returned and the post-fold "
+                                    "session record was persisted, but completion bookkeeping "
+                                    "failed; the marker remains fail-closed. Inspect /fold status."
+                                ),
+                                session_id=record.session_id,
+                                session_number=record.session_number,
+                                turn_number=record.turn_number,
+                            ),
+                            record,
+                        )
             if after_append is not None:
                 after_append()
 
@@ -625,7 +706,7 @@ class TurnPipeline(TurnComponent):
         user_message: str,
         exc: Exception,
     ) -> None:
-        """Fire the on_turn_error plugin hook; caller re-raises."""
+        """Fire the on_turn_error plugin hook for a turn failure."""
         self.runtime._plugins.on_turn_error(
             chat_id,
             TurnErrorContext(

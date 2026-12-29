@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import abc
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from diploid_agent._compat import safe_dir_name
@@ -130,8 +131,21 @@ class StatePlugin(abc.ABC):
         """Return the chat-specific state file path, or None if no state_file."""
         if not self.state_file:
             return None
-        chat_dir = self.sessions_root / safe_dir_name(self.chat_id)
-        return chat_dir / self.state_file
+        raw = self.state_file
+        if (
+            raw == "."
+            or "\x00" in raw
+            or "/" in raw
+            or "\\" in raw
+            or ".." in raw
+            or Path(raw).is_absolute()
+        ):
+            raise ValueError(f"Unsafe state_file path: {raw!r}")
+        chat_dir = Path(self.sessions_root) / safe_dir_name(self.chat_id)
+        target = chat_dir / raw
+        if not target.resolve().is_relative_to(chat_dir.resolve()):
+            raise ValueError(f"state_file escapes chat directory: {raw!r}")
+        return target
 
     def mcp_server(self) -> McpServerConfig | None:
         return self.config.mcp_server

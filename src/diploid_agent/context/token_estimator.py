@@ -183,7 +183,12 @@ class TokenEstimator:
         last_turn = record.last_turn_metrics or {}
         last_input = last_turn.get("input_tokens", 0) or 0
         last_output = last_turn.get("output_tokens", 0) or 0
-        last_total = last_input + last_output
+        resolution = self.context_window_resolution(record)
+        server_used = resolution.server_used if resolution.server_usage_fresh else None
+        if server_used is not None:
+            last_total = int(server_used)
+        else:
+            last_total = last_input + last_output
 
         chars_per_token = self.chars_per_token(record.model, record)
 

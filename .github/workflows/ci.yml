@@ -15,6 +15,10 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -23,11 +27,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: emiltsoi/diploid-plugins
+          # TODO: pin to a release tag or commit SHA once diploid-plugins cuts versioned refs.
+          ref: main
           path: diploid-plugins
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
 
       - name: Privacy scan
         shell: bash
@@ -44,10 +50,10 @@ jobs:
           pip install -e ./diploid-plugins --no-deps
 
       - name: Lint
-        run: ruff check src tests
+        run: ruff check src tests probes
 
       - name: Format check
-        run: ruff format --check src tests
+        run: ruff format --check src tests probes
 
       - name: Test
         run: pytest tests

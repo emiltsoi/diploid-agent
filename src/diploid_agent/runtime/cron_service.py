@@ -17,15 +17,23 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import operator
+import os
+import shlex
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime, tzinfo
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import yaml
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover - stdlib on Python 3.9+
+    ZoneInfo = None  # type: ignore[assignment]
 
 from diploid_agent._compat import safe_dir_name
 from diploid_agent.config import (
@@ -70,6 +78,130 @@ _TRIGGER_OPS = {
 _SESSION_TRIGGER_PREFIX = "session:"
 _BODY_STATE_FILENAME = "chat_body_state.json"
 _PERSONA_BODY_STATE_FILENAME = "persona_body_state.json"
+_MAX_COMPLETED_CRON_TASKS = 50
+_TERMINAL_TASK_STATUSES = (TaskStatus.DONE, TaskStatus.INCOMPLETE, TaskStatus.FAILED)
+_BLOCKED_SCRIPT_WRAPPERS = frozenset(
+    {
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "ksh",
+        "csh",
+        "tcsh",
+        "fish",
+        "cmd",
+        "powershell",
+        "pwsh",
+        "osascript",
+    }
+)
+_INLINE_CODE_FLAGS = {
+    "perl": frozenset({"-e", "-E"}),
+    "ruby": frozenset({"-e"}),
+}
+
+
+def _local_tzinfo() -> tzinfo:
+    """Resolve the local IANA timezone when available for DST-safe scheduling."""
+    tz_env = os.environ.get("TZ", "").strip()
+    if tz_env and ZoneInfo is not None:
+        try:
+            return ZoneInfo(tz_env.lstrip(":"))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Ignoring invalid TZ=%r: %s", tz_env, exc)
+    try:
+        import tzlocal  # type: ignore[import-not-found]
+
+        return tzlocal.get_localzone()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("tzlocal lookup unavailable: %s", exc)
+    if ZoneInfo is not None:
+        for candidate in (Path("/etc/localtime"), Path("/var/db/timezone/localtime")):
+            try:
+                target = os.path.realpath(candidate)
+            except OSError:
+                continue
+            marker = "/zoneinfo/"
+            if marker in target:
+                tz_name = target.split(marker, 1)[1]
+                try:
+                    return ZoneInfo(tz_name)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Ignoring localtime ZoneInfo %r: %s", tz_name, exc)
+    return datetime.now().astimezone().tzinfo or UTC
+
+
+def _unwrap_env_prefix(tokens: list[str]) -> list[str]:
+    """Strip leading ``env [flags] [KEY=VAL]...`` wrappers from argv tokens."""
+    idx = 0
+    while idx < len(tokens):
+        base = os.path.basename(tokens[idx]).lower().removesuffix(".exe")
+        if base != "env":
+            break
+        idx += 1
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok in ("-i", "--ignore-environment", "-0", "--null", "-v", "--debug"):
+                idx += 1
+                continue
+            if tok in ("-u", "--unset", "-C", "--chdir") and idx + 1 < len(tokens):
+                idx += 2
+                continue
+            if tok.startswith(("-u", "-C", "--unset=", "--chdir=")):
+                idx += 1
+                continue
+            if tok.startswith("-") and tok != "-":
+                idx += 1
+                continue
+            if "=" in tok and not tok.startswith("="):
+                idx += 1
+                continue
+            break
+    return tokens[idx:]
+
+
+def _is_blocked_persona_script(command: str) -> str | None:
+    """Return a refusal reason if a persona-authored script bypasses confinement."""
+    try:
+        tokens = shlex.split(command)
+    except ValueError as exc:
+        return f"invalid script command ({exc})"
+    if not tokens:
+        return "empty script command"
+    effective = _unwrap_env_prefix(tokens)
+    if not effective:
+        return "empty script command after env wrapper"
+    exe = os.path.basename(effective[0]).lower().removesuffix(".exe")
+    args = effective[1:]
+
+    if exe in _BLOCKED_SCRIPT_WRAPPERS:
+        return f"shell wrapper {exe!r} is not permitted in persona-authored cron scripts"
+
+    if exe == "python" or exe.startswith("python"):
+        # Explicitly allow `python -m diploid_agent.cron_tools ...`.
+        if len(args) >= 2 and args[0] == "-m" and args[1] == "diploid_agent.cron_tools":
+            return None
+        for arg in args:
+            if arg == "--" or not arg.startswith("-") or arg == "-":
+                break
+            if arg == "-c" or (not arg.startswith("--") and "c" in arg[1:]):
+                return f"inline {exe} -c is not permitted in persona-authored cron scripts"
+        return None
+
+    inline_flags = _INLINE_CODE_FLAGS.get(exe)
+    if inline_flags is not None:
+        for arg in args:
+            if arg == "--" or not arg.startswith("-") or arg == "-":
+                break
+            if arg in inline_flags or any(
+                arg.startswith(flag) and not arg.startswith("--") for flag in inline_flags
+            ):
+                return f"inline {exe} evaluation is not permitted in persona-authored cron scripts"
+    return None
 
 
 @dataclass
@@ -120,7 +252,9 @@ class CronService:
         self._cron_plans: dict[str, str] = {}  # chat_id -> plan_id
         self._task_to_job: dict[str, str] = {}  # task_id -> job_id
         self._catchup_pending: set[str] = set()
+        self._lock = threading.RLock()
         self._finalize_lock = threading.Lock()
+        self._last_persona_permitted = self._persona_cron_permitted()
         self._booted = False
         self._thread: threading.Thread | None = None
         self._running = False
@@ -239,8 +373,10 @@ class CronService:
                     merged[spec.id] = resolved
                     kept += 1
 
-        self._jobs = merged
-        self._warnings = warnings
+        with self._lock:
+            self._last_persona_permitted = persona_permitted
+            self._jobs = merged
+            self._warnings = warnings
         self._state.remove_missing(set(merged))
         self._write_service_last()
 
@@ -310,6 +446,17 @@ class CronService:
                 "the allowed roots (persona dir / session dir) — dropped"
             )
             return None
+        if watch.label == "persona" and spec.call.type == "script":
+            if spec.call.cwd and self._resolve_trigger_path(resolved, spec.call.cwd) is None:
+                warnings.append(
+                    f"job {spec.id}: script cwd {spec.call.cwd!r} escapes "
+                    "the allowed roots (persona dir / session dir) — dropped"
+                )
+                return None
+            blocked = _is_blocked_persona_script(spec.call.command or "")
+            if blocked is not None:
+                warnings.append(f"job {spec.id}: {blocked} — dropped")
+                return None
         return resolved
 
     @staticmethod
@@ -325,7 +472,7 @@ class CronService:
         try:
             # A tz-aware local start keeps the expression in wall-clock
             # time — croniter treats float/naive input as UTC.
-            it = croniter(expr, datetime.fromtimestamp(now).astimezone())
+            it = croniter(expr, datetime.fromtimestamp(now, tz=_local_tzinfo()))
             prev = it.get_next(float)
             gaps: list[float] = []
             for _ in range(max(1, samples - 1)):
@@ -378,63 +525,69 @@ class CronService:
         if not self._config.harness.cron.enabled:
             return
         now = time.time()
-        self._reload()
-        if not self._booted:
-            self._booted = True
-            self._boot_pass(now)
-        self._reconcile_running()
-        for job_id, resolved in self._jobs.items():
-            spec = resolved.spec
-            if not spec.enabled:
-                continue
-            state = self._state.ensure(job_id, source_file=str(resolved.source_file))
-            if state.disabled:
-                continue
-            if state.source_file != str(resolved.source_file):
-                state.source_file = str(resolved.source_file)
-            driver_key = self._driver_key(spec)
-            if state.schedule_key != driver_key:
-                if not state.schedule_key:
-                    # First sight of this state row (or a row that predates
-                    # the field): stamp the key without disturbing next_due
-                    # or a pending catchup.
-                    state.schedule_key = driver_key
+        with self._lock:
+            self._reload()
+            # Re-check authorship permission every tick so runtime disables take
+            # effect immediately without waiting for crons.yaml mtime changes.
+            if self._persona_cron_permitted() != self._last_persona_permitted:
+                self._merge_jobs()
+            if not self._booted:
+                self._booted = True
+                self._boot_pass(now)
+            self._reconcile_running()
+            for job_id, resolved in list(self._jobs.items()):
+                spec = resolved.spec
+                if not spec.enabled:
+                    continue
+                state = self._state.ensure(job_id, source_file=str(resolved.source_file))
+                if state.disabled:
+                    continue
+                if state.source_file != str(resolved.source_file):
+                    state.source_file = str(resolved.source_file)
+                driver_key = self._driver_key(spec)
+                if state.schedule_key != driver_key:
+                    if not state.schedule_key:
+                        # First sight of this state row (or a row that predates
+                        # the field): stamp the key without disturbing next_due
+                        # or a pending catchup.
+                        state.schedule_key = driver_key
+                        self._state.update(state)
+                    elif state.running_task_id is None:
+                        # Hot-edited driver on an idle job: reseed forward /
+                        # re-bootstrap the trigger.
+                        state.schedule_key = driver_key
+                        if spec.trigger is not None:
+                            self._reset_trigger(state)
+                            self._state.update(state)
+                            # Fall through: observe the new source this tick so
+                            # the first sight adopts immediately.
+                        else:
+                            state.next_due_at = self._next_due(spec, now)
+                            self._state.update(state)
+                            self._catchup_pending.discard(job_id)
+                            continue
+                    # else: drift while a run is in flight — leave the stale key
+                    # so _finalize reseeds from the new spec once it lands.
+                if spec.trigger is not None:
+                    self._tick_trigger(resolved, state, now)
+                    continue
+                if state.next_due_at is None:
+                    state.next_due_at = self._next_due(spec, now)
                     self._state.update(state)
-                elif state.running_task_id is None:
-                    # Hot-edited driver on an idle job: reseed forward /
-                    # re-bootstrap the trigger.
-                    state.schedule_key = driver_key
-                    if spec.trigger is not None:
-                        self._reset_trigger(state)
-                        self._state.update(state)
-                        # Fall through: observe the new source this tick so
-                        # the first sight adopts immediately.
+                    continue
+                if state.next_due_at > now:
+                    continue
+                # Due.
+                if state.running_task_id is not None:
+                    if spec.overlap == "queue":
+                        state.queued_due = True
                     else:
-                        state.next_due_at = self._next_due(spec, now)
-                        self._state.update(state)
-                        self._catchup_pending.discard(job_id)
-                        continue
-                # else: drift while a run is in flight — leave the stale key
-                # so _finalize reseeds from the new spec once it lands.
-            if spec.trigger is not None:
-                self._tick_trigger(resolved, state, now)
-                continue
-            if state.next_due_at is None:
-                state.next_due_at = self._next_due(spec, now)
-                self._state.update(state)
-                continue
-            if state.next_due_at > now:
-                continue
-            # Due.
-            if state.running_task_id is not None:
-                if spec.overlap == "queue":
-                    state.queued_due = True
-                else:
-                    state.last_status = "skipped"
-                self._state.update(state)
-                continue
-            self._materialize(resolved, state, now, catchup=job_id in self._catchup_pending)
-            self._catchup_pending.discard(job_id)
+                        state.last_status = "skipped"
+                        state.next_due_at = self._advance_next_due(spec, state, now)
+                    self._state.update(state)
+                    continue
+                self._materialize(resolved, state, now, catchup=job_id in self._catchup_pending)
+                self._catchup_pending.discard(job_id)
 
     def _boot_pass(self, now: float) -> None:
         """Handle jobs whose due time passed while the service was down."""
@@ -474,6 +627,20 @@ class CronService:
 
     # ------------------------------------------------------------ materialize
 
+    def _advance_next_due(self, spec: CronJobSpec, state: CronJobState, now: float) -> float:
+        """Advance ``next_due_at`` past ``now``, keeping ``every_seconds`` on its grid."""
+        assert spec.schedule is not None
+        if (
+            spec.schedule.every_seconds is not None
+            and state.next_due_at is not None
+            and state.next_due_at <= now
+        ):
+            every = spec.schedule.every_seconds
+            anchor = state.next_due_at
+            steps = math.floor((now - anchor) / every) + 1
+            return anchor + steps * every
+        return self._next_due(spec, now)
+
     def _next_due(self, spec: CronJobSpec, base: float) -> float:
         sched = spec.schedule
         assert sched is not None  # callers guard on spec.schedule
@@ -485,7 +652,7 @@ class CronService:
                 # croniter does wall-clock math, so 23h/25h DST days stay right.
                 return croniter(
                     f"{minute} {hour} * * *",
-                    datetime.fromtimestamp(base).astimezone(),
+                    datetime.fromtimestamp(base, tz=_local_tzinfo()),
                 ).get_next(float)
             lt = time.localtime(base)
             candidate = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, hour, minute, 0, 0, 0, -1))
@@ -493,7 +660,9 @@ class CronService:
                 candidate += 86400.0
             return candidate
         if sched.cron is not None and croniter is not None:
-            return croniter(sched.cron, datetime.fromtimestamp(base).astimezone()).get_next(float)
+            return croniter(sched.cron, datetime.fromtimestamp(base, tz=_local_tzinfo())).get_next(
+                float
+            )
         return base + 86400.0  # unreachable: validators require one field
 
     def _cron_plan_id(self, chat_id: str) -> str:
@@ -567,6 +736,11 @@ class CronService:
         try:
             mtime = path.stat().st_mtime
         except OSError:
+            if state.trigger_seen_mtime is None:
+                # Record that we observed the path as absent so creating it
+                # later fires instead of being adopted as a first-sight baseline.
+                state.trigger_seen_mtime = 0.0
+                self._state.update(state)
             return None  # missing file == no change observed
         if state.trigger_seen_mtime is None:
             state.trigger_seen_mtime = mtime
@@ -707,18 +881,41 @@ class CronService:
         respect overlap — an in-flight run is a conflict. The schedule is not
         consumed: ``next_due_at`` is left alone.
         """
-        resolved = self._jobs.get(job_id)
-        if resolved is None:
-            raise KeyError(job_id)
-        state = self._state.ensure(job_id, source_file=str(resolved.source_file))
-        if state.running_task_id is not None:
-            raise RuntimeError(f"cron job {job_id} is already running")
-        self._materialize(resolved, state, time.time(), manual=True)
-        return {
-            "job_id": job_id,
-            "task_id": state.last_task_id,
-            "status": "started" if state.running_task_id else "failed",
+        with self._lock:
+            resolved = self._jobs.get(job_id)
+            if resolved is None:
+                raise KeyError(job_id)
+            state = self._state.ensure(job_id, source_file=str(resolved.source_file))
+            if state.running_task_id is not None:
+                raise RuntimeError(f"cron job {job_id} is already running")
+            self._materialize(resolved, state, time.time(), manual=True)
+            return {
+                "job_id": job_id,
+                "task_id": state.last_task_id,
+                "status": "started" if state.running_task_id else "failed",
+            }
+
+    def _prune_cron_plan(self, plan_id: str) -> None:
+        """Keep only the most recent terminal tasks in a standing __cron__ plan."""
+        active_task_ids = {
+            s.running_task_id for s in self._state.all().values() if s.running_task_id is not None
         }
+        with self._plan_manager._transaction():
+            plan = self._plan_manager._plans.get(plan_id)
+            if plan is None:
+                return
+            terminal = [
+                t
+                for t in plan.tasks
+                if t.status in _TERMINAL_TASK_STATUSES and t.id not in active_task_ids
+            ]
+            excess = len(terminal) - _MAX_COMPLETED_CRON_TASKS
+            if excess <= 0:
+                return
+            terminal.sort(key=lambda t: (t.completed_at or t.created_at, t.id))
+            drop_ids = {t.id for t in terminal[:excess]}
+            plan.tasks = [t for t in plan.tasks if t.id not in drop_ids]
+            plan.updated_at = time.time()
 
     def _materialize(
         self,
@@ -752,6 +949,13 @@ class CronService:
         if spec.call.type == "script":
             task.type = TaskType.SHELL
             task.command = spec.call.command or ""
+            raw_timeout = (
+                spec.call.timeout_seconds
+                if spec.call.timeout_seconds is not None
+                else cron_cfg.max_script_timeout_seconds
+            )
+            # Persisted on Task.acp_timeout because Task has no shell timeout field yet.
+            task.acp_timeout = min(raw_timeout, cron_cfg.max_script_timeout_seconds)
         else:
             task.type = TaskType.ACP
             task.prompt = self._compose_phantom(resolved, reason=reason)
@@ -764,6 +968,7 @@ class CronService:
         if added is None:
             logger.warning("Cron job %s: could not add task to plan %s", spec.id, plan_id)
             return
+        self._prune_cron_plan(plan_id)
         state.running_task_id = added.id
         state.running_plan_id = plan_id
         state.last_task_id = added.id
@@ -775,7 +980,7 @@ class CronService:
         state.fired_spec = spec.model_dump_json()
         state.fired_chat_id = resolved.chat_id
         if not manual and spec.schedule is not None:
-            state.next_due_at = self._next_due(spec, now)
+            state.next_due_at = self._advance_next_due(spec, state, now)
         if not manual and spec.trigger is not None:
             # Cooldown anchors on the fire itself, so a queued re-fire that
             # lands after a run still gets a full cooldown before the next.
@@ -803,7 +1008,8 @@ class CronService:
         task_id = event.payload.get("task_id")
         if not task_id:
             return
-        job_id = self._task_to_job.pop(task_id, None)
+        with self._lock:
+            job_id = self._task_to_job.pop(task_id, None)
         states = self._state.all()
         state = None
         if job_id is not None:
@@ -875,9 +1081,10 @@ class CronService:
         if delivery_ctx is not None:
             self._deliver(delivery_ctx, state, task)
         if resolved is not None and state.queued_due and not state.disabled:
-            state.queued_due = False
-            self._state.update(state)
-            self._materialize(resolved, state, time.time())
+            with self._lock:
+                state.queued_due = False
+                self._state.update(state)
+                self._materialize(resolved, state, time.time())
         elif resolved is None:
             # The job was deleted from every config file mid-run: the result
             # was still delivered under the firing spec; drop the bookkeeping.
@@ -1036,15 +1243,16 @@ class CronService:
         turn; billing at delivery keeps deferred or dropped wakes from
         spending the day's ``turn_delivery_max_per_day`` budget.
         """
-        state = self._state.get(job_id)
-        if state is None:
-            return
         today = datetime.now().astimezone().strftime("%Y-%m-%d")
-        if state.turn_date != today:
-            state.turn_date = today
-            state.turn_count = 0
-        state.turn_count += 1
-        self._state.update(state)
+        with self._state._transaction():
+            state = self._state._in_memory.get(job_id)
+            if state is None:
+                return
+            if state.turn_date != today:
+                state.turn_date = today
+                state.turn_count = 0
+            state.turn_count += 1
+            state.updated_at = time.time()
 
     def _write_service_last(self) -> None:
         """Surface reload warnings where the digest slot can read them."""
@@ -1112,7 +1320,10 @@ class CronService:
         states = self._state.all()
         today = datetime.now().astimezone().strftime("%Y-%m-%d")
         jobs: list[dict[str, Any]] = []
-        for job_id, resolved in sorted(self._jobs.items()):
+        with self._lock:
+            items = sorted(self._jobs.items())
+            warnings_copy = list(self._warnings)
+        for job_id, resolved in items:
             spec = resolved.spec
             state = states.get(job_id)
             jobs.append(
@@ -1156,5 +1367,5 @@ class CronService:
         return {
             "enabled": self._config.harness.cron.enabled,
             "jobs": jobs,
-            "warnings": list(self._warnings),
+            "warnings": warnings_copy,
         }

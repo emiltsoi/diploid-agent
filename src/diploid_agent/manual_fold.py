@@ -13,6 +13,7 @@ import hashlib
 import json
 import math
 import os
+import stat
 import tempfile
 import time
 from dataclasses import dataclass
@@ -20,7 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from diploid_agent._compat import atomic_replace
+from diploid_agent._compat import atomic_replace, fsync_dir
 from diploid_agent.config import ManualFoldConfig
 from diploid_agent.models import SessionRecord
 
@@ -197,26 +198,48 @@ def _iso_time(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=UTC).isoformat(timespec="seconds")
 
 
+def _reject_symlink(path: Path, label: str) -> None:
+    if path.is_symlink():
+        raise ManualFoldError(f"{label} must not be a symlink")
+
+
 def _write_text_atomic(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
         atomic_replace(Path(tmp_name), path)
+        fsync_dir(path.parent)
     finally:
         Path(tmp_name).unlink(missing_ok=True)
 
 
 def _load_source(path: Path, key: str, criticality: str) -> _Source:
     try:
-        data = path.read_bytes()
+        st = os.lstat(path)
     except FileNotFoundError:
-        data = None
+        return _Source(key=key, path=path, criticality=criticality, data=None)
+    except OSError as exc:
+        raise ManualFoldError(f"cannot stat sanctioned source {key} at {path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise ManualFoldError(f"sanctioned source {key} at {path} must not be a symlink")
+    if not stat.S_ISREG(st.st_mode):
+        raise ManualFoldError(f"sanctioned source {key} at {path} must be a regular file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return _Source(key=key, path=path, criticality=criticality, data=None)
     except OSError as exc:
         raise ManualFoldError(f"cannot read sanctioned source {key} at {path}: {exc}") from exc
+    with os.fdopen(fd, "rb") as handle:
+        fst = os.fstat(handle.fileno())
+        if not stat.S_ISREG(fst.st_mode):
+            raise ManualFoldError(f"sanctioned source {key} at {path} must be a regular file")
+        data = handle.read()
     return _Source(key=key, path=path, criticality=criticality, data=data)
 
 
@@ -281,7 +304,7 @@ def _compose_restoration(
                 f"- created_at: {created_at}",
                 f"- source_session_number: {record.session_number}",
                 f"- source_session_id: {record.session_id}",
-                f"- source_turn_number: {record.next_turn_number()}",
+                f"- source_turn_number: {record.turn_number}",
                 f"- source_model: {record.model}",
                 f"- parent_session_number: {record.parent if record.parent is not None else 'none'}",
                 f"- next_safe_action: {next_safe_action}",
@@ -533,7 +556,7 @@ def write_manual_fold(
         "session": {
             "session_number": record.session_number,
             "session_id": record.session_id,
-            "turn_number": record.next_turn_number(),
+            "turn_number": record.turn_number,
             "model": record.model,
             "parent": record.parent,
         },
@@ -546,7 +569,7 @@ def write_manual_fold(
         :10
     ]
     stamp = datetime.fromtimestamp(now, tz=UTC).strftime("%Y%m%dT%H%M%SZ")
-    fold_id = f"s{record.session_number}-t{record.next_turn_number()}-{stamp}-{fingerprint}"
+    fold_id = f"s{record.session_number}-t{record.turn_number}-{stamp}-{fingerprint}"
 
     open_source = sources["open_items"]
     decoded_open_lines = _open_lines(open_source) if open_source.present else None
@@ -673,7 +696,7 @@ def write_manual_fold(
         "session": {
             "session_number": record.session_number,
             "session_id": record.session_id,
-            "turn_number": record.next_turn_number(),
+            "turn_number": record.turn_number,
             "model": record.model,
             "parent": record.parent,
             "label": record.label,
@@ -736,7 +759,7 @@ def write_manual_fold(
 
 def _relative_to_chat(path: Path, chat_dir: Path) -> str:
     try:
-        return path.relative_to(chat_dir).as_posix()
+        return path.expanduser().resolve().relative_to(chat_dir.expanduser().resolve()).as_posix()
     except ValueError as exc:
         raise ManualFoldError(f"fold artifact {path} escapes chat directory {chat_dir}") from exc
 
@@ -745,6 +768,9 @@ def write_pending_marker(
     chat_dir: Path, artifact: ManualFoldArtifact, *, now: float | None = None
 ) -> None:
     """Write the exactly-once pending restoration marker for an artifact."""
+    _reject_symlink(manual_fold_root(chat_dir), "manual-fold root")
+    marker = pending_path(chat_dir)
+    _reject_symlink(marker, "pending manual-fold marker")
     created = artifact.manifest.get("created_at") or _iso_time(time.time() if now is None else now)
     data = {
         "schema": PENDING_SCHEMA,
@@ -762,12 +788,13 @@ def write_pending_marker(
     }
     validate_pending(data)
     _write_text_atomic(
-        pending_path(chat_dir),
+        marker,
         json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
     )
 
 
 def _read_json(path: Path, label: str) -> dict[str, Any]:
+    _reject_symlink(path, label)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
@@ -780,18 +807,35 @@ def _read_json(path: Path, label: str) -> dict[str, Any]:
 
 
 def _artifact_path(chat_dir: Path, relative: str, label: str) -> Path:
-    root = chat_dir.expanduser().resolve()
-    path = (root / relative).resolve(strict=False)
+    if not isinstance(relative, str) or not relative:
+        raise ManualFoldError(f"{label} must be a non-empty relative path")
+    if "\\" in relative:
+        raise ManualFoldError(f"{label} must use relative POSIX separators")
+    rel_path = Path(relative)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        raise ManualFoldError(f"{label} must be a relative path without '..' traversal")
+    chat_root = chat_dir.expanduser().resolve()
+    cur = chat_root
+    for part in rel_path.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ManualFoldError(f"{label} must not traverse or point to a symlink")
+    folds_root = (chat_root / FOLDS_DIR).resolve(strict=False)
+    path = (chat_root / rel_path).resolve(strict=False)
     try:
-        path.relative_to(root)
+        path.relative_to(folds_root)
     except ValueError as exc:
-        raise ManualFoldError(f"{label} escapes the chat directory") from exc
+        raise ManualFoldError(f"{label} escapes the manual-fold root directory") from exc
+    if path == folds_root:
+        raise ManualFoldError(f"{label} must point to a file inside the manual-fold root")
     return path
 
 
 def read_pending_restoration(chat_dir: Path) -> PendingRestoration | None:
     """Read and validate the pending restoration bundle without consuming it."""
+    _reject_symlink(manual_fold_root(chat_dir), "manual-fold root")
     marker_path = pending_path(chat_dir)
+    _reject_symlink(marker_path, "pending manual-fold marker")
     if not marker_path.exists():
         return None
     data = _read_json(marker_path, "pending manual-fold marker")
@@ -799,7 +843,7 @@ def read_pending_restoration(chat_dir: Path) -> PendingRestoration | None:
     restoration_path = _artifact_path(chat_dir, str(data["restoration_path"]), "restoration path")
     manifest_path = _artifact_path(chat_dir, str(data["manifest_path"]), "manifest path")
     try:
-        restoration_text = restoration_path.read_text(encoding="utf-8")
+        restoration_text = restoration_path.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise ManualFoldError(f"cannot read pending restoration bundle: {exc}") from exc
     if _sha256_text(restoration_text) != data["restoration_sha256"]:
@@ -843,7 +887,9 @@ def transition_pending_restoration(
     """Transition a validated pending marker state atomically."""
     if state not in _PENDING_STATES:
         raise ManualFoldError(f"unsupported manual-fold lifecycle state {state!r}")
+    _reject_symlink(manual_fold_root(chat_dir), "manual-fold root")
     marker = pending_path(chat_dir)
+    _reject_symlink(marker, "pending manual-fold marker")
     data = _read_json(marker, "pending manual-fold marker")
     validate_pending(data)
     if data.get("fold_id") != fold_id:
@@ -866,6 +912,24 @@ def recover_pending_restoration(chat_dir: Path) -> PendingRestoration:
     pending = read_pending_restoration(chat_dir)
     if pending is None:
         raise ManualFoldError("no manual-fold restoration is available to recover")
+    receipt_path = pending.manifest_path.parent / DELIVERY_NAME
+    _reject_symlink(receipt_path, "manual-fold delivery receipt")
+    if receipt_path.exists():
+        receipt = _read_json(receipt_path, "manual-fold delivery receipt")
+        if receipt.get("schema") != DELIVERY_SCHEMA:
+            raise ManualFoldError("manual-fold delivery receipt schema is unsupported")
+        if receipt.get("fold_id") == pending.fold_id and receipt.get("state") == "completed":
+            try:
+                pending_path(chat_dir).unlink(missing_ok=True)
+            except OSError as exc:
+                raise ManualFoldError(
+                    f"manual-fold restoration {pending.fold_id} is already completed, "
+                    f"but stale pending marker could not be removed: {exc}"
+                ) from exc
+            raise ManualFoldError(
+                f"manual-fold restoration {pending.fold_id} was already completed; "
+                "cleared stale pending marker instead of re-arming"
+            )
     if pending.lifecycle_state != "uncertain":
         raise ManualFoldError("only an uncertain manual-fold restoration can be recovered")
     transition_pending_restoration(chat_dir, pending.fold_id, "pending", failure="", rearm=True)
@@ -877,7 +941,9 @@ def recover_pending_restoration(chat_dir: Path) -> PendingRestoration:
 
 def delivery_receipt_path(chat_dir: Path, manifest_relative: str) -> Path:
     """Return the delivery-receipt path beside a validated manifest."""
-    return _artifact_path(chat_dir, manifest_relative, "manifest path").parent / DELIVERY_NAME
+    path = _artifact_path(chat_dir, manifest_relative, "manifest path").parent / DELIVERY_NAME
+    _reject_symlink(path, "manual-fold delivery receipt")
+    return path
 
 
 def write_delivery_receipt(
@@ -905,7 +971,9 @@ def write_delivery_receipt(
 
 def consume_pending_restoration(chat_dir: Path, fold_id: str) -> None:
     """Consume the pending marker, making restoration injection at-most-once."""
+    _reject_symlink(manual_fold_root(chat_dir), "manual-fold root")
     marker = pending_path(chat_dir)
+    _reject_symlink(marker, "pending manual-fold marker")
     if marker.exists():
         data = _read_json(marker, "pending manual-fold marker")
         validate_pending(data)
@@ -924,7 +992,9 @@ def consume_pending_restoration(chat_dir: Path, fold_id: str) -> None:
 
 def cancel_pending_restoration(chat_dir: Path) -> bool:
     """Remove any pending marker. Returns True when one existed."""
+    _reject_symlink(manual_fold_root(chat_dir), "manual-fold root")
     marker = pending_path(chat_dir)
+    _reject_symlink(marker, "pending manual-fold marker")
     existed = marker.exists()
     if existed:
         data = _read_json(marker, "pending manual-fold marker")
@@ -961,12 +1031,38 @@ def manual_fold_status(chat_dir: Path) -> dict[str, Any]:
             "rearm_count": pending.rearm_count,
         }
 
+    if root.is_symlink():
+        status["errors"].append("manual-fold root must not be a symlink")
+        return status
+
     manifests = sorted(root.glob(f"*/{MANIFEST_NAME}")) if root.exists() else []
     if manifests:
-        latest = max(manifests, key=lambda p: p.stat().st_mtime)
-        try:
-            manifest = json.loads(latest.read_text(encoding="utf-8"))
-            validate_manifest(manifest)
+        parsed: list[tuple[tuple[str, str], Path, dict[str, Any], str]] = []
+        for manifest_file in manifests:
+            if manifest_file.is_symlink() or manifest_file.parent.is_symlink():
+                status["errors"].append(
+                    f"manual-fold manifest must not be a symlink: {manifest_file}"
+                )
+                continue
+            try:
+                raw = manifest_file.read_bytes()
+                manifest = json.loads(raw.decode("utf-8"))
+                validate_manifest(manifest)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ManualFoldError) as exc:
+                status["errors"].append(
+                    f"manual-fold manifest is invalid ({manifest_file.parent.name}): {exc}"
+                )
+                continue
+            parsed.append(
+                (
+                    (str(manifest["created_at"]), str(manifest["fold_id"])),
+                    manifest_file,
+                    manifest,
+                    hashlib.sha256(raw).hexdigest(),
+                )
+            )
+        if parsed:
+            _, latest, manifest, manifest_sha256 = max(parsed, key=lambda item: item[0])
             status["last_fold"] = {
                 "fold_id": manifest["fold_id"],
                 "created_at": manifest["created_at"],
@@ -974,13 +1070,17 @@ def manual_fold_status(chat_dir: Path) -> dict[str, Any]:
                 "degradation": manifest["degradation"],
                 "next_safe_action": manifest["next_safe_action"],
                 "manifest_path": str(latest),
-                "manifest_sha256": hashlib.sha256(latest.read_bytes()).hexdigest(),
+                "manifest_sha256": manifest_sha256,
             }
             receipt_path = latest.parent / DELIVERY_NAME
-            if receipt_path.exists():
+            if receipt_path.is_symlink():
+                status["errors"].append("manual-fold delivery receipt must not be a symlink")
+            elif receipt_path.exists():
                 try:
                     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-                    if receipt.get("schema") == DELIVERY_SCHEMA:
+                    if not isinstance(receipt, dict):
+                        status["errors"].append("manual-fold delivery receipt is not a JSON object")
+                    elif receipt.get("schema") == DELIVERY_SCHEMA:
                         status["delivery"] = receipt
                     else:
                         status["errors"].append(
@@ -988,6 +1088,4 @@ def manual_fold_status(chat_dir: Path) -> dict[str, Any]:
                         )
                 except (OSError, json.JSONDecodeError) as exc:
                     status["errors"].append(f"manual-fold delivery receipt is invalid: {exc}")
-        except (OSError, json.JSONDecodeError, ManualFoldError) as exc:
-            status["errors"].append(f"latest manual-fold manifest is invalid: {exc}")
     return status

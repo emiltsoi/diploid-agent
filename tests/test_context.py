@@ -227,8 +227,9 @@ def test_build_follow_up_includes_recall_when_enabled(tmp_path: Path, monkeypatc
     assert "RECALL" in pctx.prompt
     assert pctx.slots.get("recall") == ["## Chat memory\n\n### Recalled\n\nRECALL"]
     assert "### Recalled" in pctx.prompt
-    # Without a rehydration reason the short-term tail is still requested.
-    assert kwargs_seen[0].get("include_short_term") is True
+    # Live follow-ups (RehydrationReason.NONE) already hold the transcript, so
+    # short-term tail injection is skipped to avoid duplicating context.
+    assert kwargs_seen[0].get("include_short_term") is False
 
 
 def test_build_follow_up_resumed_rehydration_skips_short_term_tail(
@@ -980,7 +981,7 @@ def test_build_follow_up_proactive_fresh_session(
 
 
 def test_build_follow_up_pressure_handoff_turn(tmp_path: Path) -> None:
-    """First pressure trigger grants a bounded handoff turn, not a rebuild."""
+    """First pressure trigger below 95% overflow grants a bounded handoff turn."""
     builder = _make_builder(tmp_path)
     builder.config.harness.pressure_handoff_enabled = True
     record = SessionRecord(
@@ -993,10 +994,10 @@ def test_build_follow_up_pressure_handoff_turn(tmp_path: Path) -> None:
         created_at=time.time(),
         updated_at=time.time(),
         turn_number=5,
-        cumulative_metrics={"total_tokens": 950},
-        last_turn_metrics={"input_tokens": 950},
+        cumulative_metrics={"total_tokens": 72_000},
+        last_turn_metrics={"input_tokens": 72_000},
     )
-    builder.config.engine.context_window = 1000
+    builder.config.engine.context_window = 100_000
 
     pctx = builder.build_follow_up("chat-1", "how are you?", record=record)
     assert not pctx.force_new_session
@@ -1017,8 +1018,8 @@ def _pressure_record(tmp_path: Path, **overrides) -> SessionRecord:
         "created_at": time.time(),
         "updated_at": time.time(),
         "turn_number": 5,
-        "cumulative_metrics": {"total_tokens": 950},
-        "last_turn_metrics": {"input_tokens": 950},
+        "cumulative_metrics": {"total_tokens": 72_000},
+        "last_turn_metrics": {"input_tokens": 72_000},
     }
     kwargs.update(overrides)
     return SessionRecord(**kwargs)
@@ -1028,7 +1029,7 @@ def test_pressure_handoff_grants_turn_and_writes_stub(tmp_path: Path) -> None:
     """The handoff-turn grant also writes the harness floor stub."""
     builder = _make_builder(tmp_path)
     builder.config.harness.pressure_handoff_enabled = True
-    builder.config.engine.context_window = 1000
+    builder.config.engine.context_window = 100_000
 
     pctx = builder.build_follow_up("chat-1", "check the rollout", record=_pressure_record(tmp_path))
     assert "handoff turn" in pctx.prompt
@@ -1044,7 +1045,7 @@ def test_pressure_fold_writes_stub_without_handoff_turn(tmp_path: Path) -> None:
     """A spent handoff flag still leaves the stub at the fold itself."""
     builder = _make_builder(tmp_path)
     builder.config.harness.pressure_handoff_enabled = True
-    builder.config.engine.context_window = 1000
+    builder.config.engine.context_window = 100_000
 
     pctx = builder.build_follow_up(
         "chat-1",
@@ -1057,11 +1058,30 @@ def test_pressure_fold_writes_stub_without_handoff_turn(tmp_path: Path) -> None:
     assert "<!-- harness-handoff -->" in stub.read_text(encoding="utf-8")
 
 
+def test_pressure_handoff_skipped_at_overflow_ceiling(tmp_path: Path) -> None:
+    """At >= 95% occupancy, handoff_turn is skipped so the old session doesn't overflow."""
+    builder = _make_builder(tmp_path)
+    builder.config.harness.pressure_handoff_enabled = True
+    builder.config.engine.context_window = 1000
+
+    pctx = builder.build_follow_up(
+        "chat-1",
+        "too late for handoff",
+        record=_pressure_record(
+            tmp_path,
+            cumulative_metrics={"total_tokens": 950},
+            last_turn_metrics={"input_tokens": 950},
+        ),
+    )
+    assert pctx.force_new_session
+    assert "handoff turn" not in pctx.prompt
+
+
 def test_pressure_handoff_stub_disabled_writes_nothing(tmp_path: Path) -> None:
     builder = _make_builder(tmp_path)
     builder.config.harness.pressure_handoff_enabled = True
     builder.config.harness.pressure_handoff_stub_enabled = False
-    builder.config.engine.context_window = 1000
+    builder.config.engine.context_window = 100_000
 
     builder.build_follow_up("chat-1", "hi", record=_pressure_record(tmp_path))
     assert not (tmp_path / "sessions" / "chat-1" / "chat_self_state.md").exists()
@@ -1071,7 +1091,7 @@ def test_pressure_stub_does_not_shadow_model_handoff(tmp_path: Path) -> None:
     """A model-authored ## next-self is never overwritten by the stub."""
     builder = _make_builder(tmp_path)
     builder.config.harness.pressure_handoff_enabled = True
-    builder.config.engine.context_window = 1000
+    builder.config.engine.context_window = 100_000
     stub = tmp_path / "sessions" / "chat-1" / "chat_self_state.md"
     stub.parent.mkdir(parents=True)
     original = "# self state\n\n## next-self\n\nI wrote this myself.\n"
@@ -1095,11 +1115,11 @@ def test_build_follow_up_pressure_handoff_one_shot(tmp_path: Path) -> None:
         created_at=time.time(),
         updated_at=time.time(),
         turn_number=5,
-        cumulative_metrics={"total_tokens": 950},
-        last_turn_metrics={"input_tokens": 950},
+        cumulative_metrics={"total_tokens": 72_000},
+        last_turn_metrics={"input_tokens": 72_000},
         pressure_handoff_done=True,
     )
-    builder.config.engine.context_window = 1000
+    builder.config.engine.context_window = 100_000
 
     pctx = builder.build_follow_up("chat-1", "how are you?", record=record)
     assert pctx.force_new_session
@@ -1801,3 +1821,135 @@ def test_build_first_appends_interrupted_turn_to_continuation_anchor(tmp_path: P
     assert pctx.slots.get("continuation") == [continuation, interrupted]
     assert continuation in pctx.prompt
     assert interrupted in pctx.prompt
+
+
+def test_build_follow_up_fresh_resets_cache_dedups_notice_and_applies_wake_budget(
+    tmp_path: Path,
+) -> None:
+    """A forced fresh follow-up reloads persona MEMORY.md, deduplicates the notice, and applies wake_budget."""
+    profile_root = tmp_path / "profile"
+    profile_root.mkdir()
+    (profile_root / "SOUL.md").write_text("# SOUL")
+    (profile_root / "AGENTS.md").write_text("# AGENTS")
+    (profile_root / "MEMORY.md").write_text("Durable persona fact.")
+
+    builder = _make_builder_with_profile_root(tmp_path, profile_root)
+    builder.config.harness.wake_context_token_budget = 500
+    builder.config.engine.context_window = 1000
+
+    # Prime mtime cache via an initial turn.
+    first = builder.build_first("chat-1", "hello", record=None)
+    assert "Durable persona fact." in first.prompt
+
+    record = SessionRecord(
+        chat_id="chat-1",
+        session_number=1,
+        session_id="session-1",
+        model="swe-1-7",
+        persona="test-pilot",
+        cwd=str(tmp_path),
+        created_at=time.time(),
+        updated_at=time.time(),
+        turn_number=5,
+        cumulative_metrics={"total_tokens": 950},
+        last_turn_metrics={"input_tokens": 950},
+    )
+    pctx = builder.build_follow_up("chat-1", "next question", record=record)
+    assert pctx.force_new_session
+    assert pctx.prompt.count("Fresh ACP session for context pressure.") == 1
+    assert "[Wake context budget:" in pctx.prompt
+    assert "Durable persona fact." in pctx.prompt
+
+
+def test_trim_slots_drops_skills_and_cron_before_soul_slots(tmp_path: Path) -> None:
+    builder = _make_builder(tmp_path)
+    slots = {
+        "identity": ["id"],
+        "system_notice": ["notice"],
+        "user": ["hello"],
+        "metrics": ["m"],
+        "memory": ["mem"],
+        "recall": ["rec"],
+        "skills": ["skill " * 2000],
+        "cron": ["cron " * 2000],
+        "self_narrative": ["soul"],
+        "body": ["body"],
+    }
+    trimmed, _prompt = builder._trim_slots_to_budget(slots, None, 50)
+    assert trimmed["skills"] == []
+    assert trimmed["cron"] == []
+    assert trimmed["self_narrative"] == ["soul"]
+    assert trimmed["body"] == ["body"]
+
+
+def test_wake_budget_preserves_plugin_system_notices(tmp_path: Path, monkeypatch) -> None:
+    builder = _make_builder(tmp_path)
+    builder.config.harness.wake_context_token_budget = 800
+    orig_fill = builder.plugin_manager.fill_prompt_slots
+
+    def fake_fill(chat_id, slots, **kwargs):
+        orig_fill(chat_id, slots, **kwargs)
+        slots["system_notice"].append("[Plugin notice: keep me]")
+
+    monkeypatch.setattr(builder.plugin_manager, "fill_prompt_slots", fake_fill)
+
+    record = SessionRecord(
+        chat_id="chat-1",
+        session_number=1,
+        session_id="session-1",
+        model="swe-1-7",
+        persona="test-pilot",
+        cwd=str(tmp_path),
+        created_at=time.time(),
+        updated_at=time.time(),
+        turn_number=3,
+    )
+    pctx = builder.build_first(
+        "chat-1",
+        "hello",
+        record=record,
+        rehydrated=True,
+        rehydration_reason=RehydrationReason.TIMEOUT,
+    )
+    assert "[Wake context budget:" in pctx.prompt
+    assert "[Plugin notice: keep me]" in pctx.prompt
+
+
+def test_token_estimator_prefers_fresh_server_used(tmp_path: Path) -> None:
+    from diploid_agent.context.token_estimator import TokenEstimator
+    from diploid_agent.context_window import ContextWindowResolution
+
+    config = _make_config(tmp_path)
+    res = ContextWindowResolution(
+        model="swe-1-7",
+        session_id="s1",
+        tokens=100_000,
+        source="server",
+        server_usage={"used": 42_000, "size": 100_000},
+        server_usage_state="fresh",
+        server_usage_fresh=True,
+        server_used=42_000,
+    )
+    est = TokenEstimator(config, context_window_resolver=lambda _rec: res)
+    record = SessionRecord(
+        chat_id="chat-1",
+        session_number=1,
+        session_id="s1",
+        model="swe-1-7",
+        persona="test-pilot",
+        cwd=str(tmp_path),
+        created_at=0.0,
+        updated_at=0.0,
+        last_turn_metrics={"input_tokens": 500, "output_tokens": 100},
+    )
+    out = est.estimate_next_prompt_tokens(record, "hello")
+    assert out["last_total"] == 42_000
+
+
+def test_reply_quote_small_limit_stays_within_budget(tmp_path: Path) -> None:
+    builder = _make_builder(tmp_path)
+    trimmed = builder.trim_reply_quote_to("a" * 100, 15)
+    assert trimmed == "a" * 15
+    assert len(trimmed) == 15
+    assert builder.trim_reply_quote_to("a" * 100, 0) == ""
+    assert builder.trim_reply_quote_to("a" * 100, -5) == ""

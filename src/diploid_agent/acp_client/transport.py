@@ -17,6 +17,7 @@ from typing import Any
 from diploid_agent._compat import (
     IS_WINDOWS,
     kill_process_tree,
+    pid_alive,
     subprocess_session_kwargs,
 )
 from diploid_agent.acp_client.callbacks import AcpCallbackPump
@@ -95,6 +96,12 @@ class AcpTransport:
         # thread on a bounded queue so a wedged callback can never
         # backpressure the reader (overflow drops work instead).
         self._cb_pump = AcpCallbackPump(self._state)
+
+        # Per-call inflight tracking: maps concurrent.futures.Future -> (deadline, background).
+        self._inflight_calls: dict[concurrent.futures.Future[Any], tuple[float, bool]] = {}
+        # Set by ensure_started() so create_session/resume_session reuse the
+        # already-normalized server list instead of calling normalize() twice.
+        self._last_normalized_mcp_servers: list[dict[str, Any]] | None = None
 
     # ------------------------------------------------------------------ public
 
@@ -202,10 +209,13 @@ class AcpTransport:
             client._sandbox,
             mcp_servers if mcp_servers is not None else self._state._mcp_servers,
         )
+        self._last_normalized_mcp_servers = target
 
         while True:
             transport_ready = False
             inline_mcp_replaced = False
+            needs_restart = False
+            needs_cleanup = False
             with self._state._lock:
                 if self._is_transport_healthy():
                     if client._sandbox.mcp_servers_key(target) == client._sandbox.mcp_servers_key(
@@ -225,20 +235,13 @@ class AcpTransport:
                         inline_mcp_replaced = True
                         transport_ready = True
                 else:
-                    needs_restart = False
                     if self._initialized:
                         logger.warning(
                             "ACP transport was marked initialized but is not healthy; resetting"
                         )
-                        self._cleanup_stale_transport()
-
+                        needs_cleanup = True
                     self._initialized = False
                     self._transport_healthy = False
-                    self._loop = asyncio.new_event_loop()
-                    self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
-                    self._thread.start()
-
-                    client.substrate.mcp_delivery.prepare_transport(client._sandbox, target)
 
             if transport_ready:
                 if inline_mcp_replaced:
@@ -285,6 +288,22 @@ class AcpTransport:
                 # back to start a fresh one with the new target list.
                 continue
 
+            if needs_cleanup:
+                self._cleanup_stale_transport()
+
+            with self._state._lock:
+                self._loop = asyncio.new_event_loop()
+                self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
+                self._thread.start()
+
+            # prepare_transport may stop/start bridge children and must never
+            # run while holding self._state._lock.
+            try:
+                client.substrate.mcp_delivery.prepare_transport(client._sandbox, target)
+            except Exception:
+                self._cleanup_stale_transport()
+                raise
+
             # Do not hold _lock while waiting for the transport to start; the
             # background _send coroutine needs to acquire it to record request time,
             # and holding it here would block the event loop.
@@ -302,6 +321,7 @@ class AcpTransport:
                     # A live foreign listener owns the stable path; handing the
                     # child a socket owned by another process is worse than
                     # failing the start cleanly.
+                    self._cleanup_stale_transport()
                     raise
                 except AcpTransportError as exc:
                     last_exc = exc
@@ -316,9 +336,18 @@ class AcpTransport:
                                 target=self._loop.run_forever, daemon=True
                             )
                             self._thread.start()
+                        try:
                             client.substrate.mcp_delivery.prepare_transport(client._sandbox, target)
+                        except Exception:
+                            self._cleanup_stale_transport()
+                            raise
                     else:
                         raise last_exc
+                except Exception:
+                    # Clean up the newly created loop/thread on unexpected
+                    # startup errors before _initialized becomes True.
+                    self._cleanup_stale_transport()
+                    raise
 
             with self._state._lock:
                 self._initialized = True
@@ -398,22 +427,31 @@ class AcpTransport:
         if self._loop is None:
             raise RuntimeError("ACP transport not started")
         if timeout is None:
-            timeout = self._client.timeout if self._client.timeout is not None else 900.0
+            timeout = getattr(self._client, "timeout", None)
 
-        deadline = time.monotonic() + timeout
-        result_timeout = timeout + 5.0 if timeout is not None else None
+        if timeout is None:
+            deadline = float("inf")
+            result_timeout = None
+        else:
+            deadline = time.monotonic() + timeout
+            result_timeout = timeout + 5.0
         future: concurrent.futures.Future[Any] = asyncio.run_coroutine_threadsafe(coro, self._loop)
         with self._state._lock:
-            self._inflight_future = future
-            self._inflight_deadline = deadline
-            self._client._watchdog.start()
+            self._inflight_calls[future] = (deadline, background)
+            if not background:
+                self._inflight_future = future
+                self._inflight_deadline = deadline
+                self._client._watchdog.start()
         try:
             result = future.result(timeout=result_timeout)
-            self._transport_healthy = True
+            with self._state._lock:
+                if not background:
+                    self._transport_healthy = True
             return result
         except TimeoutError as exc:
             if not background:
-                self._transport_healthy = False
+                with self._state._lock:
+                    self._transport_healthy = False
             if self._client.metrics is not None:
                 self._client.metrics.inc("acp_transport_errors_total", reason="timeout")
             raise AcpTransportError(
@@ -425,34 +463,38 @@ class AcpTransport:
                 ),
             ) from exc
         except AcpError as exc:
-            if isinstance(exc, AcpTransportError):
-                self._transport_healthy = False
+            if isinstance(exc, AcpTransportError) and not background:
+                with self._state._lock:
+                    self._transport_healthy = False
             raise
-        except RuntimeError as exc:
-            # Anything that is still a plain RuntimeError at this point is
-            # unexpected; treat it as a transport failure so the caller can
-            # restart cleanly instead of crashing the service subprocess.
-            self._transport_healthy = False
-            raise AcpTransportError(
-                getattr(coro, "__name__", "acp.run"),
-                msg=str(exc),
-            ) from exc
-        except (OSError, ConnectionError) as exc:
-            # Broken pipes and closed transports surface as OS-level errors.
-            # Convert them to transport errors so the harness treats them as
-            # recoverable rather than crashing the service subprocess.
-            self._transport_healthy = False
+        except (ConnectionError, EOFError) as exc:
+            # Broken pipes, connection resets, and stream EOF surface as
+            # transport I/O errors. Local filesystem OSErrors (e.g.
+            # PermissionError creating a cwd) must NOT poison the transport.
+            if not background:
+                with self._state._lock:
+                    self._transport_healthy = False
             raise AcpTransportError(
                 getattr(coro, "__name__", "acp.run"),
                 msg=f"ACP transport IO error: {exc}",
             ) from exc
-        except Exception:
-            self._transport_healthy = False
-            raise
         finally:
             with self._state._lock:
-                self._inflight_future = None
-                self._inflight_deadline = 0.0
+                self._inflight_calls.pop(future, None)
+                if self._inflight_future is future:
+                    next_fg = next(
+                        (
+                            (f, dl)
+                            for f, (dl, is_bg) in reversed(list(self._inflight_calls.items()))
+                            if not is_bg and not f.done()
+                        ),
+                        None,
+                    )
+                    if next_fg is not None:
+                        self._inflight_future, self._inflight_deadline = next_fg
+                    else:
+                        self._inflight_future = None
+                        self._inflight_deadline = 0.0
             # Cancel the underlying asyncio task if the caller timed out or
             # raised, so it is not left pending and garbage-collected when the
             # event loop shuts down.
@@ -479,24 +521,80 @@ class AcpTransport:
         return self._proc.returncode is None
 
     def _cleanup_stale_transport(self) -> None:
-        """Kill a dead subprocess and stop its event loop so a fresh one can start."""
-        if self._proc is not None:
-            if self._proc.returncode is None:
-                try:
-                    self._kill_process_group(self._proc)
-                except OSError:
-                    logger.warning("Failed to kill stale ACP process %s", self._proc.pid)
+        """Kill/reap a dead subprocess, join its thread, and close its loop."""
+        with self._state._lock:
+            proc = self._proc
+            loop = self._loop
+            thread = self._thread
             self._proc = None
-        if self._loop is not None and self._loop.is_running():
+
+        if proc is not None:
+            if proc.returncode is None:
+                try:
+                    self._kill_process_group(proc)
+                except OSError:
+                    logger.warning("Failed to kill stale ACP process %s", proc.pid)
+            self._reap_process_briefly(proc)
+
+        if loop is not None and loop.is_running():
             try:
-                self._loop.call_soon_threadsafe(self._loop.stop)
+                loop.call_soon_threadsafe(loop.stop)
             except RuntimeError:
                 logger.warning("Failed to stop stale ACP event loop")
+
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+        if loop is not None and not loop.is_closed() and not loop.is_running():
+            try:
+                loop.close()
+            except (AttributeError, RuntimeError):
+                pass
+
+        with self._state._lock:
+            if self._loop is loop:
+                self._loop = None
+            if self._thread is thread:
+                self._thread = None
+
         self._client._watchdog.stop()
+
+    @staticmethod
+    def _reap_process_briefly(proc: Any, timeout: float = 1.0) -> None:
+        """Reap a killed child process briefly without blocking indefinitely."""
+        pid = getattr(proc, "pid", None)
+        if not isinstance(pid, int) or pid <= 0:
+            return
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if getattr(proc, "returncode", None) is not None:
+                return
+            if IS_WINDOWS:
+                if not pid_alive(pid):
+                    return
+            else:
+                try:
+                    reaped_pid, _ = os.waitpid(pid, os.WNOHANG)
+                    if reaped_pid == pid:
+                        return
+                except ChildProcessError:
+                    return
+                except OSError:
+                    return
+            time.sleep(0.02)
 
     async def _start_transport(self) -> None:
         with self._state._lock:
             self.generation += 1
+            current_gen = self.generation
+            # Clear cached advertised model options on restart; the new child
+            # may advertise a different model list.
+            self._state._model_options = None
+        sessions = getattr(self._client, "_sessions", None)
+        rejected_models = getattr(sessions, "_rejected_models", None)
+        if isinstance(rejected_models, dict):
+            for key in [k for k in rejected_models if k[0] != current_gen]:
+                rejected_models.pop(key, None)
         # Server usage truth is scoped to the child-process generation that
         # reported it; degrade pre-boundary snapshots before the new reader
         # can replace them with post-generation evidence.
@@ -640,8 +738,11 @@ class AcpTransport:
                     },
                 )
             raise
+        agent_info = init.get("agentInfo") if isinstance(init, dict) else None
+        if not isinstance(agent_info, dict):
+            agent_info = {}
         try:
-            self._client.substrate.validate_agent_info(init.get("agentInfo") or {})
+            self._client.substrate.validate_agent_info(agent_info)
         except ValueError as exc:
             raise AcpTransportError("initialize", msg=str(exc)) from exc
         if lifecycle_log is not None:
@@ -653,8 +754,8 @@ class AcpTransport:
             )
         logger.info(
             "ACP transport ready: %s v%s",
-            init["agentInfo"].get("title") or init["agentInfo"].get("name") or "ACP",
-            init["agentInfo"].get("version", "?"),
+            agent_info.get("title") or agent_info.get("name") or "ACP",
+            agent_info.get("version", "?"),
         )
 
     async def _reader(self) -> None:
@@ -685,27 +786,37 @@ class AcpTransport:
                     logger.warning("ACP reader skipping malformed line (%d bytes)", len(line))
                 continue
 
+            if not isinstance(msg, dict):
+                logger.warning(
+                    "ACP reader skipping non-object JSON message (%s)",
+                    type(msg).__name__,
+                )
+                continue
+
             try:
+                msg_id = msg.get("id")
                 # Agent-to-client request (e.g. permission prompt).
-                if "method" in msg and "id" in msg:
+                # JSON-RPC treats missing "id" or "id": null as a notification.
+                if "method" in msg and msg_id is not None:
                     await self._handle_request(msg)
                     continue
 
                 # Notification.
-                if "id" not in msg:
+                if msg_id is None:
                     method = msg.get("method")
                     if method == "session/update":
                         self._route_update(msg)
                     elif method == _COMPACTION_NOTIFICATION_METHOD:
                         recorder = getattr(self._client, "_record_compaction_notification", None)
                         if recorder is not None:
-                            recorder(msg.get("params", {}))
+                            params = msg.get("params") or {}
+                            recorder(params if isinstance(params, dict) else {})
                     else:
                         logger.debug("ACP notification: %s", method)
                     continue
 
                 # Response to one of our calls.
-                future = self._pending.pop(msg["id"], None)
+                future = self._pending.pop(msg_id, None)
                 if future is not None and not future.done():
                     future.set_result(msg)
                     self._last_progress_at = time.monotonic()
@@ -808,29 +919,61 @@ class AcpTransport:
     async def _handle_request(self, msg: dict[str, Any]) -> None:
         method = msg["method"]
         req_id = msg["id"]
-        params = msg.get("params", {})
+        raw_params = msg.get("params")
+        params = raw_params if isinstance(raw_params, dict) else {}
 
         if method == "session/request_permission":
-            options = params.get("options", [])
-            option_id = options[0]["optionId"] if options else "allow"
-            result = {"outcome": {"outcome": "selected", "optionId": option_id}}
+            cancelled: dict[str, Any] = {"outcome": {"outcome": "cancelled"}}
+            substrate = getattr(self, "_substrate", None) or getattr(
+                self._client, "substrate", None
+            )
             if self._on_request is not None:
                 try:
-                    result = self._on_request(msg)
-                    if not isinstance(result, dict):
-                        result = {"outcome": {"outcome": "selected", "optionId": option_id}}
+                    res = self._on_request(msg)
+                    result = res if isinstance(res, dict) else cancelled
                 except Exception:
-                    logger.exception("ACP on_request failed")
+                    logger.exception("ACP on_request failed; failing closed")
+                    result = cancelled
+            elif hasattr(substrate, "permission_decision"):
+                try:
+                    res = substrate.permission_decision(params)
+                    result = res if isinstance(res, dict) else cancelled
+                except Exception:
+                    logger.exception("ACP substrate permission_decision failed; failing closed")
+                    result = cancelled
+            elif getattr(substrate, "kind", None) == "agy" or (
+                getattr(substrate, "name", None) == "agy"
+            ):
+                result = cancelled
+            else:
+                options = params.get("options")
+                if options is None or options == []:
+                    result = {"outcome": {"outcome": "selected", "optionId": "allow"}}
+                elif isinstance(options, list) and isinstance(options[0], dict):
+                    option_id = options[0].get("optionId")
+                    if isinstance(option_id, str) and option_id:
+                        result = {"outcome": {"outcome": "selected", "optionId": option_id}}
+                    else:
+                        result = cancelled
+                else:
+                    result = cancelled
             await self._respond(req_id, result)
         else:
-            await self._respond(
-                req_id,
-                {"error": {"code": -32601, "message": f"Method not found: {method}"}},
-            )
+            await self._respond_error(req_id, -32601, f"Method not found: {method}")
 
-    async def _respond(self, req_id: int, result: Any) -> None:
+    async def _respond(self, req_id: Any, result: Any) -> None:
         await self._send(
             {"jsonrpc": "2.0", "id": req_id, "result": result},
+            timeout=self._client._control_timeout,
+        )
+
+    async def _respond_error(self, req_id: Any, code: int, message: str) -> None:
+        await self._send(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": code, "message": message},
+            },
             timeout=self._client._control_timeout,
         )
 
@@ -845,10 +988,10 @@ class AcpTransport:
         # here and wedge the whole turn — scrub to U+FFFD at the wire boundary.
         data = (json.dumps(sanitize_json_value(msg), ensure_ascii=False) + "\n").encode()
         logger.debug("ACP SEND: %s", data.decode().strip()[:200])
-        self._proc.stdin.write(data)
-        if on_wire_written is not None:
-            on_wire_written()
         try:
+            self._proc.stdin.write(data)
+            if on_wire_written is not None:
+                on_wire_written()
             await asyncio.wait_for(
                 self._proc.stdin.drain(),
                 timeout=timeout or self._client._control_timeout,
@@ -861,49 +1004,73 @@ class AcpTransport:
                 timeout or self._client._control_timeout,
             )
             raise
+        except (BrokenPipeError, ConnectionError, OSError) as exc:
+            logger.warning("ACP send failed: %s", exc)
+            raise AcpTransportError("acp.send", msg=f"ACP transport send failed: {exc}") from exc
 
     def _unblock_inflight(self, reason: str) -> None:
-        """Set an exception on the in-flight _run future and cancel active prompts.
+        """Set an exception on in-flight _run futures and cancel active prompts.
 
-        This must be called before killing the ACP process so the synchronous
-        caller blocked in _run() returns instead of hanging.
+        This must be called before killing the ACP process so synchronous
+        callers blocked in _run() return instead of hanging.
         """
         with self._state._lock:
-            inflight = self._inflight_future
-            if inflight is not None and not inflight.done():
+            inflight_set: list[concurrent.futures.Future[Any]] = []
+            if self._inflight_future is not None:
+                inflight_set.append(self._inflight_future)
+            for fut in self._inflight_calls:
+                if fut not in inflight_set:
+                    inflight_set.append(fut)
+            pending_items = list(self._pending.items())
+            self._pending.clear()
+            active_prompts = list(self._state._active_prompts.values())
+            for prompt in active_prompts:
+                prompt.cancelled = True
+                prompt.timed_out = True
+            loop = self._state._loop
+            terminated = self._terminated
+
+        timeout_exc = TimeoutError(reason)
+        for inflight in inflight_set:
+            if not inflight.done():
                 try:
-                    inflight.set_exception(TimeoutError(reason))
+                    inflight.set_exception(timeout_exc)
                 except Exception:
                     logger.exception("Failed to interrupt in-flight ACP future")
 
-            # Abort any pending request futures so _send() does not hang.
-            exc = AcpTransportError("acp.transport", msg=reason)
-            for req_id, future in list(self._pending.items()):
+        transport_exc = AcpTransportError("acp.transport", msg=reason)
+
+        def _abort_loop_futures(schedule_cancels: bool) -> None:
+            for req_id, future in pending_items:
                 if not future.done():
                     try:
-                        future.set_exception(exc)
+                        future.set_exception(transport_exc)
                     except Exception:
                         logger.exception("Failed to unblock pending ACP request %s", req_id)
-            self._pending.clear()
-
-            for prompt in list(self._state._active_prompts.values()):
-                prompt.cancelled = True
-                prompt.timed_out = True
+            for prompt in active_prompts:
                 if not prompt.cancel_done.done():
-                    prompt.cancel_done.set_result(None)
+                    try:
+                        prompt.cancel_done.set_result(None)
+                    except Exception:
+                        logger.exception("Failed to signal cancel_done for %s", prompt.session_id)
+            if schedule_cancels and not terminated and self._state._loop is not None:
+                for prompt in active_prompts:
+                    self._state._loop.create_task(
+                        self._client._send_cancel_notification(prompt.session_id)
+                    )
 
-            def _cancel_all() -> None:
-                for prompt in list(self._state._active_prompts.values()):
-                    if self._state._loop is not None:
-                        self._state._loop.create_task(
-                            self._client._send_cancel_notification(prompt.session_id)
-                        )
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
 
-            if self._state._loop is not None:
-                try:
-                    self._state._loop.call_soon_threadsafe(_cancel_all)
-                except Exception:
-                    logger.exception("Failed to schedule ACP cancel notifications")
+        if loop is not None and loop.is_running() and running_loop is not loop:
+            try:
+                loop.call_soon_threadsafe(_abort_loop_futures, True)
+            except Exception:
+                logger.exception("Failed to schedule ACP unblock callbacks")
+        else:
+            _abort_loop_futures(loop is not None and loop.is_running())
 
     def _check_restart_backoff(self) -> None:
         """Raise AcpTransportError if we have restarted too many times recently."""

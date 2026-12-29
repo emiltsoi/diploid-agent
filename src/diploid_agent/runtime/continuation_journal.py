@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from diploid_agent._compat import fcntl
+from diploid_agent._compat import fcntl, fsync_dir
 from diploid_agent.sanitize import sanitize_json_value
 
 logger = logging.getLogger(__name__)
@@ -74,11 +74,7 @@ class ContinuationJournal:
             f.flush()
             os.fsync(f.fileno())
         if created:
-            dir_fd = os.open(self._path.parent, os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
+            fsync_dir(self._path.parent)
 
     def terminal_outcome(self, wake_id: str) -> dict[str, Any] | None:
         """Return the first terminal row for ``wake_id``, or ``None``.

@@ -501,3 +501,503 @@ def test_agy_shared_operator_spawn_env_and_argv_are_allowlisted(
     profile = (seat_root.resolve() / "profile.sb").read_text()
     assert f'(subpath "{operator_home.resolve() / ".gemini"}")' in profile
     assert not (seat_root.resolve() / "home").exists()
+
+
+# ------------------------------------------------------------------ Wave 1B tests
+
+
+async def _capture_handle_request(
+    transport: AcpTransport, msg: dict[str, Any]
+) -> list[dict[str, Any]]:
+    sent: list[dict[str, Any]] = []
+    transport._client._control_timeout = 30.0
+
+    async def fake_send(payload: dict[str, Any], timeout: float | None = None, **kw: Any) -> None:
+        sent.append(payload)
+
+    transport._send = fake_send  # type: ignore[method-assign]
+    await transport._handle_request(msg)
+    return sent
+
+
+def test_handle_request_permission_fails_closed_when_callback_raises() -> None:
+    def boom(_msg: dict[str, Any]) -> Any:
+        raise RuntimeError("callback exploded")
+
+    transport = AcpTransport(FakeClient(), on_request=boom)
+    sent = asyncio.run(
+        _capture_handle_request(
+            transport,
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "session/request_permission",
+                "params": {"options": [{"optionId": "allow_once"}]},
+            },
+        )
+    )
+    assert sent == [{"jsonrpc": "2.0", "id": 7, "result": {"outcome": {"outcome": "cancelled"}}}]
+
+
+def test_handle_request_permission_fails_closed_on_non_dict_callback_result() -> None:
+    transport = AcpTransport(FakeClient(), on_request=lambda _msg: "not-a-dict")
+    sent = asyncio.run(
+        _capture_handle_request(
+            transport,
+            {
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "session/request_permission",
+                "params": {"options": [{"optionId": "allow_once"}]},
+            },
+        )
+    )
+    assert sent == [{"jsonrpc": "2.0", "id": 8, "result": {"outcome": {"outcome": "cancelled"}}}]
+
+
+def test_handle_request_permission_delegates_to_substrate_decision() -> None:
+    client = FakeClient()
+
+    class _DecidingSubstrate:
+        def permission_decision(self, params: dict[str, Any]) -> dict[str, Any]:
+            return {"outcome": {"outcome": "selected", "optionId": params["pick"]}}
+
+    client.substrate = _DecidingSubstrate()  # type: ignore[assignment]
+    transport = AcpTransport(client, on_request=None)
+    sent = asyncio.run(
+        _capture_handle_request(
+            transport,
+            {
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "session/request_permission",
+                "params": {"pick": "deny_all"},
+            },
+        )
+    )
+    assert sent == [
+        {
+            "jsonrpc": "2.0",
+            "id": 9,
+            "result": {"outcome": {"outcome": "selected", "optionId": "deny_all"}},
+        }
+    ]
+
+
+@pytest.mark.parametrize("attr,value", [("kind", "agy"), ("name", "agy")])
+def test_handle_request_permission_agy_fails_closed_without_callback(attr: str, value: str) -> None:
+    client = FakeClient()
+    client.substrate = type("_AgyStub", (), {attr: value})()  # type: ignore[assignment]
+    transport = AcpTransport(client, on_request=None)
+    sent = asyncio.run(
+        _capture_handle_request(
+            transport,
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "session/request_permission",
+                "params": {"options": [{"optionId": "allow_once"}]},
+            },
+        )
+    )
+    assert sent == [{"jsonrpc": "2.0", "id": 10, "result": {"outcome": {"outcome": "cancelled"}}}]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["not-a-dict"],
+        [{}],
+        [{"optionId": 123}],
+        [{"optionId": ""}],
+        "not-a-list",
+    ],
+)
+def test_handle_request_permission_malformed_options_fail_closed(options: Any) -> None:
+    client = FakeClient()
+    client.substrate = object()  # type: ignore[assignment]
+    transport = AcpTransport(client, on_request=None)
+    sent = asyncio.run(
+        _capture_handle_request(
+            transport,
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "session/request_permission",
+                "params": {"options": options},
+            },
+        )
+    )
+    assert sent == [{"jsonrpc": "2.0", "id": 11, "result": {"outcome": {"outcome": "cancelled"}}}]
+
+
+def test_handle_request_unknown_method_uses_top_level_jsonrpc_error() -> None:
+    transport = _make_transport()
+    sent = asyncio.run(
+        _capture_handle_request(
+            transport,
+            {"jsonrpc": "2.0", "id": 42, "method": "agent/does_not_exist", "params": None},
+        )
+    )
+    assert sent == [
+        {
+            "jsonrpc": "2.0",
+            "id": 42,
+            "error": {"code": -32601, "message": "Method not found: agent/does_not_exist"},
+        }
+    ]
+    assert "result" not in sent[0]
+
+
+def test_start_transport_tolerates_missing_agent_info(monkeypatch: Any) -> None:
+    transport = _make_transport()
+    transport._loop = asyncio.new_event_loop()
+
+    async def fake_call(method: str, params: Any, timeout: float | None = None) -> Any:
+        return {"protocolVersion": 1, "agentInfo": None}
+
+    monkeypatch.setattr(transport, "call", fake_call)
+    monkeypatch.setattr(transport, "_reader", _noop)
+    monkeypatch.setattr(transport, "_stderr_drain", _noop)
+
+    async def fake_create_subprocess_exec(*args: Any, **kwargs: Any) -> Any:
+        return FakeProcess(returncode=None)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+    try:
+        asyncio.run(transport._start_transport())
+    finally:
+        transport._loop.close()
+
+
+def test_reader_skips_non_dict_and_treats_null_id_as_notification() -> None:
+    class _Stdout:
+        def __init__(self, lines: list[bytes]) -> None:
+            self._lines = list(lines)
+
+        async def readline(self) -> bytes:
+            return self._lines.pop(0) if self._lines else b""
+
+    class _Proc:
+        def __init__(self, lines: list[bytes]) -> None:
+            self.stdout = _Stdout(lines)
+            self.returncode = None
+
+    handled_requests: list[dict[str, Any]] = []
+    routed_updates: list[dict[str, Any]] = []
+
+    transport = _make_transport()
+    transport._proc = _Proc(
+        [
+            b"[1, 2, 3]\n",
+            b'"hello"\n',
+            b'{"jsonrpc": "2.0", "id": null, "method": "session/update", "params": null}\n',
+            b'{"jsonrpc": "2.0", "id": 1, "method": "session/request_permission", "params": null}\n',
+        ]
+    )
+
+    async def fake_handle(msg: dict[str, Any]) -> None:
+        handled_requests.append(msg)
+
+    transport._handle_request = fake_handle  # type: ignore[method-assign]
+    transport._route_update = routed_updates.append  # type: ignore[method-assign]
+
+    asyncio.run(transport._reader())
+    assert len(routed_updates) == 1
+    assert len(handled_requests) == 1
+    assert handled_requests[0]["id"] == 1
+
+
+def test_run_background_does_not_clobber_foreground_inflight_or_health() -> None:
+    import threading
+
+    client = FakeClient()
+    client.timeout = 10.0
+    watchdog_starts = 0
+
+    class _CountingWatchdog:
+        def start(self) -> None:
+            nonlocal watchdog_starts
+            watchdog_starts += 1
+
+        def stop(self) -> None:
+            pass
+
+    client._watchdog = _CountingWatchdog()  # type: ignore[assignment]
+    transport = AcpTransport(client)
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    transport._loop = loop
+    transport._thread = thread
+    transport._transport_healthy = False
+
+    fg_entered = threading.Event()
+    fg_release = threading.Event()
+
+    async def fg_coro() -> str:
+        fg_entered.set()
+        while not fg_release.is_set():
+            await asyncio.sleep(0.01)
+        return "fg"
+
+    async def bg_coro() -> str:
+        return "bg"
+
+    fg_result: list[str] = []
+    fg_thread = threading.Thread(
+        target=lambda: fg_result.append(transport.run(fg_coro(), timeout=5.0, background=False))
+    )
+    try:
+        fg_thread.start()
+        assert fg_entered.wait(timeout=2.0)
+        fg_future = transport._inflight_future
+        fg_deadline = transport._inflight_deadline
+        assert fg_future is not None
+        assert watchdog_starts == 1
+
+        # Background call finishes while foreground is running and unhealthy.
+        transport._transport_healthy = False
+        assert transport.run(bg_coro(), timeout=5.0, background=True) == "bg"
+
+        # Foreground tracking, watchdog count, and health stay untouched.
+        assert transport._inflight_future is fg_future
+        assert transport._inflight_deadline == fg_deadline
+        assert transport._transport_healthy is False
+        assert watchdog_starts == 1
+
+        fg_release.set()
+        fg_thread.join(timeout=2.0)
+        assert fg_result == ["fg"]
+        assert transport._inflight_future is None
+    finally:
+        fg_release.set()
+        fg_thread.join(timeout=2.0)
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=2.0)
+        loop.close()
+
+
+def test_run_preserves_unbounded_timeout_none() -> None:
+    import math
+    import threading
+
+    client = FakeClient()
+    client.timeout = None
+    transport = AcpTransport(client)
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    transport._loop = loop
+    transport._thread = thread
+    observed_deadlines: list[float] = []
+
+    async def coro() -> str:
+        await asyncio.sleep(0.05)
+        observed_deadlines.append(transport._inflight_deadline)
+        return "ok"
+
+    try:
+        assert transport.run(coro(), timeout=None) == "ok"
+        assert observed_deadlines and math.isinf(observed_deadlines[0])
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=2.0)
+        loop.close()
+
+
+@pytest.mark.parametrize(
+    "exc_cls,expect_healthy",
+    [
+        (ValueError, True),
+        (PermissionError, True),
+        (BrokenPipeError, False),
+        (EOFError, False),
+    ],
+)
+def test_run_health_only_poisoned_by_transport_errors(
+    exc_cls: type[Exception], expect_healthy: bool
+) -> None:
+    import threading
+
+    client = FakeClient()
+    client.timeout = 5.0
+    transport = AcpTransport(client)
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    transport._loop = loop
+    transport._thread = thread
+    transport._transport_healthy = True
+
+    async def failing() -> None:
+        raise exc_cls("boom")
+
+    try:
+        with pytest.raises((exc_cls, AcpTransportError)):
+            transport.run(failing(), timeout=5.0)
+        assert transport._transport_healthy is expect_healthy
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=2.0)
+        loop.close()
+
+
+def test_unblock_inflight_skips_cancel_when_terminated_and_uses_threadsafe() -> None:
+    import threading
+
+    transport = _make_transport()
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    transport._loop = loop
+    transport._terminated = True
+
+    cancels: list[str] = []
+
+    async def fake_cancel(session_id: str) -> None:
+        cancels.append(session_id)
+
+    transport._client._send_cancel_notification = fake_cancel  # type: ignore[attr-defined]
+    fut_box: list[asyncio.Future[Any]] = []
+    cancel_box: list[asyncio.Future[Any]] = []
+    ready = threading.Event()
+
+    def _create_futs() -> None:
+        fut_box.append(loop.create_future())
+        cancel_box.append(loop.create_future())
+        ready.set()
+
+    loop.call_soon_threadsafe(_create_futs)
+    assert ready.wait(timeout=2.0)
+
+    transport._pending[1] = fut_box[0]
+    prompt: Any = type(
+        "Prompt",
+        (),
+        {
+            "session_id": "s-term",
+            "cancelled": False,
+            "timed_out": False,
+            "cancel_done": cancel_box[0],
+        },
+    )()
+    transport._client._active_prompts["s-term"] = prompt
+
+    fg_fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+    bg_fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+    transport._inflight_future = fg_fut
+    transport._inflight_calls[bg_fut] = (time.monotonic() + 10.0, True)
+
+    try:
+        transport._unblock_inflight("terminated")
+        assert fg_fut.done() and isinstance(fg_fut.exception(), TimeoutError)
+        assert bg_fut.done() and isinstance(bg_fut.exception(), TimeoutError)
+
+        done_evt = threading.Event()
+        loop.call_soon_threadsafe(done_evt.set)
+        assert done_evt.wait(timeout=2.0)
+
+        assert fut_box[0].done()
+        assert cancel_box[0].done()
+        assert cancels == []
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=2.0)
+        loop.close()
+
+
+def test_ensure_started_does_not_hold_state_lock_across_prepare_transport() -> None:
+    import threading
+
+    client = FakeClient()
+    lock_held_during_prepare: list[bool] = []
+
+    class _CheckingDelivery:
+        restart_on_drift = True
+
+        def normalize(self, sandbox: Any, servers: Any) -> list[dict[str, Any]]:
+            return list(servers or [])
+
+        def prepare_transport(self, sandbox: Any, servers: Any) -> None:
+            # From another thread, try acquiring _state._lock non-blocking.
+            acquired: list[bool] = []
+
+            def _probe() -> None:
+                got = client._state._lock.acquire(blocking=False)
+                acquired.append(got)
+                if got:
+                    client._state._lock.release()
+
+            t = threading.Thread(target=_probe)
+            t.start()
+            t.join(timeout=2.0)
+            lock_held_during_prepare.append(not acquired[0])
+
+    class _DummySubstrate:
+        mcp_delivery = _CheckingDelivery()
+
+    class _DummyControl:
+        socket_path = Path("/tmp/none")
+
+        def ensure_listening(self) -> None:
+            pass
+
+    client.substrate = _DummySubstrate()  # type: ignore[assignment]
+    client._control = _DummyControl()  # type: ignore[attr-defined]
+    transport = AcpTransport(client)
+
+    async def boom_start() -> None:
+        raise ValueError("non-transport failure")
+
+    client._start_transport = boom_start  # type: ignore[attr-defined]
+    client.close = lambda: None  # type: ignore[attr-defined]
+
+    with pytest.raises(ValueError, match="non-transport failure"):
+        transport.ensure_started()
+
+    assert lock_held_during_prepare == [False]
+    # Loop and thread must be cleaned up on non-AcpTransportError startup failure.
+    assert transport._loop is None
+    assert transport._thread is None
+
+
+def test_callback_pump_fresh_queue_per_start() -> None:
+    import threading
+
+    from diploid_agent.acp_client.callbacks import AcpCallbackPump
+
+    state = AcpClientState()
+    pump = AcpCallbackPump(state)
+
+    pump.start()
+    first_queue = pump._cb_queue
+    first_thread = pump._cb_thread
+    assert first_thread is not None
+
+    pump.start()
+    second_queue = pump._cb_queue
+    second_thread = pump._cb_thread
+    assert second_queue is not first_queue
+    assert second_thread is not None
+
+    ran: list[str] = []
+    done = threading.Event()
+    pump._dispatch_cb(lambda v: (ran.append(v), done.set()), "gen2")
+    assert done.wait(timeout=2.0)
+    assert ran == ["gen2"]
+
+    first_queue.put_nowait(None)
+    second_queue.put_nowait(None)
+    first_thread.join(timeout=2.0)
+    second_thread.join(timeout=2.0)
+
+
+def test_callback_pump_route_update_tolerates_null_params_and_update() -> None:
+    from diploid_agent.acp_client.callbacks import AcpCallbackPump
+
+    state = AcpClientState()
+    pump = AcpCallbackPump(state)
+    pump._route_update({"method": "session/update", "params": None})
+    pump._route_update({"method": "session/update", "params": {"sessionId": "s-1", "update": None}})
+    assert state._session_replay.get("s-1") == [{}]

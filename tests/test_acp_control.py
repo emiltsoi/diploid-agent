@@ -426,3 +426,84 @@ def test_restart_requires_control_token() -> None:
         assert calls == [(name, "test")]
     finally:
         listener.close()
+
+
+def test_unknown_action_rejected_without_auth() -> None:
+    """Unknown control actions must be rejected, not acknowledged as ok."""
+    name = _name()
+    listener = _listener(name, [])
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(5.0)
+            s.connect(str(listener.socket_path))
+            s.sendall(json.dumps({"action": "bogus_action"}).encode("utf-8"))
+            ack = json.loads(s.recv(1024).decode("utf-8"))
+        assert ack["status"] == "rejected: unknown action"
+    finally:
+        listener.close()
+
+
+def test_socket_file_permissions_are_0600() -> None:
+    name = _name()
+    listener = _listener(name, [])
+    try:
+        mode = stat.S_IMODE(listener.socket_path.stat().st_mode)
+        assert mode == 0o600
+    finally:
+        listener.close()
+
+
+def test_fragmented_request_is_reassembled() -> None:
+    """A JSON request split across small sends must be reassembled."""
+    name = _name()
+    calls: list = []
+    listener = _listener(name, calls)
+    try:
+        payload = json.dumps(
+            {
+                "action": "restart_service",
+                "service": name,
+                "reason": "frag",
+                "token": listener._token,
+            }
+        ).encode("utf-8")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(5.0)
+            s.connect(str(listener.socket_path))
+            s.sendall(payload[:15])
+            time.sleep(0.05)
+            s.sendall(payload[15:])
+            ack = json.loads(s.recv(1024).decode("utf-8"))
+        assert ack["status"] == "ok"
+        assert calls == [(name, "frag")]
+    finally:
+        listener.close()
+
+
+def test_oversized_request_is_rejected() -> None:
+    name = _name()
+    listener = _listener(name, [])
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(5.0)
+            s.connect(str(listener.socket_path))
+            s.sendall(b"x" * (control_mod._MAX_REQUEST_BYTES + 100))
+            ack = json.loads(s.recv(1024).decode("utf-8"))
+        assert ack["status"] == "rejected: request too large"
+    finally:
+        listener.close()
+
+
+def test_non_dir_control_path_rejected() -> None:
+    name = _name()
+    listener = _listener(name, [])
+    try:
+        listener.close()
+        parent = listener.socket_path.parent
+        shutil.rmtree(parent, ignore_errors=True)
+        parent.write_text("not a dir")
+        with pytest.raises(ControlSocketInUseError):
+            listener._ensure_control_dir_permissions()
+    finally:
+        listener.socket_path.parent.unlink(missing_ok=True)
+        listener.close()

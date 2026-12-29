@@ -20,8 +20,9 @@ from diploid_agent.plan.models import TaskType
 class Secrets(BaseModel):
     windsurf_api_key: str | None = Field(None, alias="WINDSURF_API_KEY", repr=False)
     harness_api_key: str | None = Field(None, alias="HARNESS_API_KEY", repr=False)
+    acp_api_key: str | None = Field(None, alias="ACP_API_KEY", repr=False)
 
-    @field_validator("windsurf_api_key", "harness_api_key")
+    @field_validator("windsurf_api_key", "harness_api_key", "acp_api_key")
     @classmethod
     def strip_secret(cls, v: str | None) -> str | None:
         return v.strip() if v is not None else None
@@ -739,6 +740,17 @@ class EngineConfig(BaseModel):
     def expand_bin(cls, v: str) -> str:
         return os.path.expanduser(v)
 
+    @model_validator(mode="after")
+    def validate_timeout_ordering(self) -> EngineConfig:
+        if (
+            self.timeout is not None
+            and self.soft_timeout is not None
+            and self.soft_timeout >= self.timeout
+            and "soft_timeout" in self.model_fields_set
+        ):
+            raise ValueError("soft_timeout must be strictly less than timeout")
+        return self
+
 
 DiploidConfig = EngineConfig  # backward-compatible alias
 
@@ -755,6 +767,22 @@ class PersonaConfig(BaseModel):
     @classmethod
     def expand_paths(cls, v: Path | None) -> Path | None:
         return v.expanduser() if v is not None else None
+
+    @field_validator("memory_filename")
+    @classmethod
+    def _validate_memory_filename(cls, v: str) -> str:
+        if (
+            not v
+            or "\x00" in v
+            or "/" in v
+            or "\\" in v
+            or ".." in v
+            or v in (".", "..")
+            or Path(v).is_absolute()
+            or Path(v).name != v
+        ):
+            raise ValueError(f"PersonaConfig.memory_filename must be a bare filename: {v!r}")
+        return v
 
 
 class AuthorshipConfig(BaseModel):
@@ -780,7 +808,8 @@ class AuthorshipConfig(BaseModel):
 
 class TelegramConfig(BaseModel):
     enabled: bool = False
-    token: str | None = None
+    token: str | None = Field(default=None, repr=False)
+    webhook_secret: str | None = Field(default=None, repr=False)
     stream_thoughts: bool = False
     stream_chunk_interval: float = 2.0
     intermediate_messages: bool = True
@@ -875,7 +904,7 @@ class SkillsConfig(BaseModel):
 class HindsightConfig(BaseModel):
     base_url: str = "http://localhost:8888"
     bank: str | None = None
-    api_key: str | None = None
+    api_key: str | None = Field(default=None, repr=False)
     timeout: float = 120.0
     max_recall_tokens: int = 1500
     recall_min_scores: dict[str, float] = Field(
@@ -1019,6 +1048,24 @@ class PluginConfig(BaseModel):
     def _expand_skill_path(cls, v: Path | None) -> Path | None:
         return v.expanduser() if v is not None else None
 
+    @field_validator("state_file")
+    @classmethod
+    def _validate_state_file(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        if (
+            not v
+            or "\x00" in v
+            or "/" in v
+            or "\\" in v
+            or ".." in v
+            or v in (".", "..")
+            or Path(v).is_absolute()
+            or Path(v).name != v
+        ):
+            raise ValueError(f"PluginConfig.state_file must be a bare filename: {v!r}")
+        return v
+
 
 class ConfigPersistenceError(RuntimeError):
     """Raised when a live config update is applied in memory but cannot be persisted."""
@@ -1132,7 +1179,7 @@ class CronScheduleSpec(BaseModel):
     """When a cron job fires. Exactly one field must be set."""
 
     cron: str | None = None  # 5-field cron expression (croniter)
-    every_seconds: float | None = None
+    every_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     at_daily: str | None = None  # "HH:MM" local wall-clock
 
     @field_validator("at_daily")
@@ -1204,7 +1251,7 @@ class CronCallSpec(BaseModel):
     persona: str | None = None  # llm — default: this service's persona
     prompt: str | None = None  # llm
     model: str | None = None  # llm model override
-    timeout_seconds: float | None = None
+    timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def _required_fields(self) -> CronCallSpec:
@@ -1403,9 +1450,9 @@ class HarnessConfig(BaseModel):
     session_store_path: Path = Path("sessions.jsonl")
     dispatch_store_path: Path | None = None
     wake_store_path: Path | None = None
-    instance_ttl_seconds: float = 60.0
+    instance_ttl_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False)
     listen_host: str = "127.0.0.1"
-    listen_port: int = 4003
+    listen_port: int = Field(default=4003, ge=1, le=65535)
     # Soul re-injection thresholds.  When the context window is under pressure,
     # the harness re-injects cheap identity slots; at high pressure it also
     # re-injects memory and may start a fresh ACP session.
@@ -1521,29 +1568,53 @@ class Config(BaseModel):
 
         # TELEGRAM_BOT_TOKEN can live in the environment, the config, or secrets.env.
         # Precedence: environment > config > secrets.env.
+        raw_harness = data.get("harness")
+        if raw_harness is not None and not isinstance(raw_harness, dict):
+            raise ValueError(
+                f"Config 'harness' section must be a mapping, got {type(raw_harness).__name__}"
+            )
+        harness_data = raw_harness or {}
+        raw_telegram = harness_data.get("telegram")
+        if raw_telegram is not None and not isinstance(raw_telegram, dict):
+            raise ValueError(
+                f"Config 'harness.telegram' section must be a mapping, "
+                f"got {type(raw_telegram).__name__}"
+            )
+        telegram_data = raw_telegram or {}
+        if data.get("harness") is None and "harness" in data:
+            data["harness"] = harness_data
+        if harness_data.get("telegram") is None and "telegram" in harness_data:
+            data["harness"] = {**harness_data, "telegram": telegram_data}
         telegram_token = (
             os.environ.get("TELEGRAM_BOT_TOKEN")
-            or data.get("harness", {}).get("telegram", {}).get("token")
+            or telegram_data.get("token")
             or secrets_data.pop("TELEGRAM_BOT_TOKEN", None)
         )
         if telegram_token:
-            data.setdefault("harness", {})["telegram"] = {
-                **data.get("harness", {}).get("telegram", {}),
-                "token": telegram_token,
+            data["harness"] = {
+                **harness_data,
+                "telegram": {
+                    **telegram_data,
+                    "token": telegram_token,
+                },
             }
 
-        windsurf_api_key = secrets_data.pop("WINDSURF_API_KEY", None) or os.environ.get(
-            "WINDSURF_API_KEY"
+        # Per-persona environment overrides shared secrets.env.
+        windsurf_api_key = os.environ.get("WINDSURF_API_KEY") or secrets_data.pop(
+            "WINDSURF_API_KEY", None
         )
-        harness_api_key = secrets_data.pop("HARNESS_API_KEY", None) or os.environ.get(
-            "HARNESS_API_KEY"
+        harness_api_key = os.environ.get("HARNESS_API_KEY") or secrets_data.pop(
+            "HARNESS_API_KEY", None
         )
+        acp_api_key = os.environ.get("ACP_API_KEY") or secrets_data.pop("ACP_API_KEY", None)
 
-        secrets: dict[str, str] = data.get("secrets") or {}
+        secrets: dict[str, str] = dict(data.get("secrets") or {})
         if windsurf_api_key:
             secrets["WINDSURF_API_KEY"] = windsurf_api_key
         if harness_api_key:
             secrets["HARNESS_API_KEY"] = harness_api_key
+        if acp_api_key:
+            secrets["ACP_API_KEY"] = acp_api_key
         if secrets:
             data["secrets"] = secrets
 
@@ -1589,6 +1660,13 @@ def _load_dotenv(path: Path) -> dict[str, str]:
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, value = line.split("=", 1)
-        value = value.strip().strip('"').strip("'")
+        key = key.strip()
+        if key.startswith("export") and key[6:7].isspace():
+            key = key[6:].strip()
+        if not key:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
         result[key] = value
     return result

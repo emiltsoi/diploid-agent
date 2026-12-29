@@ -25,7 +25,63 @@ def test_scanner_detects_denied_word_without_matching_inside_coverage() -> None:
     scanner = load_scanner()
     denied = base64.b64decode("dmVyYQ==").decode()
     findings = scanner.scan_content("sample.md", f"name {denied} here\ncoverage is fine\n")
-    assert [finding.rule for finding in findings] == [f"forbidden-term:{denied}"]
+    assert len(findings) == 1
+    assert findings[0].rule.startswith("forbidden-term:word#")
+    assert denied not in findings[0].rule
+    assert denied not in findings[0].snippet
+
+
+def test_scanner_does_not_leak_forbidden_term_in_stderr(tmp_path: Path) -> None:
+    denied = base64.b64decode("dmVyYQ==").decode()
+    metadata = tmp_path / "metadata.txt"
+    metadata.write_text(f"reviewed by {denied}\n")
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCANNER_PATH),
+            "--content-file",
+            str(metadata),
+            "--label",
+            "pr-body",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "forbidden-term:" in result.stderr
+    assert denied not in result.stderr
+
+
+def test_scanner_flags_oversized_file() -> None:
+    scanner = load_scanner()
+    findings = scanner.scan_blob("huge.bin", b"a" * (scanner.MAX_FILE_BYTES + 1))
+    assert any(finding.rule == "oversized-file-unscanned" for finding in findings)
+
+
+def test_scanner_detects_windows_home_and_extra_key_patterns() -> None:
+    scanner = load_scanner()
+    anthropic = "sk-" + "ant-" + ("B" * 24)
+    google = "AI" + "za" + ("C" * 35)
+    slack = "xo" + "xb-" + ("D" * 24)
+    gitlab = "gl" + "pat-" + ("E" * 24)
+    win_backslash = "C:\\" + "Users\\" + "realacct\\secret"
+    win_slash = "C:/" + "Users/" + "realacct/secret"
+    safe_win = (
+        "C:\\Users\\USER\\file "
+        "C:\\Users\\Public\\file "
+        "C:\\Users\\Default\\file "
+        "C:\\Users\\demo\\file"
+    )
+    text = f"{anthropic}\n{google}\n{slack}\n{gitlab}\n{win_backslash}\n{win_slash}\n{safe_win}"
+    findings = scanner.scan_content("sample.txt", text)
+    rules = [finding.rule for finding in findings]
+    assert "anthropic-key" in rules
+    assert "openai-style-key" not in rules
+    assert "google-api-key" in rules
+    assert "slack-token" in rules
+    assert "gitlab-token" in rules
+    assert rules.count("windows-home-path") == 2
 
 
 def test_scanner_detects_network_and_secret_shapes() -> None:
@@ -241,12 +297,17 @@ def test_ci_trigger_and_privacy_step_cover_tag_pushes() -> None:
     assert privacy["env"]["PR_BASE_SHA"] == "${{ github.event.pull_request.base.sha }}"
     assert privacy["env"]["PR_HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
 
-    script = (ROOT / "probes" / "privacy-ci-scan").read_text()
+    raw_script = (ROOT / "probes" / "privacy-ci-scan").read_bytes()
+    assert b"\r" not in raw_script
+    script = raw_script.decode("utf-8")
     assert '--scan-tag-object "$tag_object"' in script
     assert 'rev-parse "${GITHUB_REF}^{commit}"' in script
     assert "--github-event" in script
     assert "PR_BASE_SHA" in script
     assert "PR_HEAD_SHA" in script
+    assert "origin/main origin/master" in script
+    assert "refs/remotes/origin/HEAD" in script
+    assert 'merge-base "$scan_target" origin/main' not in script
 
 
 def test_tracked_tree_is_clean() -> None:

@@ -345,3 +345,23 @@ def test_status_and_clear_failures(tmp_path: Path) -> None:
     assert runtime.mesh_receipt_status()["receipt_write_failures"] == 1
     out = runtime.mesh_receipt_clear_failures()
     assert out["ok"] is True and out["receipt_write_failures"] == 0
+
+
+def test_mesh_sync_routes_are_not_async() -> None:
+    import inspect
+
+    from fastapi import FastAPI
+
+    from diploid_agent.transport.http.routes.mesh import register_mesh
+
+    app = FastAPI()
+    register_mesh(app, object(), object(), object(), lambda x_api_key=None: None)  # type: ignore[arg-type]
+    by_path = {route.path: route.endpoint for route in app.routes if hasattr(route, "endpoint")}
+    for path in (
+        "/mesh/receipt/status",
+        "/mesh/receipt/clear-failures",
+        "/mesh/chat-map",
+        "/mesh/{chat_id}/notify",
+    ):
+        assert path in by_path
+        assert not inspect.iscoroutinefunction(by_path[path]), f"{path} must be sync def"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 import uuid
@@ -11,10 +12,17 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 
-from diploid_agent._compat import atomic_replace, fcntl
+from diploid_agent._compat import atomic_replace, fcntl, fsync_dir
 from diploid_agent.plan.models import Plan, PlanStatus, Task, TaskStatus
 
 logger = logging.getLogger(__name__)
+
+
+class _TxState:
+    __slots__ = ("dirty",)
+
+    def __init__(self, dirty: bool) -> None:
+        self.dirty = dirty
 
 
 class PlanManager:
@@ -75,19 +83,30 @@ class PlanManager:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         lines = [json.dumps(plan.to_dict(), default=str) + "\n" for plan in self._plans.values()]
         tmp = self._path.with_suffix(self._path.suffix + ".new")
-        tmp.write_text("".join(lines), encoding="utf-8")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("".join(lines))
+            f.flush()
+            os.fsync(f.fileno())
         atomic_replace(tmp, self._path)
+        fsync_dir(self._path.parent)
 
     @contextmanager
-    def _transaction(self):
-        """Acquire the cross-process lock, re-read, yield, then save."""
+    def _transaction(self, *, save: bool = True):
+        """Acquire the cross-process lock, re-read, yield, then save.
+
+        When ``save=False`` the backing file is never rewritten. When
+        ``save=True`` the file is rewritten unless the caller sets
+        ``tx.dirty = False`` on the yielded state object.
+        """
         self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+        tx = _TxState(dirty=save)
         with self._lock, open(self._lock_path, "a+", encoding="utf-8") as lock_file:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             try:
                 self._load()
-                yield
-                self._save()
+                yield tx
+                if save and tx.dirty:
+                    self._save()
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
@@ -185,11 +204,11 @@ class PlanManager:
         return plan
 
     def get_plan(self, plan_id: str) -> Plan | None:
-        with self._transaction():
+        with self._transaction(save=False):
             return self._plans.get(plan_id)
 
     def list_plans(self, chat_id: str | None = None) -> list[Plan]:
-        with self._transaction():
+        with self._transaction(save=False):
             plans = list(self._plans.values())
         if chat_id is not None:
             plans = [p for p in plans if p.chat_id == chat_id]
@@ -198,12 +217,14 @@ class PlanManager:
     def add_task(self, plan_id: str, task: Task) -> Task | None:
         if not task.id:
             task.id = self._unique_task_id()
-        with self._transaction():
+        with self._transaction() as tx:
             plan = self._plans.get(plan_id)
             if plan is None:
+                tx.dirty = False
                 return None
             by_id = {t.id for t in plan.tasks}
             if task.id in by_id:
+                tx.dirty = False
                 return None
             plan.tasks.append(task)
             self._resolve_statuses(plan)
@@ -213,14 +234,14 @@ class PlanManager:
         return task
 
     def get_task(self, plan_id: str, task_id: str) -> Task | None:
-        with self._transaction():
+        with self._transaction(save=False):
             plan = self._plans.get(plan_id)
             if plan is None:
                 return None
             return self._get_task_in_plan(plan, task_id)
 
     def get_ready_tasks(self, plan_id: str) -> list[Task]:
-        with self._transaction():
+        with self._transaction(save=False):
             plan = self._plans.get(plan_id)
             if plan is None:
                 return []
@@ -229,12 +250,14 @@ class PlanManager:
     def start_task(self, plan_id: str, task_id: str, now: float | None = None) -> Task | None:
         if now is None:
             now = time.time()
-        with self._transaction():
+        with self._transaction() as tx:
             plan = self._plans.get(plan_id)
             if plan is None:
+                tx.dirty = False
                 return None
             task = self._get_task_in_plan(plan, task_id)
             if task is None or task.status != TaskStatus.READY:
+                tx.dirty = False
                 return None
             task.status = TaskStatus.RUNNING
             task.started_at = now
@@ -255,12 +278,14 @@ class PlanManager:
         partial: bool = False,
         timed_out: bool = False,
     ) -> Task | None:
-        with self._transaction():
+        with self._transaction() as tx:
             plan = self._plans.get(plan_id)
             if plan is None:
+                tx.dirty = False
                 return None
             task = self._get_task_in_plan(plan, task_id)
             if task is None:
+                tx.dirty = False
                 return None
             task.status = (
                 TaskStatus.INCOMPLETE if (cancelled or partial or timed_out) else TaskStatus.DONE
@@ -289,12 +314,14 @@ class PlanManager:
         partial: bool = False,
         timed_out: bool = False,
     ) -> Task | None:
-        with self._transaction():
+        with self._transaction() as tx:
             plan = self._plans.get(plan_id)
             if plan is None:
+                tx.dirty = False
                 return None
             task = self._get_task_in_plan(plan, task_id)
             if task is None:
+                tx.dirty = False
                 return None
             task.status = TaskStatus.FAILED
             task.log = log

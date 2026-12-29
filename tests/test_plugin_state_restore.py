@@ -170,3 +170,27 @@ def test_snapshot_then_restore_roundtrip(tmp_path: Path, monkeypatch: pytest.Mon
     runtime._restore_plugin_states(chat_id)
 
     assert live.read_text() == "pre-restart content"
+
+
+def test_snapshot_and_restore_reject_traversal_and_leave_no_tmp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = AgentRuntime(_make_config(tmp_path))
+    chat_id = "chat1"
+    _set_durable(runtime, monkeypatch, ["../escape.json", "chat_working_memory.json"])
+
+    escape_src = runtime.chat_dir(chat_id).parent / "escape.json"
+    _write(escape_src, "secret outside chat dir", T2)
+    live = runtime.chat_dir(chat_id) / "chat_working_memory.json"
+    _write(live, "safe content", T2)
+
+    runtime._snapshot_plugin_states(chat_id)
+    snap_dir = _snapshot_dir(runtime, chat_id)
+    assert (snap_dir / "chat_working_memory.json.snapshot").exists()
+    assert not any(p.name.endswith(".tmp") for p in snap_dir.iterdir())
+    assert not any("escape" in p.name for p in snap_dir.iterdir())
+
+    live.unlink()
+    runtime._restore_plugin_states(chat_id)
+    assert live.read_text() == "safe content"
+    assert not any(p.name.endswith(".tmp") for p in runtime.chat_dir(chat_id).iterdir())

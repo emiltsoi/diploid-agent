@@ -22,6 +22,34 @@ from diploid_agent.runtime.plugin_runtime import PluginRuntime
 logger = logging.getLogger(__name__)
 
 
+def _concise_error(error: Any, max_len: int = 240) -> str:
+    """Return a single-line error summary without multi-line tracebacks."""
+    text = str(error or "").strip()
+    if not text:
+        return ""
+    if "Traceback (most recent call last):" in text:
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        text = lines[-1] if lines else text
+    else:
+        text = " ".join(text.splitlines())
+    if len(text) > max_len:
+        return text[: max_len - 3] + "..."
+    return text
+
+
+def _sanitize_health_details(payload: dict[str, Any]) -> dict[str, Any]:
+    """Copy a plugin health payload while stripping raw tracebacks."""
+    cleaned: dict[str, Any] = {}
+    for key, value in payload.items():
+        if isinstance(value, str) and "Traceback (most recent call last):" in value:
+            cleaned[key] = _concise_error(value)
+        elif isinstance(value, dict):
+            cleaned[key] = _sanitize_health_details(value)
+        else:
+            cleaned[key] = value
+    return cleaned
+
+
 class PluginManager:
     """Owns all enabled per-chat state plugins."""
 
@@ -97,6 +125,7 @@ class PluginManager:
 
         self._plugins = sorted(new_plugins, key=lambda p: p.prompt_order)
         self._instances.clear()
+        self._hooks.clear_cache()
         self._generation += 1
         self._snapshot_config(self._plugins)
 
@@ -116,6 +145,7 @@ class PluginManager:
             raise ValueError(f"Plugin {config.name} already exists")
         self._plugins.append(config)
         self._plugins.sort(key=lambda p: p.prompt_order)
+        self._generation += 1
         self._snapshot_config(self._plugins)
         return f"Plugin {config.name} added"
 
@@ -139,6 +169,7 @@ class PluginManager:
                         action="failed_plugin",
                         chat_id=chat_id,
                     )
+        self._generation += 1
         self._snapshot_config(self._plugins)
         return f"Plugin {name} removed"
 
@@ -163,6 +194,7 @@ class PluginManager:
                             action="failed_plugin",
                             chat_id=chat_id,
                         )
+        self._generation += 1
         self._snapshot_config(self._plugins)
         return f"Plugin {name} {'enabled' if enabled else 'disabled'}"
 
@@ -178,11 +210,18 @@ class PluginManager:
             raise ValueError("steps must be >= 1")
         if len(self._config_history) < steps + 1:
             raise ValueError("No earlier configuration to roll back to")
-        # Stop instances for any plugin that will disappear or be disabled.
-        previous_names = {p.name for p in self._plugins if p.enabled}
+        # Recycle instances for any plugin removed, disabled, or whose config changed.
+        previous_by_name = {p.name: p.model_dump(exclude_none=False) for p in self._plugins}
         target = self._config_history[-(steps + 1)]
-        target_names = {p.name for p in target if p.enabled}
-        for name in previous_names - target_names:
+        target_by_name = {p.name: p.model_dump(exclude_none=False) for p in target}
+        to_recycle = {
+            name
+            for name in set(previous_by_name) | set(target_by_name)
+            if name not in target_by_name
+            or not target_by_name[name].get("enabled", False)
+            or previous_by_name.get(name) != target_by_name.get(name)
+        }
+        for name in to_recycle:
             for chat_id, cache in list(self._instances.items()):
                 plugin = cache.pop(name, None)
                 if plugin is not None and not isinstance(plugin, FailedPlugin):
@@ -242,6 +281,7 @@ class PluginManager:
                             chat_id=chat_id,
                         )
         self._instances.clear()
+        self._hooks.clear_cache()
 
     def _get_or_create(self, chat_id: str, config: PluginConfig) -> StatePlugin:
         cache = self._instances[chat_id]
@@ -269,20 +309,28 @@ class PluginManager:
                 try:
                     plugin.start()
                 except Exception:
+                    tb = traceback.format_exc()
                     logger.exception("start() failed for plugin %s", config.name)
                     self._record_incident(
                         plugin=config.name,
                         phase="lifecycle",
-                        error=traceback.format_exc(),
+                        error=tb,
                         action="failed_plugin",
                         chat_id=chat_id,
                     )
+                    try:
+                        plugin.stop()
+                    except Exception:
+                        logger.exception(
+                            "stop() cleanup failed after start() failure for plugin %s",
+                            config.name,
+                        )
                     cache[config.name] = FailedPlugin(
                         config,
                         chat_id,
                         self._sessions_root,
                         runtime=self._runtime,
-                        error=traceback.format_exc(),
+                        error=tb,
                     )
         return cache[config.name]
 
@@ -332,10 +380,12 @@ class PluginManager:
         self._generation += 1
         self._snapshot_config(self._plugins)
 
-    def plugin_health(self, chat_id: str) -> list[dict[str, Any]]:
+    def plugin_health(self, chat_id: str | None = None) -> list[dict[str, Any]]:
+        if chat_id is None:
+            return self.plugin_health_summary()
         results = []
         for cfg in self._plugins:
-            if not cfg.enabled:
+            if not self._is_enabled_for(chat_id, cfg):
                 continue
             plugin = self._instances.get(chat_id, {}).get(cfg.name)
             if plugin is None:
@@ -344,11 +394,17 @@ class PluginManager:
                 )
                 continue
             if isinstance(plugin, FailedPlugin):
-                results.append({"name": cfg.name, "healthy": False, "error": plugin.error})
+                results.append(
+                    {
+                        "name": cfg.name,
+                        "healthy": False,
+                        "error": _concise_error(plugin.error),
+                    }
+                )
             else:
                 try:
                     h = plugin.health()
-                except Exception:
+                except Exception as exc:
                     logger.exception("health() failed for plugin %s", cfg.name)
                     self._record_incident(
                         plugin=cfg.name,
@@ -357,12 +413,110 @@ class PluginManager:
                         action="failed_plugin",
                         chat_id=chat_id,
                     )
-                    h = {"error": traceback.format_exc()}
+                    h = {"healthy": False, "error": str(exc)}
+                if h is None:
+                    healthy = True
+                    details: dict[str, Any] | None = None
+                elif not isinstance(h, dict):
+                    healthy = False
+                    details = {"healthy": False, "error": "invalid health payload"}
+                else:
+                    healthy = bool(h.get("healthy", True))
+                    details = _sanitize_health_details(h)
                 results.append(
                     {
                         "name": cfg.name,
-                        "healthy": h is None or h.get("healthy", True),
-                        "details": h,
+                        "healthy": healthy,
+                        "details": details,
+                    }
+                )
+        return results
+
+    def plugin_health_summary(self) -> list[dict[str, Any]]:
+        """Aggregate plugin health across all active chats in ``self._instances``."""
+        results: list[dict[str, Any]] = []
+        for cfg in self._plugins:
+            instances = [
+                (cid, cache[cfg.name])
+                for cid, cache in list(self._instances.items())
+                if cfg.name in cache and self._is_enabled_for(cid, cfg)
+            ]
+            if not cfg.enabled and not instances:
+                continue
+            if not instances:
+                results.append(
+                    {
+                        "name": cfg.name,
+                        "healthy": True,
+                        "details": {"status": "not_started", "active_chats": 0},
+                    }
+                )
+                continue
+
+            active_chats = len(instances)
+            failed_chats = 0
+            unhealthy_chats = 0
+            errors: list[str] = []
+
+            for cid, plugin in instances:
+                if isinstance(plugin, FailedPlugin):
+                    failed_chats += 1
+                    unhealthy_chats += 1
+                    err = _concise_error(plugin.error)
+                    if err:
+                        errors.append(err)
+                    continue
+                try:
+                    h = plugin.health()
+                except Exception as exc:
+                    logger.exception("health() failed for plugin %s (chat %s)", cfg.name, cid)
+                    self._record_incident(
+                        plugin=cfg.name,
+                        phase="health",
+                        error=traceback.format_exc(),
+                        action="failed_plugin",
+                        chat_id=cid,
+                    )
+                    unhealthy_chats += 1
+                    err = _concise_error(exc)
+                    if err:
+                        errors.append(err)
+                    continue
+                if h is None:
+                    continue
+                if not isinstance(h, dict):
+                    unhealthy_chats += 1
+                    errors.append("invalid health payload")
+                    continue
+                if not bool(h.get("healthy", True)):
+                    unhealthy_chats += 1
+                    err = _concise_error(h.get("error", ""))
+                    if err:
+                        errors.append(err)
+
+            if unhealthy_chats > 0:
+                details: dict[str, Any] = {
+                    "status": "degraded",
+                    "active_chats": active_chats,
+                    "unhealthy_chats": unhealthy_chats,
+                    "failed_chats": failed_chats,
+                }
+                entry: dict[str, Any] = {
+                    "name": cfg.name,
+                    "healthy": False,
+                    "details": details,
+                }
+                if errors:
+                    summary = "; ".join(dict.fromkeys(errors))[:300]
+                    details["error"] = summary
+                    entry["error"] = summary
+                results.append(entry)
+            else:
+                results.append(
+                    {
+                        "name": cfg.name,
+                        "healthy": True,
+                        "details": {"status": "running", "active_chats": active_chats},
                     }
                 )
         return results
@@ -461,7 +615,9 @@ class PluginManager:
         if cfg is None:
             return f"Unknown plugin: {name}"
         if cfg.module:
-            self._deep_reload(cfg.module)
+            reloaded = self._deep_reload(cfg.module)
+            if not hasattr(reloaded, "Plugin"):
+                raise ImportError(f"Plugin module {cfg.module} must expose a 'Plugin' class")
         for cid, cache in list(self._instances.items()):
             plugin = cache.pop(name, None)
             if plugin is not None and not isinstance(plugin, FailedPlugin):
@@ -479,31 +635,61 @@ class PluginManager:
         return f"Plugin {name} reloaded"
 
     @staticmethod
-    def _deep_reload(module_name: str) -> None:
+    def _deep_reload(module_name: str) -> Any:
         """Reload ``module_name`` and its already-imported submodules, deepest first.
 
         Plain ``importlib.reload`` on a package only re-executes ``__init__.py``;
         a ``from .impl import Plugin`` there still binds the stale submodule
         cached in ``sys.modules``. Reloading the subtree first makes the
-        package rebind the fresh code. Submodules that were never imported are
-        skipped and will import fresh on first use.
+        package rebind the fresh code. Deleted submodules are skipped, and
+        ``sys.modules`` entries (plus module dicts) are restored on failure so
+        partial reloads never corrupt the running plugin.
         """
-        module = importlib.import_module(module_name)
         prefix = module_name + "."
-        submodules = sorted(
-            (
-                (mod_name, mod)
-                for mod_name, mod in list(sys.modules.items())
-                if mod_name.startswith(prefix)
-                and mod is not None
-                and getattr(mod, "__file__", None) is not None
-            ),
-            key=lambda item: item[0].count("."),
-            reverse=True,
-        )
-        for _, mod in submodules:
-            importlib.reload(mod)
-        importlib.reload(module)
+        snapshot: dict[str, tuple[Any, dict[str, Any]]] = {
+            mod_name: (mod, mod.__dict__.copy())
+            for mod_name, mod in list(sys.modules.items())
+            if (mod_name == module_name or mod_name.startswith(prefix)) and mod is not None
+        }
+        try:
+            module = importlib.import_module(module_name)
+            submodules = sorted(
+                (
+                    (mod_name, mod)
+                    for mod_name, mod in list(sys.modules.items())
+                    if mod_name.startswith(prefix)
+                    and mod is not None
+                    and getattr(mod, "__file__", None) is not None
+                ),
+                key=lambda item: item[0].count("."),
+                reverse=True,
+            )
+            for mod_name, mod in submodules:
+                mod_file = getattr(mod, "__file__", None)
+                if mod_file and not Path(mod_file).exists():
+                    logger.info("Skipping deleted plugin submodule during reload: %s", mod_name)
+                    sys.modules.pop(mod_name, None)
+                    continue
+                importlib.reload(mod)
+            # Drop stale non-metadata bindings before reloading the entry module
+            # so a removed ``Plugin`` attribute cannot survive in ``__dict__``;
+            # ``snapshot`` restores the full dict if reload fails.
+            module.__dict__.pop("Plugin", None)
+            reloaded = importlib.reload(module)
+            if not hasattr(reloaded, "Plugin"):
+                raise ImportError(f"Plugin module {module_name} must expose a 'Plugin' class")
+            return reloaded
+        except Exception:
+            for mod_name in list(sys.modules):
+                if (mod_name == module_name or mod_name.startswith(prefix)) and (
+                    mod_name not in snapshot
+                ):
+                    sys.modules.pop(mod_name, None)
+            for mod_name, (mod, saved_dict) in snapshot.items():
+                mod.__dict__.clear()
+                mod.__dict__.update(saved_dict)
+                sys.modules[mod_name] = mod
+            raise
 
     def load_errors(self, chat_id: str) -> list[dict[str, str]]:
         errors: list[dict[str, str]] = []

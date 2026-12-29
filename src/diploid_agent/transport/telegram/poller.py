@@ -105,7 +105,7 @@ from diploid_agent.transport.telegram.workers import (
 )
 
 from .commands import TelegramCommandMixin
-from .sender import TelegramSenderMixin
+from .sender import TelegramSenderMixin, _redact_token
 from .state import TelegramStateMixin
 
 
@@ -195,6 +195,7 @@ class TelegramPoller(TelegramCommandMixin, TelegramSenderMixin, TelegramStateMix
         self._global_delivery_worker: DeliveryWorker | None = None
         self._wake_displays: dict[int, WakeDisplayWorker] = {}
         self._wake_tombstones: dict[int, WakeTombstone] = {}
+        self._uneditable_messages: set[tuple[int, int]] = set()
         self._keyboard_swept: set[int] = set()
         self._last_user_message_ids: dict[int, int] = {}
         self._send_locks: dict[int, threading.RLock] = {}
@@ -385,7 +386,7 @@ class TelegramPoller(TelegramCommandMixin, TelegramSenderMixin, TelegramStateMix
                 callback_query_id=cq_id,
             )
 
-        message = update.get("message") or update.get("edited_message") or {}
+        message = update.get("message") or {}
         chat = message.get("chat", {})
         chat_id = chat.get("id")
         message_id = message.get("message_id")
@@ -485,15 +486,17 @@ class TelegramPoller(TelegramCommandMixin, TelegramSenderMixin, TelegramStateMix
                     att,
                     config.attachments_max_bytes,
                 )
-            except Exception as exc:
-                logger.exception(
-                    "Attachment %s (%s) for chat %s failed",
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Attachment %s (%s) for chat %s failed: %s: %s",
                     att.file_id,
                     att.kind,
                     chat_input.chat_id,
+                    type(exc).__name__,
+                    _redact_token(str(exc)),
                 )
                 label = att.file_name or att.kind
-                lines.append(f"[attachment could not be saved: {label} ({exc})]")
+                lines.append(f"[attachment could not be saved: {label} ({type(exc).__name__})]")
                 continue
             rel = f"{dest.parent.name}/{dest.name}"
             desc = att.kind if att.mime_type is None else f"{att.kind}, {att.mime_type}"
@@ -605,9 +608,23 @@ class TelegramPoller(TelegramCommandMixin, TelegramSenderMixin, TelegramStateMix
                     for update in data.get("result", []):
                         if self._stop.is_set():
                             break
-                        self._handle_update(update)
-                except Exception:
-                    logger.exception("Poller error")
+                        try:
+                            self._handle_update(update)
+                        except Exception:
+                            logger.exception(
+                                "Failed to handle Telegram update %s; halting batch for retry",
+                                update.get("update_id"),
+                            )
+                            break
+                except Exception as exc:
+                    if isinstance(exc, httpx.HTTPError):
+                        logger.error(
+                            "Poller error: %s: %s",
+                            type(exc).__name__,
+                            _redact_token(str(exc)),
+                        )
+                    else:
+                        logger.exception("Poller error")
                     if self._stop.is_set():
                         break
                     time.sleep(self.poll_interval)
@@ -621,9 +638,11 @@ class TelegramPoller(TelegramCommandMixin, TelegramSenderMixin, TelegramStateMix
 
     def _handle_update(self, update: dict) -> None:
         update_id = update.get("update_id")
+        self._dispatch_update(update)
         if update_id is not None:
             self.offset = max(self.offset or 0, update_id + 1)
 
+    def _dispatch_update(self, update: dict) -> None:
         chat_input = self._parse_update(update)
         if chat_input is None:
             return

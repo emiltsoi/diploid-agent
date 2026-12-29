@@ -13,6 +13,7 @@ network, or same-user execution boundary.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -21,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
+SANDBOX_EXEC_PATH = "/usr/bin/sandbox-exec"
 _SAFE_POSIX_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 AgyStateLayout = Literal["isolated-seat", "shared-operator"]
@@ -30,6 +32,10 @@ _WRITABLE_ROOT_ORDER: tuple[AgyWritableRoot, ...] = ("seat", "operator-gemini")
 
 def _supports_sandbox_exec() -> bool:
     return sys.platform == "darwin"
+
+
+def _sandbox_exec_exists() -> bool:
+    return Path(SANDBOX_EXEC_PATH).exists()
 
 
 def _seatbelt_string(value: str) -> str:
@@ -168,19 +174,62 @@ class SubstrateHome:
             "TMPDIR": str(self.tmp_dir),
         }
 
-    def _writable_root_path(self, root: AgyWritableRoot) -> Path:
+    def _writable_root_paths(self, root: AgyWritableRoot) -> tuple[Path, ...]:
         if root == "seat":
-            return self.root
+            if self.state_layout == "isolated-seat":
+                return (self.home_dir, self.workspace_dir, self.tmp_dir)
+            return (self.workspace_dir, self.tmp_dir)
         if root == "operator-gemini":
-            return self.operator_gemini_dir
+            return (self.operator_gemini_dir,)
         raise ValueError(f"unsupported agy writable root: {root}")
+
+    def _validate_operator_gemini_dir(self) -> None:
+        if "operator-gemini" in self.writable_roots and self.operator_gemini_dir.is_symlink():
+            raise ValueError("operator .gemini directory must not be a symlink")
+
+    def _layout_dirs(self) -> list[Path]:
+        paths = [self.root, self.workspace_dir, self.tmp_dir]
+        if self.state_layout == "isolated-seat":
+            paths.insert(1, self.home_dir)
+        return paths
+
+    def _validate_dirs(self) -> None:
+        for path in self._layout_dirs():
+            if path.is_symlink() or not path.exists() or not path.is_dir():
+                raise ValueError(f"substrate home path is not a real directory: {path}")
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise ValueError(f"substrate home path is not a real directory: {path}")
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                raise ValueError(f"substrate home directory {path} must be owned by current user")
+            if stat.S_IMODE(st.st_mode) != 0o700:
+                raise ValueError(f"substrate home directory {path} must have mode 0700")
+        if self.state_layout == "shared-operator" and not self.operator_home_dir.is_dir():
+            raise ValueError("passwd-resolved operator home must exist as a directory")
+
+    def _verify_profile(self) -> None:
+        try:
+            st = os.lstat(self.profile_path)
+        except OSError as exc:
+            raise ValueError("substrate containment profile is missing or invalid") from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError("substrate containment profile must not be a symlink")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise ValueError("substrate containment profile must be owned by current user")
+        if stat.S_IMODE(st.st_mode) != 0o600:
+            raise ValueError("substrate containment profile must have mode 0600")
+        expected_digest = hashlib.sha256(self.profile_text().encode("utf-8")).hexdigest()
+        actual_digest = hashlib.sha256(self.profile_path.read_bytes()).hexdigest()
+        if actual_digest != expected_digest:
+            raise ValueError("substrate containment profile digest mismatch")
 
     def profile_text(self) -> str:
         """Render the macOS Seatbelt profile for the declared writable roots."""
-        allowed = "\n".join(
-            f"  (subpath {_seatbelt_string(str(self._writable_root_path(root)))})"
-            for root in self.writable_roots
-        )
+        self._validate_operator_gemini_dir()
+        writable_paths: list[Path] = []
+        for root in self.writable_roots:
+            writable_paths.extend(self._writable_root_paths(root))
+        allowed = "\n".join(f"  (subpath {_seatbelt_string(str(path))})" for path in writable_paths)
         return (
             "(version 1)\n"
             "(allow default)\n"
@@ -189,6 +238,7 @@ class SubstrateHome:
             f"{allowed}\n"
             '  (literal "/dev/null")\n'
             ")\n"
+            f"(deny file-write* (literal {_seatbelt_string(str(self.profile_path))}))\n"
         )
 
     def wrap_launch_argv(self, argv: list[str]) -> list[str]:
@@ -197,9 +247,15 @@ class SubstrateHome:
             return list(argv)
         if not _supports_sandbox_exec():
             raise ValueError("sandbox-exec substrate containment is macOS-only")
-        if not self.profile_path.exists():
+        if not _sandbox_exec_exists():
+            raise ValueError(f"sandbox-exec substrate containment requires {SANDBOX_EXEC_PATH}")
+        if not self.profile_path.exists() and not self.profile_path.is_symlink():
             self.ensure()
-        return ["/usr/bin/sandbox-exec", "-f", str(self.profile_path), *argv]
+        else:
+            self._validate_dirs()
+            self._validate_operator_gemini_dir()
+        self._verify_profile()
+        return [SANDBOX_EXEC_PATH, "-f", str(self.profile_path), *argv]
 
     def ensure(self) -> None:
         """Create/validate the seat layout and generated containment profile.
@@ -210,32 +266,56 @@ class SubstrateHome:
         or inspected for credential contents. No token or secret material is
         inspected here.
         """
-        paths = [self.root, self.workspace_dir, self.tmp_dir]
-        if self.state_layout == "isolated-seat":
-            paths.insert(1, self.home_dir)
-
-        for path in paths:
+        for path in self._layout_dirs():
+            if path.is_symlink():
+                raise ValueError(f"substrate home path is not a real directory: {path}")
             existed = path.exists()
-            if existed and (path.is_symlink() or not path.is_dir()):
+            if existed and not path.is_dir():
                 raise ValueError(f"substrate home path is not a real directory: {path}")
             if not existed:
                 path.mkdir(parents=True, mode=0o700)
-            mode = stat.S_IMODE(path.stat().st_mode)
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise ValueError(f"substrate home path is not a real directory: {path}")
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                raise ValueError(f"substrate home directory {path} must be owned by current user")
+            mode = stat.S_IMODE(st.st_mode)
             if mode != 0o700:
                 if existed:
                     raise ValueError(f"substrate home directory {path} must have mode 0700")
                 os.chmod(path, 0o700)
-                mode = stat.S_IMODE(path.stat().st_mode)
+                mode = stat.S_IMODE(os.lstat(path).st_mode)
                 if mode != 0o700:
                     raise ValueError(f"could not enforce mode 0700 on substrate home {path}")
 
         if self.state_layout == "shared-operator" and not self.operator_home_dir.is_dir():
             raise ValueError("passwd-resolved operator home must exist as a directory")
 
+        self._validate_operator_gemini_dir()
+
         if self.containment == "sandbox-exec":
             if self.profile_path.is_symlink():
                 raise ValueError("substrate containment profile must not be a symlink")
+            if self.profile_path.exists():
+                profile_st = os.lstat(self.profile_path)
+                if stat.S_ISLNK(profile_st.st_mode) or not stat.S_ISREG(profile_st.st_mode):
+                    raise ValueError("substrate containment profile must not be a symlink")
+                if hasattr(os, "getuid") and profile_st.st_uid != os.getuid():
+                    raise ValueError("substrate containment profile must be owned by current user")
             rendered = self.profile_text()
             if not self.profile_path.exists() or self.profile_path.read_text() != rendered:
-                self.profile_path.write_text(rendered)
+                import tempfile
+
+                fd, tmp_name = tempfile.mkstemp(prefix=".profile.", dir=self.root)
+                tmp_path = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                        handle.write(rendered)
+                    os.chmod(tmp_path, 0o600)
+                    os.replace(tmp_path, self.profile_path)
+                finally:
+                    try:
+                        tmp_path.unlink()
+                    except FileNotFoundError:
+                        pass
             os.chmod(self.profile_path, 0o600)

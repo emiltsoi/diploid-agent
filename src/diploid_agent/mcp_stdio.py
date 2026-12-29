@@ -6,14 +6,16 @@ import json
 import sys
 from typing import Any
 
+from diploid_agent.sanitize import sanitize_json_value
+
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 
 
-def _error_response(req_id: Any, message: str) -> dict[str, Any]:
+def _error_response(req_id: Any, message: str, code: int = -32602) -> dict[str, Any]:
     return {
         "jsonrpc": "2.0",
         "id": req_id,
-        "error": {"code": -32602, "message": message},
+        "error": {"code": code, "message": message},
     }
 
 
@@ -41,12 +43,31 @@ class StdioMcpServer:
     def _call_tool(self, name: str, arguments: dict[str, Any], req_id: Any) -> dict[str, Any]:
         return _error_response(req_id, f"Tool {name} not implemented")
 
-    def _handle(self, request: dict[str, Any]) -> dict[str, Any] | None:
-        method = request.get("method")
+    def _handle(self, request: Any) -> dict[str, Any] | None:
+        if not isinstance(request, dict):
+            return _error_response(None, "Invalid Request", code=-32600)
+
+        is_notification = "id" not in request
         req_id = request.get("id")
-        params = request.get("params") or {}
+        method = request.get("method")
+        if not isinstance(method, str) or not method:
+            if is_notification:
+                return None
+            return _error_response(req_id, "Invalid Request", code=-32600)
+
+        raw_params = request.get("params")
+        if raw_params is None:
+            params: dict[str, Any] = {}
+        elif isinstance(raw_params, dict):
+            params = raw_params
+        else:
+            if is_notification:
+                return None
+            return _error_response(req_id, "Invalid params: expected object", code=-32602)
 
         if method == "initialize":
+            if is_notification:
+                return None
             protocol = params.get("protocolVersion", DEFAULT_PROTOCOL_VERSION)
             return {
                 "jsonrpc": "2.0",
@@ -62,17 +83,36 @@ class StdioMcpServer:
             return None
 
         if method == "ping":
+            if is_notification:
+                return None
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
         if method == "tools/list":
+            if is_notification:
+                return None
             return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": self._tools()}}
 
         if method == "tools/call":
+            if is_notification:
+                return None
             name = params.get("name")
-            arguments = params.get("arguments") or {}
-            return self._call_tool(name, arguments, req_id)
+            if not isinstance(name, str) or not name:
+                return _error_response(req_id, "Invalid params: tool name must be a string")
+            raw_args = params.get("arguments")
+            if raw_args is None:
+                arguments: dict[str, Any] = {}
+            elif isinstance(raw_args, dict):
+                arguments = raw_args
+            else:
+                return _error_response(req_id, "Invalid params: arguments must be an object")
+            try:
+                return self._call_tool(name, arguments, req_id)
+            except Exception as exc:  # noqa: BLE001
+                return _error_response(req_id, f"Internal error: {exc}", code=-32603)
 
-        return _error_response(req_id, f"Unknown method: {method}")
+        if is_notification:
+            return None
+        return _error_response(req_id, f"Unknown method: {method}", code=-32601)
 
     def run(self) -> None:
         while True:
@@ -89,22 +129,32 @@ class StdioMcpServer:
             try:
                 request = json.loads(line)
             except json.JSONDecodeError as exc:
-                _write(_error_response(None, f"Invalid JSON: {exc}"))
+                try:
+                    _write(_error_response(None, f"Invalid JSON: {exc}", code=-32700))
+                except BrokenPipeError:
+                    break
                 continue
 
             if isinstance(request, list):
-                response = [self._handle(r) for r in request]
-                response = [r for r in response if r is not None]
-                if response:
-                    _write(response)
+                if not request:
+                    response: dict[str, Any] | list[dict[str, Any]] | None = _error_response(
+                        None, "Invalid Request", code=-32600
+                    )
+                else:
+                    batched = [self._handle(r) for r in request]
+                    response = [r for r in batched if r is not None] or None
             else:
                 response = self._handle(request)
-                if response is not None:
+
+            if response is not None:
+                try:
                     _write(response)
+                except BrokenPipeError:
+                    break
 
 
 def _write(message: dict[str, Any] | list[dict[str, Any]]) -> None:
-    text = json.dumps(message, ensure_ascii=False)
+    text = json.dumps(sanitize_json_value(message), ensure_ascii=False)
     sys.stdout.write(text + "\n")
     sys.stdout.flush()
 

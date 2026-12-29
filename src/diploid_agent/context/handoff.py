@@ -13,12 +13,15 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from diploid_agent._compat import safe_dir_name
+from diploid_agent._compat import atomic_replace, safe_dir_name
+from diploid_agent.sanitize import sanitize_surrogates
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +114,13 @@ def _stub_block(
     )
 
 
+def _sanitize_field(value: str, limit: int) -> str:
+    """Scrub surrogates and embedded handoff markers from untrusted text."""
+    cleaned = sanitize_surrogates(value)
+    cleaned = cleaned.replace(_MARKER_OPEN, "").replace(_MARKER_CLOSE, "")
+    return " ".join(cleaned.split())[:limit]
+
+
 def write_handoff_stub(
     path: Path,
     *,
@@ -130,15 +140,15 @@ def write_handoff_stub(
     Never raises into the caller: a stub that breaks prompt construction
     would be worse than no stub. Returns True when a write happened.
     """
-    arriving = " ".join((arriving or "").split())[:300]
+    arriving = _sanitize_field(arriving or "", 300)
     snapshot = _last_turn_snapshot(path.parent)
-    intent = " ".join(str(snapshot.get("current_intent") or "").split())[:300]
+    intent = _sanitize_field(str(snapshot.get("current_intent") or ""), 300)
     if not intent:
         msg = str(snapshot.get("user_message") or "").strip().splitlines()
-        intent = (msg[0] if msg else "")[:200]
-    side_effect = " ".join(str(snapshot.get("last_side_effect") or "").split())[:300]
+        intent = _sanitize_field(msg[0] if msg else "", 200)
+    side_effect = _sanitize_field(str(snapshot.get("last_side_effect") or ""), 300)
     try:
-        text = path.read_text(encoding="utf-8", errors="ignore") if path.exists() else ""
+        text = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
     except OSError:
         logger.warning("Could not read handoff stub at %s", path)
         return False
@@ -150,17 +160,37 @@ def write_handoff_stub(
         arriving=arriving,
         model_authored=handoff_outcome(text) == "authored",
     )
+    tmp_path: Path | None = None
     try:
-        if _MARKER_OPEN in text:
+        if _MARKER_RE.search(text):
             inner = block.split(_MARKER_OPEN, 1)[1].rsplit(_MARKER_CLOSE, 1)[0]
-            text = _MARKER_RE.sub(_MARKER_OPEN + inner + _MARKER_CLOSE, text, count=1)
+            replacement = _MARKER_OPEN + inner + _MARKER_CLOSE
+            text = _MARKER_RE.sub(lambda _: replacement, text, count=1)
         elif _HEADING_RE.search(text):
             return False
         else:
             text = text.rstrip("\n") + ("\n\n" if text.strip() else "") + block
+        clean_text = sanitize_surrogates(text)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        fd, tmp_name = tempfile.mkstemp(
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(clean_text)
+            f.flush()
+            os.fsync(f.fileno())
+        atomic_replace(tmp_path, path)
+        tmp_path = None
         return True
     except OSError:
         logger.warning("Could not write handoff stub at %s", path)
         return False
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass

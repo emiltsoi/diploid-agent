@@ -99,6 +99,10 @@ class ConfigFileMcpDelivery:
 
 
 _HTTP_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+_REJECT_OPTION_ID_RE = re.compile(
+    r"^(?:reject|deny)(?:[_-]?(?:once|always|all))?$",
+    re.IGNORECASE,
+)
 
 
 class AgyHttpMcpDelivery:
@@ -416,7 +420,8 @@ class AgyHttpMcpDelivery:
                     continue
                 try:
                     spec = self._stdio_spec_from_server(dict(server["_diploid_bridge"]), grant)
-                except (RuntimeError, ValueError, OSError):
+                except (RuntimeError, ValueError, OSError) as exc:
+                    logger.warning("Failed to reconcile bridged MCP server %s: %s", name, exc)
                     continue
                 specs[name] = spec
                 policies[name] = self._runtime_policy(policy, grant)
@@ -481,7 +486,8 @@ class AgyHttpMcpDelivery:
                     continue
                 try:
                     spec = self._stdio_spec_from_server(current_spec, grant)
-                except (RuntimeError, ValueError, OSError):
+                except (RuntimeError, ValueError, OSError) as exc:
+                    logger.warning("Failed to reconcile bridged MCP server %s: %s", name, exc)
                     continue
                 specs[name] = spec
                 policies[name] = self._runtime_policy(active_policy, grant)
@@ -557,6 +563,9 @@ class SubstrateProfile(Protocol):
         advertised_thoughts: list[str] | None = None,
     ) -> tuple[str, str | None]:
         """Conservatively split a model choice into base model and thought level."""
+
+    def permission_decision(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Return the ACP response for a ``session/request_permission`` call."""
 
 
 class DevinSubstrateProfile:
@@ -650,6 +659,20 @@ class DevinSubstrateProfile:
         advertised_thoughts: list[str] | None = None,
     ) -> tuple[str, str | None]:
         return model, None
+
+    def permission_decision(self, params: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(params, dict):
+            return {"outcome": {"outcome": "cancelled"}}
+        options = params.get("options")
+        if options is None or options == []:
+            return {"outcome": {"outcome": "selected", "optionId": "allow"}}
+        if isinstance(options, list):
+            first = options[0]
+            if isinstance(first, dict):
+                opt_id = first.get("optionId")
+                if isinstance(opt_id, str) and opt_id:
+                    return {"outcome": {"outcome": "selected", "optionId": opt_id}}
+        return {"outcome": {"outcome": "cancelled"}}
 
     def load_model_context_windows(self, agent_bin: str | Path) -> dict[str, int | None]:
         """Parse Devin ``models list --format json`` into a uid -> token map."""
@@ -904,6 +927,28 @@ class AgySubstrateProfile:
         if candidate not in advertised:
             raise ValueError(f"agy model {candidate!r} is not server-advertised")
         return candidate, None
+
+    def permission_decision(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Fail closed on agy permission requests; never auto-approve."""
+        options = params.get("options") if isinstance(params, dict) else None
+        if isinstance(options, list):
+            fallback_reject: str | None = None
+            for opt in options:
+                if not isinstance(opt, dict):
+                    continue
+                opt_id = opt.get("optionId")
+                if not isinstance(opt_id, str) or not opt_id:
+                    continue
+                kind = opt.get("kind")
+                if kind == "reject_once":
+                    return {"outcome": {"outcome": "selected", "optionId": opt_id}}
+                if fallback_reject is None and (
+                    kind == "reject_always" or _REJECT_OPTION_ID_RE.match(opt_id)
+                ):
+                    fallback_reject = opt_id
+            if fallback_reject is not None:
+                return {"outcome": {"outcome": "selected", "optionId": fallback_reject}}
+        return {"outcome": {"outcome": "cancelled"}}
 
 
 def default_substrate_profile() -> DevinSubstrateProfile:

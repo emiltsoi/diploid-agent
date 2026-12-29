@@ -43,38 +43,100 @@ class ReconcileReport:
 class TurnReconcile(TurnComponent):
     """Adopt turns driven outside diploid after an ACP session resume."""
 
+    _DIPLOID_PROMPT_MARKERS = (
+        ". Your full identity is in:",
+        "\n\n## System notice\n",
+        "\n\n## Current memory (",
+        "\n\n## Promoted memory\n",
+        "\n\n## Memory from previous turns",
+        "[Context budget:",
+        "[Context mode:",
+        "[Wake context budget:",
+        "[Your new message:]\n",
+        "[system ",
+        "<!-- diploid:",
+        "<!-- manual_fold:",
+    )
+
     @staticmethod
     def _chunk_text(update: dict[str, Any]) -> str:
         content = update.get("content")
         if isinstance(content, list):
-            return "".join(b.get("text", "") for b in content if isinstance(b, dict))
+            return "".join(
+                text
+                for b in content
+                if isinstance(b, dict)
+                and b.get("type") == "text"
+                and isinstance((text := b.get("text")), str)
+            )
         if isinstance(content, dict):
-            return str(content.get("text", ""))
+            if content.get("type") is not None and content.get("type") != "text":
+                return ""
+            text = content.get("text")
+            return text if isinstance(text, str) else ""
         return ""
+
+    @classmethod
+    def _looks_like_diploid_prompt(cls, text: str) -> bool:
+        if not text:
+            return False
+        if text.startswith("[system "):
+            return True
+        return any(marker in text for marker in cls._DIPLOID_PROMPT_MARKERS)
+
+    @classmethod
+    def _extract_diploid_user_suffix(cls, replayed_user: str) -> str | None:
+        """Extract the trailing raw user message from a diploid-wrapped prompt."""
+        reply_marker = "[Your new message:]\n"
+        idx = replayed_user.rfind(reply_marker)
+        if idx >= 0:
+            return replayed_user[idx + len(reply_marker) :]
+        if not cls._looks_like_diploid_prompt(replayed_user):
+            return None
+        parts = replayed_user.rstrip().rsplit("\n\n", 1)
+        return parts[-1] if len(parts) == 2 else None
+
+    @classmethod
+    def _user_matches(cls, replayed_user: str, known_user: str) -> bool:
+        """Return True if a replayed ACP user prompt corresponds to ``known_user``."""
+        if replayed_user == known_user:
+            return True
+        known_stripped = known_user.rstrip()
+        if not known_stripped:
+            return False
+        replayed_stripped = replayed_user.rstrip()
+        if replayed_stripped == known_stripped:
+            return True
+        if replayed_stripped.endswith(known_stripped):
+            prefix_end = len(replayed_stripped) - len(known_stripped)
+            if prefix_end > 0 and replayed_stripped[prefix_end - 1] == "\n":
+                return True
+        extracted = cls._extract_diploid_user_suffix(replayed_user)
+        return extracted is not None and extracted.rstrip() == known_stripped
 
     @classmethod
     def reconstruct_turns(cls, updates: list[dict[str, Any]]) -> list[ExternalTurn]:
         """Group replayed updates into (user, assistant) turns.
 
-        ``user_message_chunk`` marks the start of a turn; subsequent
-        ``agent_message_chunk`` text accumulates as that turn's reply.
-        Thought chunks and tool-call updates are part of the turn but carry
-        no transcript text. Consecutive user chunks extend the same user
-        message; a user message with no agent reply still counts as a turn
-        (the external driver may have been interrupted).
+        ``user_message`` / ``user_message_chunk`` marks the start of a turn;
+        subsequent ``agent_message`` / ``agent_message_chunk`` text accumulates
+        as that turn's reply. Thought chunks and tool-call updates are part of
+        the turn but carry no transcript text. Consecutive user chunks extend
+        the same user message; a user message with no agent reply still counts
+        as a turn (the external driver may have been interrupted).
         """
         turns: list[ExternalTurn] = []
         current: ExternalTurn | None = None
         for update in updates:
             kind = update.get("sessionUpdate")
-            if kind == "user_message_chunk":
+            if kind in ("user_message", "user_message_chunk"):
                 if current is not None and current.assistant:
                     turns.append(current)
                     current = None
                 if current is None:
                     current = ExternalTurn(user="", assistant="")
                 current.user += cls._chunk_text(update)
-            elif kind == "agent_message_chunk":
+            elif kind in ("agent_message", "agent_message_chunk"):
                 if current is None:
                     current = ExternalTurn(user="", assistant="")
                 current.assistant += cls._chunk_text(update)
@@ -83,17 +145,37 @@ class TurnReconcile(TurnComponent):
         return turns
 
     @staticmethod
-    def _known_users(chat_id: str, backend: Any) -> list[str]:
-        """User-side contents already in the local transcript mirror."""
+    def _known_users(
+        chat_id: str,
+        backend: Any,
+        record: SessionRecord | None = None,
+    ) -> list[str]:
+        """User-side contents already in the local transcript mirror.
+
+        When transcript entries carry ``session_id`` or ``session_number``
+        metadata matching ``record``, scope the list to the current session so
+        count-delta alignment does not compare one session's replay against
+        all historical sessions.
+        """
         try:
             entries = backend.load_transcript()
         except Exception:  # noqa: BLE001 — reconciliation must never break resume
             return []
-        return [
-            str(e.get("content", ""))
-            for e in entries
-            if isinstance(e, dict) and e.get("role") == "user"
-        ]
+        user_entries = [e for e in entries if isinstance(e, dict) and e.get("role") == "user"]
+        if record is not None and user_entries:
+            scoped: list[dict[str, Any]] = []
+            has_session_meta = False
+            for e in user_entries:
+                if "session_id" in e or "session_number" in e:
+                    has_session_meta = True
+                    if (
+                        e.get("session_id") == record.session_id
+                        or e.get("session_number") == record.session_number
+                    ):
+                        scoped.append(e)
+            if has_session_meta and scoped:
+                user_entries = scoped
+        return [str(e.get("content", "")) for e in user_entries]
 
     def reconcile_after_resume(
         self,
@@ -118,7 +200,11 @@ class TurnReconcile(TurnComponent):
             return None
 
         replayed = self.reconstruct_turns(updates)
-        known_users = self._known_users(chat_id, self.runtime._memory_manager(chat_id).backend)
+        known_users = self._known_users(
+            chat_id,
+            self.runtime._memory_manager(chat_id).backend,
+            record=record,
+        )
 
         # Align on the last diploid-driven user message: everything replayed
         # after it was driven elsewhere. Fallback to the count delta when the
@@ -127,7 +213,7 @@ class TurnReconcile(TurnComponent):
         if known_users:
             last_known = known_users[-1]
             for i in range(len(replayed) - 1, -1, -1):
-                if replayed[i].user == last_known:
+                if self._user_matches(replayed[i].user, last_known):
                     start = i
                     break
         if start >= 0:
@@ -135,8 +221,12 @@ class TurnReconcile(TurnComponent):
             # Duplicate user text can align the tail on a later occurrence and
             # silently skip foreign turns sandwiched before it — surface any
             # prefix turns the transcript has never seen.
-            known_set = set(known_users)
-            unaccounted = [t.user[:120] for t in replayed[:start] if t.user not in known_set]
+            unaccounted = [
+                t.user[:120]
+                for t in replayed[:start]
+                if not any(self._user_matches(t.user, ku) for ku in known_users)
+                and not self._looks_like_diploid_prompt(t.user)
+            ]
             if unaccounted:
                 self._log_divergence(
                     chat_id,
@@ -145,16 +235,25 @@ class TurnReconcile(TurnComponent):
                     {"skipped_users": unaccounted, "aligned_at": start},
                 )
         elif len(replayed) > len(known_users):
-            # Tail unmatched — count-delta fallback. The replay and transcript
-            # disagree on where our history ends; note it even though the
-            # slice may still be right.
+            # Tail unmatched — count-delta fallback. Never treat diploid-wrapped
+            # prompts (identity anchor / system notices) as externally driven.
+            candidate_external = replayed[len(known_users) :]
+            external = [
+                t for t in candidate_external if not self._looks_like_diploid_prompt(t.user)
+            ]
+            skipped_diploid = len(candidate_external) - len(external)
+            detail: dict[str, Any] = {
+                "replayed": len(replayed),
+                "known_users": len(known_users),
+            }
+            if skipped_diploid:
+                detail["skipped_diploid"] = skipped_diploid
             self._log_divergence(
                 chat_id,
                 session_id,
                 "tail_unmatched_fallback",
-                {"replayed": len(replayed), "known_users": len(known_users)},
+                detail,
             )
-            external = replayed[len(known_users) :]
         else:
             # Replay shows fewer/equal turns than the transcript and the tail
             # didn't match — the divergence this feature exists to detect.
@@ -167,7 +266,7 @@ class TurnReconcile(TurnComponent):
             return ReconcileReport(external_turns=[], aligned=not known_users)
 
         if not external:
-            return ReconcileReport()
+            return ReconcileReport(external_turns=[], aligned=start >= 0)
 
         backend = self.runtime._memory_manager(chat_id).backend
         for turn in external:
@@ -176,7 +275,14 @@ class TurnReconcile(TurnComponent):
             except Exception:
                 logger.exception("failed to adopt external turn for %s", chat_id)
 
-        record.external_turns = (record.external_turns or 0) + len(external)
+        with self._lock:
+            record.external_turns = (record.external_turns or 0) + len(external)
+            append_record = getattr(self.runtime, "append_record", None)
+            if callable(append_record):
+                try:
+                    append_record(record)
+                except Exception:
+                    logger.exception("failed to persist external_turns for %s", chat_id)
         if self.runtime.lifecycle_log is not None:
             self.runtime.lifecycle_log.write(
                 "reconcile.external_turns",

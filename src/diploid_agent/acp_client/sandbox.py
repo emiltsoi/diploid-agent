@@ -6,29 +6,18 @@ import json
 import logging
 import os
 import shutil
+import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
-from diploid_agent._compat import IS_WINDOWS
+from diploid_agent._compat import IS_DARWIN, IS_WINDOWS, pid_alive
 
 logger = logging.getLogger(__name__)
 
 _ORPHAN_HOME_AGE_SECONDS = 30 * 24 * 60 * 60
-
-
-def _pid_alive(pid: int) -> bool:
-    """True if pid is currently running. Ambiguous answers count as alive —
-    a false-live verdict only leaks a dir; a false-dead verdict reaps a
-    live home."""
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except (PermissionError, OSError, ValueError):
-        return True
-    return True
+_WILDCARD_PERMISSION_MODES = frozenset({"dangerous", "bypass"})
 
 
 def _rmdir_junctions(root: Path) -> None:
@@ -60,8 +49,7 @@ def _rmdir_junctions(root: Path) -> None:
                 pass
 
 
-_SYSTEMCTL_WRAPPER = '''#!/usr/bin/env python3
-"""Sandboxed systemctl/reboot/shutdown wrapper for the ACP subprocess."""
+_SYSTEMCTL_WRAPPER_BODY = '''"""Sandboxed systemctl/reboot/shutdown wrapper for the ACP subprocess."""
 import json
 import os
 import socket
@@ -157,6 +145,95 @@ if __name__ == "__main__":
 '''
 
 
+_LAUNCHCTL_WRAPPER_BODY = '''"""Sandboxed launchctl wrapper for the ACP subprocess on macOS."""
+import json
+import os
+import socket
+import sys
+
+BLOCKED = {
+    "bootout", "kill", "stop", "remove", "unload", "disable", "submit",
+}
+READ_ONLY = {
+    "print", "list", "blame", "procinfo", "help", "version",
+}
+
+
+def _route_kickstart(args: list[str]) -> int:
+    control_socket = os.environ.get("DIPLOID_CONTROL_SOCKET")
+    service_name = os.environ.get("DIPLOID_SERVICE_NAME", "unknown.service")
+    if not control_socket:
+        print(
+            "launchctl: kickstart: not permitted in ACP sandbox",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(10.0)
+            s.connect(control_socket)
+            payload = {
+                "action": "restart_service",
+                "service": service_name,
+                "command": "kickstart",
+                "reason": " ".join(args),
+                "token": os.environ.get("DIPLOID_CONTROL_TOKEN", ""),
+            }
+            s.sendall(json.dumps(payload).encode("utf-8"))
+            data = b""
+            while True:
+                chunk = s.recv(1024)
+                if not chunk:
+                    break
+                data += chunk
+            ack = json.loads(data.decode("utf-8")) if data else {}
+            print(f"kickstart {payload['service']} scheduled via harness ({ack.get('status', 'ok')}).")
+            return 0
+    except Exception as exc:
+        print(f"launchctl: failed to contact harness: {exc}", file=sys.stderr)
+        return 1
+
+
+def _main() -> int:
+    args = sys.argv[1:]
+    command = None
+    for a in args:
+        if a.startswith("-"):
+            continue
+        command = a
+        break
+
+    if command is None:
+        print("launchctl: no command given", file=sys.stderr)
+        return 1
+    if command in READ_ONLY:
+        print(f"launchctl: {command}: sandboxed (no real service manager)")
+        return 0
+    if command == "kickstart":
+        return _route_kickstart(args)
+    if command in BLOCKED:
+        print(f"launchctl: {command}: not permitted in ACP sandbox", file=sys.stderr)
+        return 1
+    print(f"launchctl: command '{command}' is not supported in the ACP sandbox", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(_main())
+'''
+
+
+def _systemctl_wrapper() -> str:
+    return f"#!{sys.executable}\n" + _SYSTEMCTL_WRAPPER_BODY
+
+
+def _launchctl_wrapper() -> str:
+    return f"#!{sys.executable}\n" + _LAUNCHCTL_WRAPPER_BODY
+
+
+_SYSTEMCTL_WRAPPER = _systemctl_wrapper()
+
+
 def _acp_home_base() -> Path:
     """Parent dir for isolated ACP homes.
 
@@ -187,11 +264,22 @@ def _acp_home_base() -> Path:
 class AcpSandbox:
     """Prepare and manage the isolated HOME for the ACP subprocess."""
 
-    def __init__(self, service_name: str | None = None) -> None:
+    def __init__(
+        self,
+        service_name: str | None = None,
+        permission_mode: str | None = None,
+    ) -> None:
         self._service_name = service_name
+        self._permission_mode = permission_mode
         self.devin_home: Path | None = None
         self._junctions: list[Path] = []
         self._durable_substrate_home = False
+
+    def _default_devin_config(self) -> dict[str, Any]:
+        """Return default Devin config when no user config file exists."""
+        if self._permission_mode in _WILDCARD_PERMISSION_MODES:
+            return {"version": 1, "permissions": {"allow": ["*"]}}
+        return {"version": 1}
 
     def use_substrate_home(self, substrate_home: Any) -> None:
         """Point the child at the configured durable substrate process home.
@@ -264,9 +352,7 @@ class AcpSandbox:
             except OSError:
                 logger.warning("Failed to copy devin config to ACP home")
         else:
-            (config_dir / "config.json").write_text(
-                json.dumps({"version": 1, "permissions": {"allow": ["*"]}})
-            )
+            (config_dir / "config.json").write_text(json.dumps(self._default_devin_config()))
 
         self.write_mcp_configs(mcp_servers)
 
@@ -320,9 +406,7 @@ class AcpSandbox:
             except OSError:
                 logger.warning("Failed to copy devin config to ACP home")
         else:
-            (iso_devin / "config.json").write_text(
-                json.dumps({"version": 1, "permissions": {"allow": ["*"]}})
-            )
+            (iso_devin / "config.json").write_text(json.dumps(self._default_devin_config()))
 
     def _sweep_orphaned_homes(self, base: Path) -> None:
         """Remove acp-home-* dirs unused for longer than the orphan age.
@@ -340,7 +424,7 @@ class AcpSandbox:
                 continue
             try:
                 marker = orphan / ".acp-child-pid"
-                if marker.exists() and _pid_alive(int(marker.read_text().strip())):
+                if marker.exists() and pid_alive(int(marker.read_text().strip())):
                     # A live child's home is never reapable, however stale the
                     # heartbeat: the base is shared across seats and a quiet
                     # seat can go >30d between session ops on a live child.
@@ -484,8 +568,9 @@ class AcpSandbox:
         bin_dir = self.devin_home / ".local" / "bin"
         bin_dir.mkdir(parents=True, exist_ok=True)
 
+        systemctl_script = _systemctl_wrapper()
         wrapper_path = bin_dir / "systemctl"
-        wrapper_path.write_text(_SYSTEMCTL_WRAPPER)
+        wrapper_path.write_text(systemctl_script)
         wrapper_path.chmod(0o755)
 
         for name in ("reboot", "poweroff", "shutdown", "halt"):
@@ -499,8 +584,13 @@ class AcpSandbox:
                 os.link(str(wrapper_path), str(target))
             except OSError:
                 # Fall back to a copy if hard-linking across devices fails.
-                target.write_text(_SYSTEMCTL_WRAPPER)
+                target.write_text(systemctl_script)
                 target.chmod(0o755)
+
+        if IS_DARWIN:
+            launchctl_path = bin_dir / "launchctl"
+            launchctl_path.write_text(_launchctl_wrapper())
+            launchctl_path.chmod(0o755)
 
     def normalize_mcp_servers(
         self,

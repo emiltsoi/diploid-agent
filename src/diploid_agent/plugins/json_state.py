@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 from diploid_agent.config import PluginConfig
 from diploid_agent.plugins.base import StatePlugin
 from diploid_agent.runtime.plugin_runtime import PluginRuntime
+
+# Match only escaped braces or simple flat identifier placeholders so templates
+# can never trigger attribute/index traversal (e.g. ``{x.__class__}``).
+_TEMPLATE_TOKEN_RE = re.compile(r"\{\{|\}\}|\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 class JsonStatePlugin(StatePlugin):
@@ -28,9 +33,12 @@ class JsonStatePlugin(StatePlugin):
         if path is None or not path.exists():
             return {}
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError, ValueError):
             return {}
+        if not isinstance(data, dict):
+            return {}
+        return data
 
     def _state_mtime(self) -> float | None:
         path = self.state_path()
@@ -55,7 +63,26 @@ class JsonStatePlugin(StatePlugin):
         if not template:
             return None
         state = self._load_state()
-        block = template.format(**state)
+        if not isinstance(state, dict):
+            return None
+        missing = False
+
+        def _replace(match: re.Match[str]) -> str:
+            nonlocal missing
+            token = match.group(0)
+            if token == "{{":
+                return "{"
+            if token == "}}":
+                return "}"
+            key = match.group(1)
+            if key not in state:
+                missing = True
+                return ""
+            return str(state[key])
+
+        block = _TEMPLATE_TOKEN_RE.sub(_replace, template)
+        if missing:
+            return None
         if max_chars is not None and len(block) > max_chars:
             block = block[:max_chars]
         return block or None

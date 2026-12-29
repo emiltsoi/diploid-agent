@@ -134,19 +134,13 @@ class TurnController:
                 notice="The agent is not currently working on a reply for this chat.",
             )
 
-        # ActiveTurn.session_id is only set after the ACP call returns, so it
-        # is None while a new-session prompt is in flight — and it stays stale
-        # for the whole call when the engine swapped sessions mid-turn
-        # (force_new_session, rehydrate). The session the engine is *actually*
-        # prompting right now is the one that must be cancelled, so it comes
-        # first; every distinct candidate is cancelled so a stale recorded id
-        # can never mask the live one.
+        # Only cancel session IDs that belong to this chat — never pull the
+        # global engine.active_session_id(), which may belong to another chat's
+        # in-flight prompt.
         record = self.runtime.active_record(chat_id)
-        live_session_id = self.runtime.engine.active_session_id()
         candidates = dict.fromkeys(
             sid
             for sid in (
-                live_session_id,
                 active.session_id,
                 record.session_id if record is not None else None,
             )
@@ -196,7 +190,11 @@ class TurnController:
 
         try:
             self.runtime._snapshot_plugin_states(chat_id)
-            self.runtime.engine.restart(reason="user /restart", chat_id=chat_id)
+            self.runtime._call_unlocked(
+                self.runtime.engine.restart,
+                reason="user /restart",
+                chat_id=chat_id,
+            )
             self.runtime._record_restart_memory(chat_id, reason="user /restart")
         except AcpTransportError as exc:
             return ChatResult(
@@ -254,9 +252,12 @@ class TurnController:
             logger.warning("Dropping unknown queued session op for %s: %s", chat_id, payload)
             return ChatResult(reply="")
 
-        if result.reply == "A turn or session operation is in progress for this chat.":
-            # The inner gate lost the race after the pre-check — normalize to
-            # the wake-busy reply so the wake retries instead of surfacing it.
+        if result.reply == "A turn or session operation is in progress for this chat." or (
+            result.reply.startswith("The service is draining for a restart")
+        ):
+            # The inner gate lost the race after the pre-check (or entered
+            # restart drain) — normalize to the wake-busy reply so the wake
+            # retries instead of being dropped.
             return ChatResult(reply="Chat is busy; wake re-enqueued.")
         return result
 

@@ -36,6 +36,8 @@ class ReplyQuoteFormatter:
             return ""
         if len(quote) <= limit:
             return quote
+        if limit <= 30:
+            return quote[:limit]
         trimmed = _trim_to_section(quote, limit - 30)
         return f"{trimmed}\n\n[... {len(quote) - len(trimmed)} characters truncated ...]"
 

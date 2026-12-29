@@ -303,3 +303,43 @@ def test_watchdog_recovery_stamps_observed_identity() -> None:
     assert detail["trigger"] == "inflight_deadline"
     assert detail["stalled_gen"] == 1
     assert detail["stalled_pid"] == 12345
+
+
+def test_watchdog_stop_wakes_immediately() -> None:
+    """stop() must wake the watchdog immediately via its Event, not sleep full interval."""
+    client = FakeClient()
+    client._watchdog_interval = 60.0
+    watchdog = PromptWatchdog(client)
+    watchdog.start()
+    first_thread = watchdog._thread
+    assert first_thread is not None and first_thread.is_alive()
+
+    start = time.monotonic()
+    watchdog.stop()
+    elapsed = time.monotonic() - start
+    assert elapsed < 1.0
+    assert not first_thread.is_alive()
+
+    # Fast restart creates a single live thread without leaking.
+    watchdog.start()
+    second_thread = watchdog._thread
+    assert second_thread is not None and second_thread.is_alive()
+    assert second_thread is not first_thread
+    watchdog.stop()
+    assert not second_thread.is_alive()
+
+
+def test_watchdog_recovery_stamps_recorded_gen() -> None:
+    client = FakeClient()
+    recorded: list[int] = []
+    client._record_restart_attempt = lambda: recorded.append(1)  # type: ignore[attr-defined]
+    watchdog = PromptWatchdog(client)
+    client._inflight_future = concurrent.futures.Future()
+    client._inflight_deadline = time.monotonic() - 1.0
+    client._pending[1] = None
+    client._active_prompts = {}
+    watchdog._running = True
+
+    watchdog.check()
+    assert recorded == [1]
+    assert client._watchdog_recorded_gen == 1  # type: ignore[attr-defined]

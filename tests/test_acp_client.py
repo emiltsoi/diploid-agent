@@ -1265,3 +1265,114 @@ def test_replay_overflow_warns_once_and_rewarns(caplog) -> None:
     with caplog.at_level(logging.WARNING):
         _push(_REPLAY_CAP + 1)
     assert sum("Replay buffer full" in r.message for r in caplog.records) == 1
+
+
+# ------------------------------------------------------------------ Wave 1B tests
+
+
+def test_close_unregisters_atexit(monkeypatch) -> None:
+    import atexit
+
+    unregistered: list[Any] = []
+    orig = atexit.unregister
+    monkeypatch.setattr(atexit, "unregister", lambda fn: (unregistered.append(fn), orig(fn)))
+
+    client = AcpClient(agent_bin="/bin/true", api_key="test-key")
+    client.close()
+    assert any(getattr(fn, "__self__", None) is client for fn in unregistered)
+
+
+def test_create_session_none_mcp_servers_keeps_active_list_and_normalizes_once(
+    monkeypatch,
+) -> None:
+    client = AcpClient(agent_bin="/bin/true", api_key="test-key")
+    active = [{"name": "active-srv", "command": "python", "args": [], "env": {}}]
+    client._state._mcp_servers = list(active)
+
+    normalize_calls: list[Any] = []
+    orig_normalize = client.substrate.mcp_delivery.normalize
+
+    def counting_normalize(sandbox: Any, servers: Any) -> list[dict[str, Any]]:
+        normalize_calls.append(servers)
+        return orig_normalize(sandbox, servers)
+
+    captured_mcp: list[Any] = []
+
+    async def fake_create(prompt_text: str, *, mcp_servers: Any = None, **kw: Any) -> Any:
+        captured_mcp.append(mcp_servers)
+        return AcpPromptResult(reply="ok", session_id="s-1")
+
+    monkeypatch.setattr(client.substrate.mcp_delivery, "normalize", counting_normalize)
+    monkeypatch.setattr(client, "_create_session", fake_create)
+    monkeypatch.setattr(
+        client,
+        "_run",
+        lambda coro, timeout=None, background=False: asyncio.run(coro),
+    )
+    # Pretend transport is already healthy with the active list.
+    client._initialized = True
+    client._transport_healthy = True
+    client._proc = FakeProcess()  # type: ignore[assignment]
+    client._loop = type(
+        "_L", (), {"is_closed": lambda self: False, "is_running": lambda self: True}
+    )()
+    monkeypatch.setattr(client._control, "ensure_listening", lambda: None)
+    monkeypatch.setattr(client._watchdog, "start", lambda: None)
+
+    try:
+        client.create_session("hello", mcp_servers=None)
+        assert captured_mcp == [active]
+        assert len(normalize_calls) == 1
+    finally:
+        client._initialized = False
+        client._proc = None
+        client._loop = None
+
+
+def test_restart_transport_skips_double_count_after_watchdog(monkeypatch) -> None:
+    client = AcpClient(
+        agent_bin="/bin/true",
+        api_key="test-key",
+        max_restarts=1,
+        restart_backoff_window=60.0,
+    )
+    client._transport.generation = 5
+    client._initialized = False
+    client._transport_healthy = False
+    # Simulate watchdog already recording restart attempt for stalled gen 5.
+    client._record_restart_attempt()
+    client._state._watchdog_recorded_gen = 5  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(client, "close", lambda: None)
+    monkeypatch.setattr(client, "_ensure_started", lambda mcp_servers=None: None)
+
+    client.restart_transport()
+    assert client._restart_history_store.count("transport_error") == 1
+
+
+def test_lifecycle_log_tolerates_corrupt_lines_and_scans_deep_wake_tail(tmp_path: Path) -> None:
+    log = AcpLifecycleLog(tmp_path / "lifecycle.jsonl", max_lines=50)
+    log.write("session.resume.success", chat_id="chat-a")
+    with log.path.open("a", encoding="utf-8") as f:
+        f.write("{not valid json\n")
+    for i in range(25):
+        log.write("prompt.summarize", chat_id="chat-other", detail={"i": i})
+
+    # recent_events skips corrupt JSON cleanly.
+    assert len(log.recent_events(limit=50)) == 26
+    # last_wake_event_for scans beyond the old limit*10=10 window.
+    wake = log.last_wake_event_for("chat-a")
+    assert wake is not None
+    assert wake["event"] == "session.resume.success"
+
+
+def test_lifecycle_log_trims_atomically_past_slack(tmp_path: Path) -> None:
+    from diploid_agent.acp_client.lifecycle import _TRIM_SLACK
+
+    log = AcpLifecycleLog(tmp_path / "lifecycle.jsonl", max_lines=10)
+    for i in range(10 + _TRIM_SLACK):
+        log.write("ev", detail={"i": i})
+
+    remaining = log.recent_events(limit=1000)
+    assert len(remaining) == 10
+    assert remaining[-1]["detail"]["i"] == 10 + _TRIM_SLACK - 1

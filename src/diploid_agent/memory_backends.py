@@ -6,7 +6,9 @@ import abc
 import hashlib
 import json
 import logging
+import os
 import re
+import tempfile
 import threading
 import time
 from datetime import UTC, datetime
@@ -15,10 +17,38 @@ from typing import Any
 
 import httpx
 
-from diploid_agent._compat import safe_dir_name
+from diploid_agent._compat import atomic_replace, safe_dir_name
 from diploid_agent.memory_models import MemoryItem
+from diploid_agent.sanitize import sanitize_json_value, sanitize_surrogates
+from diploid_agent.text import trim_to_section
 
 logger = logging.getLogger(__name__)
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Atomically write UTF-8 text to ``path`` with surrogate sanitization."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    clean = sanitize_surrogates(content)
+    tmp_path: Path | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(clean)
+            f.flush()
+            os.fsync(f.fileno())
+        atomic_replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 class MemoryBackend(abc.ABC):
@@ -60,27 +90,23 @@ class MemoryBackend(abc.ABC):
     def close(self) -> None:
         """Release any resources held by the backend."""
 
+    def _mark_unhealthy(self) -> None:
+        with self._health_lock:
+            self._health_ok = False
+            self._health_checked_at = time.monotonic()
+
     def file_store(self) -> FileMemoryBackend | None:
         """The file-backed store behind this backend, if any."""
         return None
 
 
-def _trim_to_section(text: str, limit: int) -> str:
-    """Return the first `limit` characters, rounded down to a section break."""
-    if len(text) <= limit:
-        return text
-    candidate = text[:limit]
-    last_blank = candidate.rfind("\n\n")
-    if last_blank > 0:
-        return text[:last_blank]
-    last_newline = candidate.rfind("\n")
-    if last_newline > 0:
-        return text[:last_newline]
-    return candidate
+_trim_to_section = trim_to_section
 
 
 def _trim_to_last_section(text: str, limit: int) -> str:
     """Return the last `limit` characters, rounded to a leading section break."""
+    if limit <= 0:
+        return ""
     if len(text) <= limit:
         return text
     for m in reversed(list(re.finditer(r"\n## ", text))):
@@ -111,7 +137,7 @@ class FileMemoryBackend(MemoryBackend):
         self.max_chat_memory_chars = max_chat_memory_chars
         self.read_only = read_only
         self._transcript_lock = threading.Lock()
-        self._transcript_cache: tuple[int, float, list[dict[str, Any]]] | None = None
+        self._transcript_cache: tuple[int, float, int, list[dict[str, Any]]] | None = None
         if not self.read_only:
             self._maybe_migrate_legacy_files()
 
@@ -157,6 +183,11 @@ class FileMemoryBackend(MemoryBackend):
     def health(self) -> bool:
         return True
 
+    def _mark_unhealthy(self) -> None:
+        with self._health_lock:
+            self._health_ok = False
+            self._health_checked_at = time.monotonic()
+
     def file_store(self) -> FileMemoryBackend | None:
         return self
 
@@ -175,10 +206,11 @@ class FileMemoryBackend(MemoryBackend):
             return []
         with self._transcript_lock:
             cache = self._transcript_cache
-            if cache is not None and cache[0] == st.st_size and cache[1] == st.st_mtime:
-                return list(cache[2])
-            if cache is not None and st.st_size > cache[0]:
-                entries = list(cache[2])
+            same_file = cache is not None and cache[2] == st.st_ino
+            if same_file and cache[0] == st.st_size and cache[1] == st.st_mtime:
+                return list(cache[3])
+            if same_file and st.st_size > cache[0]:
+                entries = list(cache[3])
                 offset = cache[0]
             else:
                 entries = []
@@ -186,14 +218,28 @@ class FileMemoryBackend(MemoryBackend):
             with open(path, "rb") as f:
                 f.seek(offset)
                 raw = f.read()
-            for line in raw.decode("utf-8", errors="replace").splitlines():
+            last_nl = raw.rfind(b"\n")
+            if last_nl >= 0:
+                complete_raw = raw[: last_nl + 1]
+                trailing_raw = raw[last_nl + 1 :]
+                new_offset = offset + last_nl + 1
+            else:
+                complete_raw = b""
+                trailing_raw = raw
+                new_offset = offset
+            for line in complete_raw.decode("utf-8", errors="replace").splitlines():
                 if line.strip():
                     try:
                         entries.append(json.loads(line))
                     except json.JSONDecodeError:
                         continue
-            self._transcript_cache = (offset + len(raw), st.st_mtime, entries)
-            return list(entries)
+            self._transcript_cache = (new_offset, st.st_mtime, st.st_ino, list(entries))
+            if trailing_raw.strip():
+                try:
+                    entries.append(json.loads(trailing_raw.decode("utf-8", errors="replace")))
+                except json.JSONDecodeError:
+                    pass
+            return entries
 
     def append_transcript(
         self,
@@ -206,15 +252,27 @@ class FileMemoryBackend(MemoryBackend):
         self._session_dir.mkdir(parents=True, exist_ok=True)
         marker = {"external": True} if external else {}
         with open(self._transcript_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"role": "user", "content": user_message, **marker}) + "\n")
-            f.write(json.dumps({"role": "assistant", "content": assistant_reply, **marker}) + "\n")
+            f.write(
+                json.dumps({"role": "user", "content": sanitize_surrogates(user_message), **marker})
+                + "\n"
+            )
+            f.write(
+                json.dumps(
+                    {
+                        "role": "assistant",
+                        "content": sanitize_surrogates(assistant_reply),
+                        **marker,
+                    }
+                )
+                + "\n"
+            )
 
     def append_system_note(self, text: str) -> None:
         """Append a single system/mesh note to the transcript."""
         self._ensure_writeable()
         self._session_dir.mkdir(parents=True, exist_ok=True)
         with open(self._transcript_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"role": "system", "content": text}) + "\n")
+            f.write(json.dumps({"role": "system", "content": sanitize_surrogates(text)}) + "\n")
 
     def retain(self, items: list[MemoryItem]) -> None:
         """Append memory/summary items to MEMORY.md; turns go to transcript."""
@@ -226,9 +284,10 @@ class FileMemoryBackend(MemoryBackend):
         for item in items:
             if "turn" in item.tags:
                 continue
-            ts = item.timestamp
-            tag_str = ", ".join(item.tags)
-            blocks.append(f"## {ts} ({tag_str})\n\n{item.content}\n")
+            ts = sanitize_surrogates(item.timestamp)
+            tag_str = sanitize_surrogates(", ".join(item.tags))
+            content = sanitize_surrogates(item.content)
+            blocks.append(f"## {ts} ({tag_str})\n\n{content}\n")
         if blocks:
             with open(self.memory_path, "a", encoding="utf-8") as f:
                 f.write("\n".join(blocks) + "\n")
@@ -237,7 +296,7 @@ class FileMemoryBackend(MemoryBackend):
         path = self.memory_path
         if not path.exists():
             return ""
-        return path.read_text(encoding="utf-8")
+        return path.read_text(encoding="utf-8", errors="replace")
 
     def _load_memory_text(self) -> str:
         """Alias for ``load_memory_text`` kept for existing callers."""
@@ -247,7 +306,7 @@ class FileMemoryBackend(MemoryBackend):
         path = self._archive_path
         if not path.exists():
             return ""
-        return path.read_text(encoding="utf-8")
+        return path.read_text(encoding="utf-8", errors="replace")
 
     def _keyword_score(self, query: str, text: str) -> float:
         words = [w.lower() for w in re.findall(r"\w+", query) if len(w) > 2]
@@ -356,6 +415,31 @@ class ScopedFileMemoryBackend(FileMemoryBackend):
             max_chat_memory_chars=max_chat_memory_chars,
             read_only=True,
         )
+        self._validate_all_scoped_paths()
+
+    def _validate_scoped_path(self, path: Path) -> Path:
+        if path.is_symlink():
+            raise ValueError(f"scoped memory refuses symlink: {path.name}")
+        resolved = path.resolve()
+        if not resolved.is_relative_to(self.memory_root):
+            raise ValueError(f"scoped memory path escapes root: {path.name}")
+        return resolved
+
+    def _validate_all_scoped_paths(self) -> None:
+        for path in (self._transcript_path, self.memory_path, self._archive_path):
+            self._validate_scoped_path(path)
+
+    def load_transcript(self) -> list[dict[str, Any]]:
+        self._validate_scoped_path(self._transcript_path)
+        return super().load_transcript()
+
+    def load_memory_text(self) -> str:
+        self._validate_scoped_path(self.memory_path)
+        return super().load_memory_text()
+
+    def _load_archive_text(self) -> str:
+        self._validate_scoped_path(self._archive_path)
+        return super()._load_archive_text()
 
     @property
     def _session_dir(self) -> Path:
@@ -365,6 +449,7 @@ class ScopedFileMemoryBackend(FileMemoryBackend):
         raise RuntimeError("scoped file memory backend is read-only")
 
     def stats(self) -> dict[str, Any]:
+        self._validate_all_scoped_paths()
         stats = super().stats()
         stats["backend"] = "scoped-file"
         stats["read_only"] = True
@@ -372,6 +457,7 @@ class ScopedFileMemoryBackend(FileMemoryBackend):
 
     def scoped_evidence(self) -> dict[str, Any]:
         """Return privacy-minimized shape evidence for this exact memory scope."""
+        self._validate_all_scoped_paths()
         stats = self.stats()
         transcript_entries = len(self.load_transcript())
         return {
@@ -497,6 +583,11 @@ class HindsightMemoryBackend(MemoryBackend):
                 self._health_ok = False
             return self._health_ok
 
+    def _mark_unhealthy(self) -> None:
+        with self._health_lock:
+            self._health_ok = False
+            self._health_checked_at = time.monotonic()
+
     def file_store(self) -> FileMemoryBackend | None:
         return self._fallback
 
@@ -546,8 +637,10 @@ class HindsightMemoryBackend(MemoryBackend):
             # slow Hindsight.
             return
         try:
-            with self._spool_lock, open(self._spool_path, "r+", encoding="utf-8") as f:
-                lines = f.readlines()
+            with self._spool_lock:
+                lines = self._spool_path.read_text(encoding="utf-8", errors="replace").splitlines(
+                    keepends=True
+                )
             if not lines:
                 return
 
@@ -558,10 +651,20 @@ class HindsightMemoryBackend(MemoryBackend):
                 batch_lines = lines[i : i + 20]
                 batch_entries: list[tuple[int, dict[str, Any]]] = []
                 for offset, line in enumerate(batch_lines):
+                    idx = i + offset
                     try:
-                        batch_entries.append((i + offset, json.loads(line)))
+                        parsed = json.loads(line)
                     except json.JSONDecodeError:
+                        flushed.add(idx)
+                        self._dead_letter({"raw": line.rstrip("\n")}, reason="malformed_json")
+                        logger.warning("Quarantining malformed spooled Hindsight line %d", idx)
                         continue
+                    if not isinstance(parsed, dict):
+                        flushed.add(idx)
+                        self._dead_letter({"raw": line.rstrip("\n")}, reason="non_object_json")
+                        logger.warning("Quarantining non-object spooled Hindsight line %d", idx)
+                        continue
+                    batch_entries.append((idx, parsed))
                 if not batch_entries:
                     continue
 
@@ -598,25 +701,28 @@ class HindsightMemoryBackend(MemoryBackend):
                 # _flush_lock serializes passes and _spool() only appends, so
                 # the snapshot indices still address the same lines; anything
                 # appended mid-flush sits past them and is preserved.
-                with self._spool_lock, open(self._spool_path, "r+", encoding="utf-8") as f:
-                    current = f.readlines()
-                    remaining = [line for i, line in enumerate(current) if i not in flushed]
-                    f.seek(0)
-                    f.writelines(remaining)
-                    f.truncate()
+                with self._spool_lock:
+                    if self._spool_path.exists():
+                        current = self._spool_path.read_text(
+                            encoding="utf-8", errors="replace"
+                        ).splitlines(keepends=True)
+                        remaining = [line for i, line in enumerate(current) if i not in flushed]
+                        _atomic_write_text(self._spool_path, "".join(remaining))
         finally:
             self._flush_lock.release()
 
     def _spool(self, items: list[MemoryItem]) -> None:
         with self._spool_lock, open(self._spool_path, "a", encoding="utf-8") as f:
-            f.writelines(json.dumps(item.to_hindsight()) + "\n" for item in items)
+            f.writelines(
+                json.dumps(sanitize_json_value(item.to_hindsight())) + "\n" for item in items
+            )
 
     def _dead_letter(self, item: dict[str, Any], *, reason: str) -> None:
         """Write an unprocessable item to a dead-letter spool for inspection."""
         entry = {
             "timestamp": datetime.now(UTC).isoformat(),
-            "reason": reason,
-            "item": item,
+            "reason": sanitize_surrogates(reason),
+            "item": sanitize_json_value(item),
         }
         with self._dead_letter_lock, open(self._dead_letter_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, default=str) + "\n")
@@ -686,16 +792,19 @@ class HindsightMemoryBackend(MemoryBackend):
                     self.metrics.inc("hindsight_retain_total")
                 return
             # 5xx, 429, or a 2xx with success=False are all transient.
+            self._mark_unhealthy()
             logger.warning("Hindsight retain returned %s, will retry", resp.status_code)
             raise RuntimeError(f"Hindsight retain returned {resp.status_code}")
         except httpx.HTTPStatusError as exc:
             if 500 <= exc.response.status_code < 600:
                 # Transient server error; leave in spool for retry.
+                self._mark_unhealthy()
                 logger.warning("Hindsight retain failed (5xx): %s", exc)
                 if self.metrics is not None:
                     self.metrics.inc("hindsight_retain_failures_total", reason="5xx")
                 raise
             if exc.response.status_code == 429:
+                self._mark_unhealthy()
                 logger.warning("Hindsight rate limit: %s", exc)
                 if self.metrics is not None:
                     self.metrics.inc("hindsight_retain_failures_total", reason="429")
@@ -710,6 +819,7 @@ class HindsightMemoryBackend(MemoryBackend):
             for payload in payloads:
                 self._dead_letter(payload, reason=f"{exc.response.status_code}")
         except httpx.RequestError:
+            self._mark_unhealthy()
             logger.warning("Hindsight retain request failed (network)")
             if self.metrics is not None:
                 self.metrics.inc("hindsight_retain_failures_total", reason="network")
@@ -779,6 +889,19 @@ class HindsightMemoryBackend(MemoryBackend):
             if text:
                 return f"Memory from previous turns:\n\n{text}"
             return ""
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code >= 500 or exc.response.status_code == 429:
+                self._mark_unhealthy()
+            logger.warning("Hindsight recall failed: %s", exc)
+            if self._fallback:
+                return self._fallback.recall(query, tags=tags, kind=kind, max_tokens=max_tokens)
+            return ""
+        except httpx.RequestError as exc:
+            self._mark_unhealthy()
+            logger.warning("Hindsight recall failed: %s", exc)
+            if self._fallback:
+                return self._fallback.recall(query, tags=tags, kind=kind, max_tokens=max_tokens)
+            return ""
         except Exception as exc:  # noqa: BLE001
             logger.warning("Hindsight recall failed: %s", exc)
             if self._fallback:
@@ -798,10 +921,13 @@ class HindsightMemoryBackend(MemoryBackend):
         return {"backend": "hindsight", "reachable": False}
 
     def append_system_note(self, text: str) -> None:
-        """Append a note locally and queue it for hindsight if available."""
-        if self._fallback is not None:
-            self._fallback.append_system_note(text)
-        item = MemoryItem(content=text, context="system", tags=["system_note"])
+        """Append a note to the local transcript and queue it for hindsight."""
+        self._transcript_store.append_system_note(text)
+        item = MemoryItem(
+            content=text,
+            context="system",
+            tags=["system_note", f"chat:{self.chat_id}"],
+        )
         valid, _rejected = self._partition_items([item])
         if valid:
             self._spool(valid)
@@ -812,4 +938,5 @@ class HindsightMemoryBackend(MemoryBackend):
                 logger.debug("Hindsight system-note flush failed (will retry): %s", exc)
 
     def close(self) -> None:
-        self._client.close()
+        with self._flush_lock:
+            self._client.close()

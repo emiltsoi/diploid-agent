@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import logging
 import time
+import traceback
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -12,6 +13,7 @@ from diploid_agent.dispatch import Dispatch, DispatchStatus
 from diploid_agent.memory import MemoryItem
 from diploid_agent.models import ChatResult, PartialTurn, SessionRecord, WakeEvent
 from diploid_agent.plugins.base import SleepContext, StatePlugin, TurnInfo, WakeContext
+from diploid_agent.plugins.broken import FailedPlugin
 from diploid_agent.plugins.contexts import (
     DispatchCompleteContext,
     DispatchContinueContext,
@@ -50,6 +52,10 @@ class PluginHooks:
     def __init__(self, manager: PluginManager) -> None:
         self._manager = manager
         self._enabled_cache: dict[str, tuple[int, list[PluginConfig]]] = {}
+
+    def clear_cache(self) -> None:
+        """Drop all cached per-chat enabled plugin lists."""
+        self._enabled_cache.clear()
 
     def _plugins_for(self, chat_id: str) -> list[StatePlugin]:
         generation, enabled = self._enabled_cache.get(chat_id, (-1, []))
@@ -114,7 +120,11 @@ class PluginHooks:
             key = (plugin.name, slot)
 
             if not is_first and not force and last_blocks is not None:
-                changed = plugin.prompt_block_changed(last_prompt_time)
+                try:
+                    changed = plugin.prompt_block_changed(last_prompt_time)
+                except Exception:
+                    logger.exception("prompt_block_changed failed for plugin %s", plugin.name)
+                    changed = None
                 if changed is not None and not changed:
                     continue
 
@@ -202,8 +212,21 @@ class PluginHooks:
     ) -> str:
         for cfg in self._manager._plugins:
             if cfg.name == plugin_name:
+                if not self._manager._is_enabled_for(chat_id, cfg):
+                    raise KeyError(f"Plugin is disabled: {plugin_name}")
                 plugin = self._manager._get_or_create(chat_id, cfg)
-                result = plugin.event(event=event, raw_args=raw_args, **params)
+                try:
+                    result = plugin.event(event=event, raw_args=raw_args, **params)
+                except Exception as exc:
+                    logger.exception("event() failed for plugin %s", plugin_name)
+                    self._manager._record_incident(
+                        plugin=plugin_name,
+                        phase="event",
+                        error=traceback.format_exc(),
+                        action="event_error",
+                        chat_id=chat_id,
+                    )
+                    return f"Plugin '{plugin_name}' event '{event or 'unknown'}' failed: {exc}"
                 self.on_event(
                     chat_id,
                     event or "unknown",
@@ -237,9 +260,25 @@ class PluginHooks:
         )
         self._notify_hook(chat_id, "on_sleeping", context)
 
+    def _notify_instantiated(self, chat_id: str, hook_name: str, *args: Any) -> None:
+        """Void fan-out over already-instantiated plugins without lazy startup."""
+        cache = self._manager._instances.get(chat_id)
+        if not cache:
+            return
+        for plugin in list(cache.values()):
+            if isinstance(plugin, FailedPlugin):
+                continue
+            method = getattr(plugin, hook_name, None)
+            if method is None:
+                continue
+            try:
+                method(*args)
+            except Exception:
+                logger.exception("%s failed for plugin %s", hook_name, plugin.name)
+
     def on_shutdown(self, chat_id: str, context: ShutdownContext) -> None:
-        self._notify_hook(chat_id, "on_shutdown", context)
-        self._notify_hook(
+        self._notify_instantiated(chat_id, "on_shutdown", context)
+        self._notify_instantiated(
             chat_id,
             "on_sleeping",
             SleepContext(
@@ -301,6 +340,15 @@ class PluginHooks:
                     )
                     continue
                 return result
+            if not isinstance(result, type(context)):
+                logger.warning(
+                    "Plugin %s returned %s from hook %s (expected %s); ignoring",
+                    plugin.name,
+                    type(result).__name__,
+                    hook_name,
+                    type(context).__name__,
+                )
+                continue
             context = result
         return context
 

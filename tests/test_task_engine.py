@@ -120,6 +120,24 @@ def test_task_chain_starts_dependent_tasks(tmp_path: Path) -> None:
     bus.stop()
 
 
+def test_unrelated_ready_task_is_not_auto_started(tmp_path: Path) -> None:
+    engine, mgr, bus = _fixture_engine(tmp_path)
+    first = Task(name="first", command="echo first", cwd=tmp_path)
+    independent = Task(name="independent", command="echo independent", cwd=tmp_path)
+    plan = mgr.create_plan("independent-ready", tasks=[first, independent])
+
+    engine.start_task(plan.id, first.id)
+    finished = _wait_for_task(mgr, plan.id, first.id, timeout=5.0)
+    assert finished.status == TaskStatus.DONE
+    time.sleep(0.1)
+
+    unrelated = mgr.get_task(plan.id, independent.id)
+    assert unrelated is not None
+    assert unrelated.status == TaskStatus.READY
+    engine.shutdown()
+    bus.stop()
+
+
 def test_event_bus_emits_completion(tmp_path: Path) -> None:
     engine, mgr, bus = _fixture_engine(tmp_path)
     captured: list[Event] = []
@@ -387,3 +405,137 @@ def test_task_config_validates_acp_fields() -> None:
         TaskConfig(acp_model="")
     with pytest.raises(ValueError):
         TaskConfig(acp_model="   ")
+
+
+def test_shell_task_scrubs_harness_secrets(tmp_path: Path, monkeypatch) -> None:
+    import shlex
+    import sys
+
+    secrets = (
+        "WINDSURF_API_KEY",
+        "ACP_API_KEY",
+        "HARNESS_API_KEY",
+        "TELEGRAM_BOT_TOKEN",
+        "HINDSIGHT_API_KEY",
+    )
+    for key in secrets:
+        monkeypatch.setenv(key, f"secret-{key}")
+
+    script = f"import os; print(','.join(k for k in {secrets!r} if k in os.environ))"
+    cmd = f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}"
+    engine, mgr, bus = _fixture_engine(tmp_path)
+    try:
+        plan = mgr.create_plan("scrub", tasks=[Task(name="env", command=cmd)])
+        task = engine.start_task(plan.id)
+        finished = _wait_for_task(mgr, plan.id, task.id, timeout=5.0)
+        assert finished.status == TaskStatus.DONE
+        assert (finished.result or "").strip() == ""
+    finally:
+        engine.shutdown()
+        bus.stop()
+
+
+def test_shell_task_honors_per_task_timeout(tmp_path: Path) -> None:
+    import shlex
+    import sys
+
+    cmd = f"{shlex.quote(sys.executable)} -c {shlex.quote('import time; time.sleep(5)')}"
+    engine, mgr, bus = _fixture_engine(tmp_path, shell_timeout=60.0)
+    try:
+        plan = mgr.create_plan(
+            "per-task-timeout",
+            tasks=[Task(name="slow", command=cmd, acp_timeout=0.2)],
+        )
+        task = engine.start_task(plan.id)
+        finished = _wait_for_task(mgr, plan.id, task.id, timeout=5.0)
+        assert finished.status == TaskStatus.FAILED
+        assert finished.timed_out is True
+        assert "Timed out after 0.2s" in (finished.log or "")
+    finally:
+        engine.shutdown()
+        bus.stop()
+
+
+def test_shutdown_terminates_active_shell_and_closes_owned_engines(tmp_path: Path) -> None:
+    import shlex
+    import sys
+
+    cmd = f"{shlex.quote(sys.executable)} -c {shlex.quote('import time; time.sleep(30)')}"
+    engine, mgr, bus = _fixture_engine(tmp_path, shell_timeout=60.0)
+    closed: list[bool] = []
+
+    class _OwnedEngine:
+        def close(self) -> None:
+            closed.append(True)
+
+    try:
+        plan = mgr.create_plan("shutdown-kill", tasks=[Task(name="sleeper", command=cmd)])
+        task = engine.start_task(plan.id)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            with engine._active_lock:
+                if task.id in engine._active_procs:
+                    break
+            time.sleep(0.02)
+        with engine._active_lock:
+            assert task.id in engine._active_procs
+            engine._active_engines["fake-owned"] = _OwnedEngine()  # type: ignore[assignment]
+
+        started = time.monotonic()
+        engine.shutdown(wait=True)
+        elapsed = time.monotonic() - started
+        assert elapsed < 5.0
+        assert closed == [True]
+        with engine._active_lock:
+            assert not engine._active_procs
+    finally:
+        bus.stop()
+
+
+def test_worker_pool_submit_after_shutdown_raises() -> None:
+    pool = WorkerPool(max_workers=1)
+    pool.shutdown()
+    with pytest.raises(RuntimeError, match="shut down"):
+        pool.submit("task-1", lambda: None)
+
+
+def test_task_engine_start_task_after_shutdown_does_not_strand_running(tmp_path: Path) -> None:
+    engine, mgr, bus = _fixture_engine(tmp_path)
+    try:
+        plan = mgr.create_plan("shutdown-start", tasks=[Task(name="noop", type=TaskType.NOOP)])
+        task_id = plan.tasks[0].id
+        engine.shutdown()
+
+        with pytest.raises(RuntimeError, match="shut down"):
+            engine.start_task(plan.id, task_id)
+
+        task = mgr.get_task(plan.id, task_id)
+        assert task is not None
+        assert task.status == TaskStatus.READY
+    finally:
+        bus.stop()
+
+
+def test_task_engine_start_task_rolls_back_on_submit_runtime_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    engine, mgr, bus = _fixture_engine(tmp_path)
+    try:
+        plan = mgr.create_plan("submit-race", tasks=[Task(name="noop", type=TaskType.NOOP)])
+        task_id = plan.tasks[0].id
+
+        def _fail_submit(tid: str, fn) -> None:
+            raise RuntimeError("WorkerPool is shut down")
+
+        monkeypatch.setattr(engine._pool, "submit", _fail_submit)
+
+        with pytest.raises(RuntimeError, match="shut down"):
+            engine.start_task(plan.id, task_id)
+
+        task = mgr.get_task(plan.id, task_id)
+        assert task is not None
+        assert task.status == TaskStatus.FAILED
+        assert "shut down" in (task.log or "")
+    finally:
+        engine.shutdown()
+        bus.stop()

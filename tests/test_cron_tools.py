@@ -566,3 +566,50 @@ def test_work_object_lint_working_memory_info(tmp_path: Path, capsys) -> None:
     )
     out = capsys.readouterr().out
     assert "working-memory plan lines: 3" in out
+
+
+def test_count_appends_handles_malformed_date_keys(tmp_path: Path) -> None:
+    mem = tmp_path / "MEMORY.md"
+    state = tmp_path / "daily_appends.json"
+    mem.write_text("a\nb\n")
+    state.write_text(
+        json.dumps({"days": {"not-a-date": {"persona": 99}}, "_seen": {"MEMORY.md@persona": 1}})
+    )
+    assert count_appends(_args(mem, state)) == 0
+    data = json.loads(state.read_text())
+    assert "not-a-date" not in data["days"]
+    assert state.with_suffix(".json.lock").exists()
+    assert not state.with_suffix(".json.new").exists()
+
+
+def test_quarantine_lint_handles_null_quarantined_at(tmp_path: Path, capsys) -> None:
+    qf = tmp_path / "wake_queue.quarantine.jsonl"
+    qf.write_text(json.dumps({"id": "w1", "quarantined_at": None}) + "\n")
+    rc = main(["quarantine-lint", "--file", str(qf)])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "1 dead-lettered" in out
+    assert "oldest quarantined_at 0" in out
+
+
+def test_ping_uses_windows_flags(monkeypatch) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from diploid_agent import cron_tools
+
+    captured: list[list[str]] = []
+
+    def _fake_run(cmd, **_kw):
+        captured.append(list(cmd))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(cron_tools.subprocess, "run", _fake_run)
+
+    assert cron_tools._ping("127.0.0.1", 2) is True
+    assert cron_tools._ping("127.0.0.1", 0) is True
+    assert captured == [
+        ["ping", "-n", "1", "-w", "2000", "127.0.0.1"],
+        ["ping", "-n", "1", "-w", "100", "127.0.0.1"],
+    ]

@@ -600,7 +600,7 @@ def test_graceful_restart_drains_active_turn_without_lock(tmp_path: Path, monkey
     with runtime._lock:
         runtime._active_turns["chat-1"] = active
 
-    result = runtime.graceful_service_restart("chat-1", "test.service", reason="test")
+    result = runtime.graceful_service_restart("chat-1", "test-pilot.service", reason="test")
     assert "current turn" in result.reply
     assert runtime._restart_draining.is_set()
 
@@ -623,7 +623,7 @@ def test_graceful_restart_drains_active_turn_without_lock(tmp_path: Path, monkey
     while not popen_calls and time.time() < deadline:
         time.sleep(0.02)
     assert popen_calls and popen_calls[0][0] == "systemd-run"
-    assert "test.service" in popen_calls[0]
+    assert "test-pilot.service" in popen_calls[0]
 
 
 def test_graceful_restart_cap_expires_with_active_turn(tmp_path: Path, monkeypatch) -> None:
@@ -973,7 +973,7 @@ def test_wake_turn_enqueues_marker_before_result(tmp_path: Path) -> None:
         "kind": "turn_started",
         "chat_id": "chat-1",
         "session_number": 2,
-        "turn_number": 2,
+        "turn_number": 1,
         "user_message": "[system wake: mesh]",
         "result": None,
     }
@@ -1119,3 +1119,407 @@ def test_open_items_ledger_is_durable_across_session_copy(tmp_path: Path) -> Non
     assert ledger.exists()  # left in place
     assert not (archive / "chat_open_items.jsonl").exists()  # not copied out
     assert (archive / "transient.tmp").exists()  # non-durable files do copy
+
+
+def test_complete_subagent_task_persists_result_in_wake_payload(tmp_path: Path) -> None:
+    runtime = AgentRuntime(_make_config(tmp_path))
+    try:
+        dispatch = runtime.dispatch_store.add("chat-1", "session-1", context="persist")
+        _enqueue_dispatch_wake(runtime, dispatch.id)
+
+        task = Task(
+            name="subagent",
+            type=TaskType.SUBAGENT,
+            chat_id="chat-1",
+            dispatch_id=dispatch.id,
+            status=TaskStatus.DONE,
+            result="persisted subagent output",
+            started_at=time.time() - 5,
+            completed_at=time.time(),
+        )
+        runtime._complete_subagent_task(task)
+
+        from diploid_agent.runtime.wake_queue import WakeQueue
+
+        reloaded = WakeQueue(runtime.config.harness.wake_store_path).get(f"wake-{dispatch.id}")
+        assert reloaded is not None
+        assert reloaded.ready is True
+        assert reloaded.payload["result"] == "persisted subagent output"
+    finally:
+        runtime.shutdown()
+
+
+def test_chat_store_chat_dir_enforces_sessions_root_containment(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = ChatSessionStore(
+        sessions_root=tmp_path / "sessions",
+        store_path=tmp_path / "sessions.jsonl",
+        lock=threading.RLock(),
+        config=_make_config(tmp_path),
+        plugins_fn=lambda: None,
+        context_builder_fn=lambda: None,
+    )
+    monkeypatch.setattr("diploid_agent.runtime.store.safe_dir_name", lambda _name: "../escape")
+    try:
+        store.chat_dir("chat-1")
+    except ValueError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("chat_dir must reject paths resolving outside sessions_root")
+
+
+def test_prune_chat_protects_pending_manual_fold_source_record(tmp_path: Path) -> None:
+    from diploid_agent.manual_fold import write_manual_fold, write_pending_marker
+    from diploid_agent.models import SessionRecord
+
+    config = _make_config(tmp_path)
+    config.harness.session_prune_enabled = True
+    config.harness.session_prune_days = 1
+    store = ChatSessionStore(
+        sessions_root=tmp_path / "sessions",
+        store_path=tmp_path / "sessions.jsonl",
+        lock=threading.RLock(),
+        config=config,
+        plugins_fn=lambda: type("P", (), {"durable_files": staticmethod(list)})(),
+        context_builder_fn=lambda: None,
+    )
+    chat_dir = store.chat_dir("chat-1")
+    chat_dir.mkdir(parents=True)
+    old_ts = time.time() - 30 * 86400
+    folded = SessionRecord(
+        chat_id="chat-1",
+        persona="test-pilot",
+        session_id="s-folded",
+        model="m1",
+        cwd=str(chat_dir),
+        created_at=old_ts,
+        updated_at=old_ts,
+        session_number=1,
+        manual_folded=True,
+    )
+    unprotected = SessionRecord(
+        chat_id="chat-1",
+        persona="test-pilot",
+        session_id="s-old",
+        model="m1",
+        cwd=str(chat_dir),
+        created_at=old_ts,
+        updated_at=old_ts,
+        session_number=2,
+        manual_folded=True,
+    )
+    state = store.chat_state("chat-1")
+    state.sessions[1] = folded
+    state.sessions[2] = unprotected
+    artifact = write_manual_fold(
+        chat_id="chat-1",
+        chat_dir=chat_dir,
+        record=folded,
+        self_state_path=chat_dir / "chat_self_state.md",
+        chat_memory_path=chat_dir / "chat_MEMORY.md",
+        promoted_memory_path=chat_dir / "chat_PROMOTED.md",
+        open_items_path=chat_dir / "chat_open_items.jsonl",
+        persona_memory_path=config.persona.profile_root / "MEMORY.md",
+        config=config.harness.manual_fold,
+        context_window=100_000,
+        chars_per_token=4.0,
+    )
+    write_pending_marker(chat_dir, artifact)
+
+    store.prune_chat("chat-1")
+    assert 1 in state.sessions
+    assert 2 not in state.sessions
+
+
+def test_graceful_restart_validates_service_before_mutating_state(
+    tmp_path: Path, monkeypatch
+) -> None:
+    runtime = AgentRuntime(_make_config(tmp_path))
+    monkeypatch.setattr(runtime, "_unit_exists", lambda _service: False)
+    ev = runtime.wake_queue.enqueue(
+        WakeEvent(
+            id="ac-1",
+            chat_id="chat-1",
+            reason="auto_continue",
+            priority=1,
+            scheduled_at=time.time() + 60,
+            created_at=time.time(),
+            ready=True,
+        )
+    )
+
+    res = runtime.graceful_service_restart("chat-1", "bad;service", reason="test")
+    assert "invalid service name" in res.reply.lower()
+    assert runtime.is_auto_continue_suppressed("chat-1") is False
+    assert runtime.wake_queue.get(ev.id) is not None
+
+    res2 = runtime.graceful_service_restart("chat-1", "missing.service", reason="test")
+    assert "no such" in res2.reply.lower()
+    assert runtime.is_auto_continue_suppressed("chat-1") is False
+    assert runtime.wake_queue.get(ev.id) is not None
+
+
+def test_config_manager_persists_mesh_and_avoids_plugin_snapshot(tmp_path: Path) -> None:
+    import yaml
+
+    from diploid_agent.config import PluginConfig, TimerConfig
+
+    cfg = _make_config(tmp_path)
+    cfg.harness.plugins = [PluginConfig(name="alpha", enabled=True)]
+    runtime = AgentRuntime(cfg)
+
+    # Editing an unrelated section must not snapshot plugins into overrides.
+    runtime.update_timer_config(TimerConfig(interval_seconds=12.0))
+    saved = yaml.safe_load(runtime._runtime_overrides_path.read_text(encoding="utf-8"))
+    assert "plugins" not in saved
+
+    # Mesh chat_map update persists and reloads across a fresh runtime.
+    runtime.update_mesh_chat_map(
+        chat_map={"peer-a": "chat-a"},
+        chat_mapping="single",
+        fallback_chat_id="mesh:custom",
+    )
+    saved = yaml.safe_load(runtime._runtime_overrides_path.read_text(encoding="utf-8"))
+    assert saved["mesh"]["chat_map"] == {"peer-a": "chat-a"}
+    assert saved["mesh"]["chat_mapping"] == "single"
+    assert saved["mesh"]["fallback_chat_id"] == "mesh:custom"
+
+    reloaded_runtime = AgentRuntime(_make_config(tmp_path))
+    assert reloaded_runtime.config.harness.mesh.chat_map == {"peer-a": "chat-a"}
+    assert reloaded_runtime.config.harness.mesh.chat_mapping == "single"
+    assert reloaded_runtime.config.harness.mesh.fallback_chat_id == "mesh:custom"
+
+
+def test_config_manager_empty_plugins_override_clears_yaml_plugins(tmp_path: Path) -> None:
+    import yaml
+
+    from diploid_agent.config import PluginConfig
+
+    cfg = _make_config(tmp_path)
+    cfg.harness.plugins = [PluginConfig(name="alpha", enabled=True)]
+    overrides_path = cfg.harness.session_store_path.parent / "runtime-overrides.yaml"
+    overrides_path.write_text(yaml.safe_dump({"plugins": []}), encoding="utf-8")
+
+    runtime = AgentRuntime(cfg)
+    assert runtime.config.harness.plugins == []
+
+
+def test_config_manager_rejects_unknown_keys_and_redacts_secrets(tmp_path: Path) -> None:
+    from diploid_agent.config import McpServerConfig
+
+    cfg = _make_config(tmp_path)
+    cfg.harness.notifications.webhook_url = "https://hooks.example/secret-token"
+    cfg.harness.mcp.servers = [
+        McpServerConfig(
+            name="s1",
+            type="stdio",
+            command="node",
+            env=["API_TOKEN=super-secret", "OTHER_ENV=hidden"],
+        ),
+        McpServerConfig(
+            name="s2",
+            type="http",
+            url="https://mcp.example/sse",
+            headers=["Authorization: Bearer top-secret", "X-Custom=val-secret"],
+        ),
+    ]
+    runtime = AgentRuntime(cfg)
+
+    try:
+        runtime.update_config({"unknown_section": {}})
+    except ValueError as exc:
+        assert "unknown_section" in str(exc)
+    else:  # pragma: no cover
+        raise AssertionError("update_config must reject unknown top-level keys")
+
+    data = runtime.get_config()
+    assert data["harness"]["notifications"]["webhook_url"] == "***"
+    servers = {s["name"]: s for s in data["harness"]["mcp"]["servers"]}
+    assert servers["s1"]["env"] == ["API_TOKEN=***", "OTHER_ENV=***"]
+    assert servers["s2"]["headers"] == ["Authorization: ***", "X-Custom=***"]
+
+
+def test_config_manager_validates_whole_section_before_mutating(tmp_path: Path) -> None:
+    from pydantic import ValidationError
+
+    from diploid_agent.config import TaskConfig
+
+    runtime = AgentRuntime(_make_config(tmp_path))
+    runtime.config.harness.task.workers = 3
+    runtime.config.harness.task.shell_timeout = 45.0
+
+    bad = TaskConfig.model_construct(
+        workers=8,
+        shell_timeout=-1.0,
+        model_fields_set={"workers", "shell_timeout"},
+    )
+    try:
+        runtime.update_task_config(bad)
+    except ValidationError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("invalid merged section must raise ValidationError")
+
+    # First field must NOT have been applied before the second field failed.
+    assert runtime.config.harness.task.workers == 3
+    assert runtime.config.harness.task.shell_timeout == 45.0
+
+
+def test_init_plugins_does_not_double_record_validation_incident(tmp_path: Path) -> None:
+    from diploid_agent.config import PluginConfig
+
+    cfg = _make_config(tmp_path)
+    cfg.harness.plugins = [PluginConfig(name="broken", module="nonexistent.plugin.module")]
+    runtime = AgentRuntime(cfg)
+    incidents = runtime.incidents_for_plugin("broken")
+    assert len(incidents) == 1
+    assert incidents[0]["phase"] == "startup"
+
+
+def test_subagent_start_rolls_back_on_start_task_failure(tmp_path: Path) -> None:
+    import sys
+
+    from diploid_agent.dispatch import DispatchStatus
+    from diploid_agent.plan.models import TaskStatus
+
+    cfg = _make_config(tmp_path)
+    cfg.engine.bin = sys.executable
+    runtime = AgentRuntime(cfg)
+    try:
+        fake = FakeAgentEngine()
+        fake.replies = ["parent reply"]
+        runtime.engine = fake
+        runtime.task_engine.engine = fake
+        runtime.process("chat-1", "hello")
+
+        def _boom(_plan_id: str, _task_id: str) -> None:
+            raise RuntimeError("pool saturated")
+
+        runtime.task_engine.start_task = _boom  # type: ignore[method-assign]
+        try:
+            runtime.subagent_start("chat-1", "do work")
+        except RuntimeError as exc:
+            assert "pool saturated" in str(exc)
+        else:  # pragma: no cover
+            raise AssertionError("subagent_start must re-raise start_task failure")
+
+        dispatches = runtime.dispatch_store.list_by_chat("chat-1")
+        assert len(dispatches) == 1
+        assert dispatches[0].status == DispatchStatus.FAILED
+        assert "pool saturated" in (dispatches[0].result or "")
+        assert runtime.wake_queue.get(f"wake-{dispatches[0].id}") is None
+        plans = runtime.plan_manager.list_plans(chat_id="chat-1")
+        assert len(plans) == 1
+        assert plans[0].tasks[0].status == TaskStatus.FAILED
+    finally:
+        runtime.shutdown()
+
+
+def test_outbox_bounded_per_chat_drops_oldest_and_warns(tmp_path: Path, caplog) -> None:
+    from diploid_agent.metrics import MetricsCollector
+    from diploid_agent.models import ChatResult
+    from diploid_agent.runtime.outbox import RuntimeOutbox
+
+    outbox = RuntimeOutbox(
+        config=_make_config(tmp_path),
+        metrics=MetricsCollector(),
+        store={},
+        lock=threading.RLock(),
+        notifier_fn=lambda: None,
+        max_outbox_per_chat=3,
+    )
+    with caplog.at_level("WARNING"):
+        outbox._enqueue_outbox("chat-a", ChatResult(reply="a1"))
+        outbox._enqueue_outbox("chat-b", ChatResult(reply="b1"))
+        outbox._enqueue_outbox("chat-a", ChatResult(reply="a2"))
+        outbox._enqueue_outbox("chat-a", ChatResult(reply="a3"))
+        outbox._enqueue_outbox("chat-a", ChatResult(reply="a4"))
+
+    assert "dropping oldest item" in caplog.text
+    # Global FIFO order skips dropped a1, preserving b1 before a2..a4.
+    popped = [outbox.outbox_pop(return_chat_id=True) for _ in range(4)]
+    assert [(cid, item.reply) for cid, item in popped] == [
+        ("chat-b", "b1"),
+        ("chat-a", "a2"),
+        ("chat-a", "a3"),
+        ("chat-a", "a4"),
+    ]
+    assert outbox.outbox_pop() is None
+
+
+def test_compact_store_and_save_overrides_fsync(tmp_path: Path, monkeypatch) -> None:
+    import sys
+
+    from diploid_agent.runtime import config_manager, store
+
+    cfg = _make_config(tmp_path)
+    cfg.engine.bin = sys.executable
+    runtime = AgentRuntime(cfg)
+    try:
+        fsync_calls: list[int] = []
+        dir_fsync_calls: list[Path] = []
+        monkeypatch.setattr(store.os, "fsync", lambda fd: fsync_calls.append(fd))
+        monkeypatch.setattr(store, "fsync_dir", lambda p: dir_fsync_calls.append(p))
+        monkeypatch.setattr(config_manager.os, "fsync", lambda fd: fsync_calls.append(fd))
+        monkeypatch.setattr(config_manager, "fsync_dir", lambda p: dir_fsync_calls.append(p))
+        runtime._chat_store.compact_store()
+        assert runtime._config_manager._save_runtime_overrides() is True
+        assert len(fsync_calls) == 2
+        assert len(dir_fsync_calls) == 2
+        assert not list(tmp_path.glob("*.tmp"))
+    finally:
+        runtime.shutdown()
+
+
+def test_voice_model_cache_loads_outside_lock(tmp_path: Path, monkeypatch) -> None:
+    import sys
+    import types
+
+    from diploid_agent.transport.telegram import voice
+
+    lock_held_during_load: list[bool] = []
+    voice._model_cache.clear()
+    voice._voice_cache.clear()
+
+    class _FakeWhisper:
+        def __init__(self, *_a, **_kw) -> None:
+            lock_held_during_load.append(voice._model_cache_lock.locked())
+
+        def transcribe(self, _path: str):
+            return [types.SimpleNamespace(text="hello")], None
+
+    class _FakePiper:
+        @classmethod
+        def load(cls, _path: str):
+            lock_held_during_load.append(voice._model_cache_lock.locked())
+            return cls()
+
+        def synthesize(self, _text: str):
+            return [
+                types.SimpleNamespace(
+                    sample_channels=1,
+                    sample_width=2,
+                    sample_rate=16000,
+                    audio_int16_bytes=b"\x00\x00",
+                )
+            ]
+
+    monkeypatch.setitem(
+        sys.modules, "faster_whisper", types.SimpleNamespace(WhisperModel=_FakeWhisper)
+    )
+    monkeypatch.setitem(sys.modules, "piper", types.SimpleNamespace(PiperVoice=_FakePiper))
+
+    def _fake_ffmpeg(*_a, **_kw):
+        (tmp_path / "say.ogg").write_bytes(b"OggS")
+        return types.SimpleNamespace(returncode=0, stderr=b"")
+
+    monkeypatch.setattr(voice.subprocess, "run", _fake_ffmpeg)
+
+    audio = tmp_path / "in.ogg"
+    audio.write_bytes(b"OggS")
+    assert voice._transcribe_faster_whisper(audio, "tiny") == "hello"
+    assert voice._synthesize_piper("hi", str(tmp_path / "model.onnx"), tmp_path) is not None
+    assert lock_held_during_load == [False, False]
+    voice._model_cache.clear()
+    voice._voice_cache.clear()

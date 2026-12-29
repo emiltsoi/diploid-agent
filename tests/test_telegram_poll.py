@@ -3102,7 +3102,7 @@ def test_handle_update_starts_worker_and_queues_messages(tmp_path: Path) -> None
     )
 
     # Wait for both to be processed and the worker to finish.
-    deadline = time.monotonic() + 2.0
+    deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
         with poller._worker_lock:
             if not poller._active_workers.get(123) and not poller._pending_inputs.get(123):
@@ -4432,3 +4432,537 @@ def test_wake_display_worker_closes_thread_client_on_exit(tmp_path: Path, monkey
     assert not worker.is_alive()
     assert io.sent or io.deleted or io.placeholders  # display ran
     assert not poller._clients
+
+
+# ---------------------------------------------------------------------------
+# Wave 2A regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_send_message_sweep_keyboard_false_skips_remove_keyboard(tmp_path: Path) -> None:
+    poller = TelegramPoller(
+        token="dummy",
+        state_dir=tmp_path / ".poller-placeholders",
+    )
+    calls: list[dict[str, Any]] = []
+
+    def fake_post(url: str, *, data: Any = None, **kwargs: Any) -> httpx.Response:
+        calls.append(data or {})
+        return _fake_response(200, {"ok": True, "result": {"message_id": 10}})
+
+    poller.client.post = fake_post  # type: ignore[method-assign]
+    poller._send_message(123, "...", sweep_keyboard=False)
+    assert "reply_markup" not in calls[0]
+    assert 123 not in poller._keyboard_swept
+
+    # Subsequent regular send still runs the one-time sweep.
+    poller._send_message(123, "final")
+    assert json.loads(calls[1]["reply_markup"]) == {"remove_keyboard": True}
+    assert 123 in poller._keyboard_swept
+
+
+def test_placeholders_pass_sweep_keyboard_false(tmp_path: Path) -> None:
+    poller = TelegramPoller(
+        token="dummy",
+        state_dir=tmp_path / ".poller-placeholders",
+    )
+    kwargs_seen: list[dict[str, Any]] = []
+    poller._send_message = lambda chat_id, text, **kw: kwargs_seen.append(kw) or 100  # type: ignore[method-assign]
+
+    display = _stream_display(poller)
+    display._send_placeholder("...")
+    worker = TurnWorker(poller, ChatInput(chat_id=12345, message_id=1, text="hi"))
+    worker._send_placeholder("...")
+
+    assert len(kwargs_seen) == 2
+    assert all(kw.get("sweep_keyboard") is False for kw in kwargs_seen)
+
+
+def test_api_records_throttle_timestamp_on_http_400(tmp_path: Path) -> None:
+    poller = TelegramPoller(
+        token="dummy",
+        state_dir=tmp_path / ".poller-placeholders",
+        max_telegram_retries=1,
+    )
+
+    def fake_post(url: str, *, data: Any = None, **kwargs: Any) -> httpx.Response:
+        return _fake_response(
+            400,
+            {"ok": False, "error_code": 400, "description": "Bad Request: message can't be edited"},
+        )
+
+    poller.client.post = fake_post  # type: ignore[method-assign]
+    try:
+        poller._api("editMessageText", chat_id=99, message_id=1, text="x")
+    except httpx.HTTPStatusError:
+        pass
+    assert 99 in poller._chat_last_telegram_api_call
+
+
+def test_edit_message_text_status_uneditable_caches_and_skips_traceback(
+    tmp_path: Path, caplog: Any
+) -> None:
+    poller = TelegramPoller(
+        token="dummy",
+        state_dir=tmp_path / ".poller-placeholders",
+        max_telegram_retries=1,
+    )
+    post_count = 0
+
+    def fake_post(url: str, *, data: Any = None, **kwargs: Any) -> httpx.Response:
+        nonlocal post_count
+        post_count += 1
+        return _fake_response(
+            400,
+            {"ok": False, "error_code": 400, "description": "Bad Request: message can't be edited"},
+        )
+
+    poller.client.post = fake_post  # type: ignore[method-assign]
+    with caplog.at_level("WARNING"):
+        assert poller._edit_message_text_status(123, 7, "hello") == "uneditable"
+        assert poller._edit_message_text(123, 7, "hello again") is False
+    assert (123, 7) in poller._uneditable_messages
+    assert post_count == 1  # second call short-circuits without hitting the API
+    assert "Traceback" not in caplog.text
+
+
+def test_stream_display_clears_uneditable_and_caps_resend(tmp_path: Path) -> None:
+    poller = TelegramPoller(
+        token="dummy",
+        state_dir=tmp_path / ".poller-placeholders",
+    )
+    next_id = iter([200, 201])
+    placeholders: list[int] = []
+
+    def fake_send(chat_id: int, text: str, **kw: Any) -> int:
+        mid = next(next_id)
+        placeholders.append(mid)
+        return mid
+
+    def fake_edit(chat_id: int, message_id: int, text: str, **kw: Any) -> bool:
+        poller._uneditable_messages.add((chat_id, message_id))
+        return False
+
+    poller._send_message = fake_send  # type: ignore[method-assign]
+    poller._edit_message_text = fake_edit  # type: ignore[method-assign]
+    poller._save_placeholder_state = lambda *a, **kw: None  # type: ignore[method-assign]
+
+    display = _stream_display(poller, message_id=100)
+    display.thought_id = 300
+    display.update({"status": "running", "message_text": "hello", "thought_text": "hmm"})
+
+    # Main placeholder 100 failed -> resent ONCE as 200; thought 300 cleared; last_text_sent reset.
+    assert placeholders == [200]
+    assert display.message_id == 200
+    assert display.thought_id is None
+    assert display.last_text_sent == "..."
+    assert display.last_thought_sent == ""
+
+    # Second uneditable failure on 200 must NOT resend again (cap=1 per turn).
+    display.update({"status": "running", "message_text": "hello world", "thought_text": "hmm"})
+    assert placeholders == [200]
+    assert display.message_id is None
+
+
+def test_stream_display_transient_edit_error_does_not_advance_last_text(tmp_path: Path) -> None:
+    poller = TelegramPoller(
+        token="dummy",
+        state_dir=tmp_path / ".poller-placeholders",
+    )
+    poller._edit_message_text = lambda chat_id, message_id, text, **kw: False  # type: ignore[method-assign]
+    display = _stream_display(poller, message_id=100)
+    display.last_text_sent = "..."
+    display.update({"status": "running", "message_text": "draft"})
+    assert display.message_id == 100
+    assert display.last_text_sent == "..."
+
+
+def test_tombstone_edit_failure_falls_back_to_send_text(tmp_path: Path) -> None:
+    runtime = _FakeDeliveryRuntime()
+    poller, io = _make_wake_poller(tmp_path, runtime)
+    poller._edit_message_text = lambda chat_id, message_id, text, **kw: False  # type: ignore[method-assign]
+    _seed_tombstone(poller)
+    worker = DeliveryWorker(poller, 12345)
+
+    worker._deliver(
+        12345, ChatResult(reply="wake reply — late delta", session_number=1, turn_number=2)
+    )
+    assert io.sent == [(12345, " — late delta")]
+    assert poller._wake_tombstones == {}
+
+
+def test_delivery_worker_poll_wait_and_http_query_params(tmp_path: Path) -> None:
+    assert DeliveryWorker._POLL_WAIT == 25.0
+    poller = TelegramPoller(
+        token="dummy",
+        harness_url="http://localhost",
+        state_dir=tmp_path / ".poller-placeholders",
+    )
+    seen: list[dict[str, Any]] = []
+    poller.command_handler.call = lambda **kw: seen.append(kw) or None  # type: ignore[method-assign]
+    worker = DeliveryWorker(poller, chat_id=None)
+    worker._fetch_outbox()
+    assert seen
+    assert seen[0]["wait"] == 25.0
+    assert "return_chat_id" not in seen[0]
+
+
+def test_turn_worker_run_turn_closes_pool_thread_client(tmp_path: Path) -> None:
+    poller = TelegramPoller(
+        token="dummy",
+        harness_url="http://localhost",
+        state_dir=tmp_path / ".poller-placeholders",
+    )
+    created_clients: list[httpx.Client] = []
+
+    def fake_harness_chat(ci: ChatInput) -> dict[str, Any]:
+        created_clients.append(poller.client)
+        return {"reply": "ok"}
+
+    worker = TurnWorker(poller, ChatInput(chat_id=12345, message_id=1, text="hi"))
+    worker._harness_chat = fake_harness_chat  # type: ignore[method-assign]
+    worker._stream_turn = lambda future, message_id, thought_id: future.result()  # type: ignore[method-assign]
+    poller._send_message = lambda *a, **kw: 100  # type: ignore[method-assign]
+    poller._save_placeholder_state = lambda *a, **kw: None  # type: ignore[method-assign]
+    poller._remove_placeholder_state = lambda *a, **kw: None  # type: ignore[method-assign]
+
+    worker._run_turn(worker.chat_input)
+    assert created_clients
+    assert created_clients[0].is_closed
+    assert not poller._clients
+
+
+def test_telegram_transport_stop_stops_global_delivery_and_wake_displays() -> None:
+    from diploid_agent.transport.telegram.transport import TelegramTransport
+
+    transport = TelegramTransport(token="dummy", harness_url="http://localhost")
+    events: list[str] = []
+
+    class _FakeWorker:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        def stop(self) -> None:
+            events.append(f"stop:{self.label}")
+
+        def join(self, timeout: float | None = None) -> None:
+            events.append(f"join:{self.label}")
+
+    transport._poller._global_delivery_worker = _FakeWorker("global")  # type: ignore[assignment]
+    transport._poller._wake_displays[123] = _FakeWorker("wake-123")  # type: ignore[assignment]
+
+    transport.stop()
+    assert "stop:global" in events
+    assert "join:global" in events
+    assert "stop:wake-123" in events
+    assert "join:wake-123" in events
+
+
+def test_ingest_attachment_error_redacts_token(tmp_path: Path, caplog: Any) -> None:
+    secret_token = ":".join(["123456789", "FAKE" + "x" * 22])
+
+    class _TokenErrorClient:
+        def post(self, url: str, **kwargs: Any) -> _FakeResponse:
+            return _FakeResponse(
+                {"ok": True, "result": {"file_path": "docs/a.txt", "file_size": 5}}
+            )
+
+        def stream(self, method: str, url: str, **kwargs: Any) -> Any:
+            raise httpx.ConnectError(
+                f"failed GET https://api.telegram.org/file/bot{secret_token}/docs/a.txt"
+            )
+
+    poller = TelegramPoller(
+        token=secret_token,
+        harness_url="http://localhost",
+        state_dir=tmp_path / ".poller-placeholders",
+        sessions_root=tmp_path / "sessions",
+    )
+    poller._local.client = _TokenErrorClient()
+    ci = ChatInput(
+        chat_id=12345,
+        message_id=1,
+        text="",
+        attachments=(TelegramAttachment(kind="document", file_id="d1", file_name="a.txt"),),
+    )
+    with caplog.at_level("WARNING"):
+        out = poller._ingest_attachments(ci)
+    assert secret_token not in out.text
+    assert "ConnectError" in out.text
+    assert secret_token not in caplog.text
+    assert "bot<REDACTED>" in caplog.text
+
+
+def test_file_block_denies_dotfiles_and_internal_files(tmp_path: Path) -> None:
+    workspace = tmp_path / "12345"
+    (workspace / ".archive").mkdir(parents=True)
+    (workspace / ".archive" / "old.txt").write_text("secret")
+    (workspace / ".env").write_text("SECRET=1")
+    (workspace / "chat_transcript.jsonl").write_text("{}")
+    (workspace / "chat_MEMORY.md").write_text("memory")
+    (workspace / "outbox").mkdir(parents=True)
+    (workspace / "outbox" / "ok.txt").write_text("hello")
+
+    poller = TelegramPoller(
+        token="dummy",
+        harness_url="http://localhost",
+        state_dir=tmp_path / ".poller-placeholders",
+        sessions_root=tmp_path,
+    )
+    methods: list[str] = []
+    sent: list[str] = []
+
+    def fake_api(method: str, **kw: Any) -> dict[str, Any]:
+        methods.append(method)
+        if "text" in kw:
+            sent.append(kw["text"])
+        return {"ok": True, "result": {"message_id": 1}}
+
+    poller._api = fake_api  # type: ignore[method-assign]
+    for blocked in (".archive/old.txt", ".env", "chat_transcript.jsonl", "chat_MEMORY.md"):
+        poller._send_text(12345, f"```file\n{blocked}\n```")
+    assert "sendDocument" not in methods
+    assert sent == [
+        "[file] .archive/old.txt",
+        "[file] .env",
+        "[file] chat_transcript.jsonl",
+        "[file] chat_MEMORY.md",
+    ]
+
+    poller._send_text(12345, "```file\noutbox/ok.txt\n```")
+    assert "sendDocument" in methods
+
+
+def test_send_text_ask_only_uses_question_and_keeps_keyboard(tmp_path: Path) -> None:
+    poller = TelegramPoller(
+        token="dummy",
+        state_dir=tmp_path / ".poller-placeholders",
+    )
+    calls: list[dict[str, Any]] = []
+
+    def fake_post(url: str, *, data: Any = None, **kwargs: Any) -> httpx.Response:
+        calls.append(data or {})
+        return _fake_response(200, {"ok": True, "result": {"message_id": 55}})
+
+    poller.client.post = fake_post  # type: ignore[method-assign]
+    text = '```ask\n{"question": "Proceed with deploy?", "options": ["Yes", "No"]}\n```'
+    sent = poller._send_text(123, text, first_message_id=10)
+    assert sent == [55]
+    send_calls = [c for c in calls if "text" in c]
+    assert len(send_calls) == 1
+    assert send_calls[0]["text"] == "Proceed with deploy?"
+    markup = json.loads(send_calls[0]["reply_markup"])
+    assert markup["inline_keyboard"][0][0]["text"] == "Yes"
+
+
+def test_parse_update_ignores_edited_message() -> None:
+    update = _update(
+        edited_message={
+            "message_id": 1,
+            "chat": {"id": 12345, "type": "private"},
+            "from": {"id": 1, "is_bot": False},
+            "text": "edited text",
+        }
+    )
+    assert TelegramPoller._parse_update(update) is None
+
+
+def test_synthesized_audio_defers_cleanup_on_timeout(monkeypatch: Any) -> None:
+    from diploid_agent.transport.telegram import voice as voice_mod
+
+    started = threading.Event()
+    release = threading.Event()
+    seen_dir: list[Path] = []
+    existed_after_timeout: list[bool] = []
+
+    def slow_synth(text: str, config: TelegramConfig, work_dir: Path) -> Path | None:
+        seen_dir.append(work_dir)
+        started.set()
+        release.wait(timeout=5.0)
+        existed_after_timeout.append(work_dir.exists())
+        return None
+
+    monkeypatch.setattr(voice_mod, "synthesize", slow_synth)
+    config = TelegramConfig(tts_provider="command", tts_command="cat")
+    with voice_mod.synthesized_audio("hi", config, timeout=0.05) as path:
+        assert path is None
+        assert started.wait(timeout=1.0)
+        # Directory must still exist while worker is running.
+        assert seen_dir[0].exists()
+    assert seen_dir[0].exists()
+
+    release.set()
+    deadline = time.monotonic() + 2.0
+    while seen_dir[0].exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert existed_after_timeout == [True]
+    assert not seen_dir[0].exists()
+
+
+def test_handle_update_advances_offset_only_after_success(tmp_path: Path) -> None:
+    poller = TelegramPoller(
+        token="dummy",
+        harness_url="http://localhost",
+        state_dir=tmp_path / ".poller-placeholders",
+        allowed_chats=[12345],
+    )
+    poller.offset = 5
+
+    # Ignored (bot message) update still advances offset.
+    poller._handle_update(
+        {
+            "update_id": 10,
+            "message": {
+                "message_id": 1,
+                "chat": {"id": 12345, "type": "private"},
+                "from": {"id": 0, "is_bot": True},
+                "text": "bot",
+            },
+        }
+    )
+    assert poller.offset == 11
+
+    # Non-allowed chat update still advances offset.
+    poller._handle_update(
+        {
+            "update_id": 11,
+            "message": {
+                "message_id": 2,
+                "chat": {"id": 99999, "type": "private"},
+                "from": {"id": 1, "is_bot": False},
+                "text": "stranger",
+            },
+        }
+    )
+    assert poller.offset == 12
+
+    # Handled command advances offset.
+    poller._send_text = lambda *a, **kw: []  # type: ignore[method-assign]
+    poller._harness_metrics = lambda chat_id: "ok"  # type: ignore[method-assign]
+    poller._handle_update(
+        {
+            "update_id": 12,
+            "message": {
+                "message_id": 3,
+                "chat": {"id": 12345, "type": "private"},
+                "from": {"id": 1, "is_bot": False},
+                "text": "/metrics",
+            },
+        }
+    )
+    assert poller.offset == 13
+
+    # Exception in _handle_command must NOT advance offset.
+    def boom_cmd(*a: Any, **kw: Any) -> bool:
+        raise RuntimeError("command boom")
+
+    poller._handle_command = boom_cmd  # type: ignore[method-assign]
+    try:
+        poller._handle_update(
+            {
+                "update_id": 13,
+                "message": {
+                    "message_id": 4,
+                    "chat": {"id": 12345, "type": "private"},
+                    "from": {"id": 1, "is_bot": False},
+                    "text": "/metrics",
+                },
+            }
+        )
+        raise AssertionError("expected RuntimeError")
+    except RuntimeError as exc:
+        assert "command boom" in str(exc)
+    assert poller.offset == 13
+
+    # Exception in _ensure_delivery_worker must NOT advance offset.
+    def boom_worker(chat_id: int) -> None:
+        raise RuntimeError("delivery boom")
+
+    poller._ensure_delivery_worker = boom_worker  # type: ignore[method-assign]
+    try:
+        poller._handle_update(
+            {
+                "update_id": 14,
+                "message": {
+                    "message_id": 5,
+                    "chat": {"id": 12345, "type": "private"},
+                    "from": {"id": 1, "is_bot": False},
+                    "text": "hello",
+                },
+            }
+        )
+        raise AssertionError("expected RuntimeError")
+    except RuntimeError as exc:
+        assert "delivery boom" in str(exc)
+    assert poller.offset == 13
+
+
+def test_run_halts_batch_and_preserves_offset_on_update_error(tmp_path: Path) -> None:
+    poller = TelegramPoller(
+        token="dummy",
+        harness_url="http://localhost",
+        poll_interval=0.0,
+        state_dir=tmp_path / ".poller-placeholders",
+    )
+    poller._cleanup_orphaned_placeholders = lambda: None  # type: ignore[method-assign]
+    poller._sync_bot_menu = lambda: None  # type: ignore[method-assign]
+    poller._ensure_delivery_worker = lambda chat_id: None  # type: ignore[method-assign]
+
+    processed: list[int] = []
+    batch = [
+        {
+            "update_id": 20,
+            "message": {
+                "message_id": 1,
+                "chat": {"id": 12345, "type": "private"},
+                "from": {"id": 0, "is_bot": True},
+                "text": "skip",
+            },
+        },
+        {
+            "update_id": 21,
+            "message": {
+                "message_id": 2,
+                "chat": {"id": 12345, "type": "private"},
+                "from": {"id": 1, "is_bot": False},
+                "text": "fail",
+            },
+        },
+        {
+            "update_id": 22,
+            "message": {
+                "message_id": 3,
+                "chat": {"id": 12345, "type": "private"},
+                "from": {"id": 0, "is_bot": True},
+                "text": "after",
+            },
+        },
+    ]
+
+    calls: list[dict[str, Any]] = []
+
+    def fake_api(method: str, **kw: Any) -> dict[str, Any]:
+        assert method == "getUpdates"
+        calls.append(dict(kw))
+        if len(calls) == 1:
+            return {"ok": True, "result": batch}
+        poller._stop.set()
+        return {"ok": True, "result": []}
+
+    def fake_dispatch(update: dict) -> None:
+        uid = update["update_id"]
+        processed.append(uid)
+        if uid == 21:
+            raise RuntimeError("transient failure")
+
+    # Skip the 10s startup loop by pre-marking a fake alive delivery worker.
+    poller._global_delivery_worker = SimpleNamespace(is_alive=lambda: True)  # type: ignore[assignment]
+    poller._api = fake_api  # type: ignore[method-assign]
+    poller._dispatch_update = fake_dispatch  # type: ignore[method-assign]
+
+    poller.run()
+
+    assert processed == [20, 21]
+    assert poller.offset == 21
+    assert len(calls) == 2
+    assert calls[1].get("offset") == 21

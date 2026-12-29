@@ -67,13 +67,21 @@ def _number(value: Any) -> float | None:
     return float(value)
 
 
-def context_usage_payload(snapshot: Any) -> dict[str, Any] | None:
+def context_usage_payload(
+    snapshot: Any,
+    *,
+    persisted: bool = False,
+) -> dict[str, Any] | None:
     """Normalize an ``AcpContextUsage``-shaped object into a privacy-safe dict.
 
     Only the whitelisted scalar fields of the Task 1 snapshot are copied. In
     particular, even if a caller accidentally passes a raw wire update or a
     mapping containing ``_meta``/message content, those keys cannot survive
     this boundary. Malformed or foreign-source measurements are rejected.
+
+    Process-local fields (``observed_at_monotonic`` and ``transport_generation``)
+    are optional when reading legacy or persisted records and omitted when
+    ``persisted=True``.
     """
     if snapshot is None:
         return None
@@ -85,9 +93,9 @@ def context_usage_payload(snapshot: Any) -> dict[str, Any] | None:
     session_id = values["session_id"]
     size = values["size"]
     used = values["used"]
-    generation = values["transport_generation"]
+    raw_generation = values["transport_generation"]
     observed_wall = _number(values["observed_at_wall"])
-    observed_monotonic = _number(values["observed_at_monotonic"])
+    raw_monotonic = values["observed_at_monotonic"]
     freshness = values["freshness"]
     staleness_reason = values["staleness_reason"]
     source = values["source"]
@@ -98,10 +106,15 @@ def context_usage_payload(snapshot: Any) -> dict[str, Any] | None:
         return None
     if type(used) is not int or used < 0:
         return None
-    if type(generation) is not int or generation < 0:
+    if observed_wall is None:
         return None
-    if observed_wall is None or observed_monotonic is None:
+    if raw_generation is not None and (type(raw_generation) is not int or raw_generation < 0):
         return None
+    observed_monotonic: float | None = None
+    if raw_monotonic is not None:
+        observed_monotonic = _number(raw_monotonic)
+        if observed_monotonic is None:
+            return None
     if not isinstance(freshness, str) or not freshness:
         return None
     if staleness_reason is not None and not isinstance(staleness_reason, str):
@@ -109,22 +122,35 @@ def context_usage_payload(snapshot: Any) -> dict[str, Any] | None:
     if source != ACP_CONTEXT_USAGE_SOURCE:
         return None
 
-    return {
+    payload: dict[str, Any] = {
         "session_id": session_id,
         "size": size,
         "used": used,
         "observed_at_wall": observed_wall,
-        "observed_at_monotonic": observed_monotonic,
-        "transport_generation": generation,
         "freshness": freshness,
         "staleness_reason": staleness_reason,
         "source": source,
     }
+    if not persisted:
+        if observed_monotonic is not None:
+            payload["observed_at_monotonic"] = observed_monotonic
+        if raw_generation is not None:
+            payload["transport_generation"] = raw_generation
+    return payload
 
 
-def _exact_session_usage(snapshot: Any, session_id: str | None) -> dict[str, Any] | None:
+def _exact_session_usage(
+    snapshot: Any,
+    session_id: str | None,
+    *,
+    require_live_fields: bool = False,
+) -> dict[str, Any] | None:
     payload = context_usage_payload(snapshot)
     if payload is None or not session_id or payload["session_id"] != session_id:
+        return None
+    if require_live_fields and (
+        "observed_at_monotonic" not in payload or "transport_generation" not in payload
+    ):
         return None
     return payload
 
@@ -153,7 +179,7 @@ def resolve_context_window(
     what prevents generation numbers reused by a new client process from
     resurrecting pre-restart measurements.
     """
-    live_payload = _exact_session_usage(live_usage, session_id)
+    live_payload = _exact_session_usage(live_usage, session_id, require_live_fields=True)
     persisted_payload = _exact_session_usage(persisted_usage, session_id)
 
     if live_payload is not None:

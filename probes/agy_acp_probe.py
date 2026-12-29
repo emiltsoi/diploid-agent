@@ -11,10 +11,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import queue
 import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -66,11 +68,35 @@ class StdioAcpProbe:
         self.argv = argv
         self.cwd = cwd
         self.timeout = timeout
-        self.process: subprocess.Popen[str] = None
+        self.process: subprocess.Popen[str] | None = None
         self.transcript: list[dict[str, Any]] = []
         self._next_id = 1
+        self._stdout_queue: queue.Queue[str | None] = queue.Queue()
+        self._stderr_chunks: list[str] = []
+        self._stdout_thread: threading.Thread | None = None
+        self._stderr_thread: threading.Thread | None = None
+
+    def _read_stdout(self) -> None:
+        assert self.process is not None and self.process.stdout is not None
+        try:
+            for line in iter(self.process.stdout.readline, ""):
+                self._stdout_queue.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._stdout_queue.put(None)
+
+    def _read_stderr(self) -> None:
+        assert self.process is not None and self.process.stderr is not None
+        try:
+            for chunk in iter(lambda: self.process.stderr.read(4096), ""):
+                self._stderr_chunks.append(chunk)
+        except (OSError, ValueError):
+            pass
 
     def __enter__(self):
+        self._stdout_queue = queue.Queue()
+        self._stderr_chunks = []
         self.process = subprocess.Popen(
             self.argv,
             cwd=self.cwd,
@@ -80,6 +106,10 @@ class StdioAcpProbe:
             text=True,
             bufsize=1,
         )
+        self._stdout_thread = threading.Thread(target=self._read_stdout, daemon=True)
+        self._stderr_thread = threading.Thread(target=self._read_stderr, daemon=True)
+        self._stdout_thread.start()
+        self._stderr_thread.start()
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -87,6 +117,10 @@ class StdioAcpProbe:
             self.process.kill()
         if self.process:
             self.process.wait(timeout=2)
+        if self._stdout_thread is not None:
+            self._stdout_thread.join(timeout=1)
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=1)
 
     def request(self, method: str, params=None) -> dict[str, Any]:
         if not self.process or not self.process.stdin or not self.process.stdout:
@@ -98,9 +132,15 @@ class StdioAcpProbe:
         self.process.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
         self.process.stdin.flush()
         deadline = time.monotonic() + self.timeout
-        while time.monotonic() < deadline:
-            line = self.process.stdout.readline()
-            if not line:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"timed out waiting for {method}")
+            try:
+                line = self._stdout_queue.get(timeout=remaining)
+            except queue.Empty:
+                raise TimeoutError(f"timed out waiting for {method}") from None
+            if line is None:
                 raise RuntimeError("probe process closed stdout")
             message = json.loads(line)
             self.transcript.append({"direction": "in", "payload": message})
@@ -108,19 +148,22 @@ class StdioAcpProbe:
                 if "error" in message:
                     raise RuntimeError(f"{method} failed: {message['error']}")
                 return message.get("result") or {}
-        raise TimeoutError(f"timed out waiting for {method}")
 
     def close_process(self):
         if not self.process:
             return None, ""
-        if self.process.stdin:
+        if self.process.stdin and not self.process.stdin.closed:
             self.process.stdin.close()
         try:
             self.process.wait(timeout=2)
         except subprocess.TimeoutExpired:
             self.process.kill()
             self.process.wait(timeout=2)
-        stderr = self.process.stderr.read() if self.process.stderr else ""
+        if self._stdout_thread is not None:
+            self._stdout_thread.join(timeout=2)
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=2)
+        stderr = "".join(self._stderr_chunks)
         return self.process.returncode, stderr
 
 

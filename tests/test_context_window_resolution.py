@@ -518,3 +518,35 @@ def test_manual_fold_uses_same_server_resolution_and_truthful_window_source(
         assert manifest["budget"]["applicable_window_tokens"] == 200_000
     finally:
         runtime.shutdown()
+
+
+def test_context_usage_payload_persisted_and_legacy_compat() -> None:
+    from diploid_agent.context_window import context_usage_payload
+
+    live = _usage_payload(size=200_000, used=40_000, generation=7)
+    persisted = context_usage_payload(live, persisted=True)
+    assert persisted is not None
+    assert "observed_at_monotonic" not in persisted
+    assert "transport_generation" not in persisted
+    assert persisted["used"] == 40_000
+    assert persisted["size"] == 200_000
+
+    # Legacy persisted dicts lacking process-local fields remain readable.
+    reloaded = context_usage_payload(persisted)
+    assert reloaded is not None
+    assert "observed_at_monotonic" not in reloaded
+    assert "transport_generation" not in reloaded
+
+    # Stripped persisted dict must NOT masquerade as fresh live usage.
+    res = resolve_context_window(
+        model="swe-1-7",
+        session_id="s-1",
+        explicit_override=None,
+        catalog_lookup=lambda model: 100_000,
+        live_usage=persisted,
+        persisted_usage=persisted,
+    )
+    assert res.server_usage_fresh is False
+    assert res.server_usage_state == "historical"
+    assert res.source == CONTEXT_WINDOW_SOURCE_MODEL
+    assert res.tokens == 100_000

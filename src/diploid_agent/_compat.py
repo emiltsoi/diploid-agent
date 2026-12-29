@@ -22,11 +22,13 @@ are preserved: every locker targets the same byte.
 
 from __future__ import annotations
 
+import errno
 import os
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 IS_WINDOWS = sys.platform == "win32"
@@ -46,6 +48,7 @@ __all__ = [
     "IS_WINDOWS",
     "atomic_replace",
     "fcntl",
+    "fsync_dir",
     "getuid",
     "kill_process_tree",
     "pid_alive",
@@ -76,21 +79,60 @@ if IS_WINDOWS:
         "LOCK_UN": 8,
     }
 
-    def _locking_op(operation: int) -> int:
-        """Map LOCK_* flags to the msvcrt.locking mode.
+    # Bounded retry parameters for blocking LOCK_EX/LOCK_SH on Windows.
+    # msvcrt.LK_LOCK busy-retries for ~10s then raises OSError(EDEADLK);
+    # looping LK_NBLCK with backoff avoids both CPU spin and that 10s ceiling.
+    _LOCK_RETRY_INITIAL = 0.005
+    _LOCK_RETRY_MAX = 0.05
+    _LOCK_TIMEOUT = 30.0
+
+    def _acquire_lock(fd: int, operation: int, length: int) -> None:
+        """Apply a POSIX-like lock/unlock on Windows using msvcrt.locking.
 
         LOCK_EX/LOCK_SH both map to an exclusive lock (msvcrt has no shared
-        mode); LOCK_NB chooses the non-blocking variant, which raises
-        OSError on contention just like flock(LOCK_NB). Blocking LK_LOCK
-        retries for ~10s rather than blocking forever — every critical
-        section here is sub-second, so that ceiling is not reached in
-        practice.
+        mode). LOCK_NB raises BlockingIOError on contention; blocking calls
+        retry LK_NBLCK with bounded backoff up to ``_LOCK_TIMEOUT``.
         """
         if operation & _fcntl_flags["LOCK_UN"]:
-            return msvcrt.LK_UNLCK
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, length)
+            return
         if operation & _fcntl_flags["LOCK_NB"]:
-            return msvcrt.LK_NBLCK
-        return msvcrt.LK_LOCK
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, length)
+            except OSError as exc:
+                if exc.errno in (
+                    errno.EACCES,
+                    errno.EDEADLK,
+                    errno.EAGAIN,
+                    errno.EWOULDBLOCK,
+                ) or isinstance(exc, BlockingIOError):
+                    raise BlockingIOError(
+                        exc.errno or errno.EAGAIN,
+                        exc.strerror or "Resource temporarily unavailable",
+                    ) from exc
+                raise
+            return
+        deadline = time.monotonic() + _LOCK_TIMEOUT
+        delay = _LOCK_RETRY_INITIAL
+        while True:
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, length)
+                return
+            except OSError as exc:
+                if exc.errno not in (
+                    errno.EACCES,
+                    errno.EDEADLK,
+                    errno.EAGAIN,
+                    errno.EWOULDBLOCK,
+                ) and not isinstance(exc, BlockingIOError):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"Timed out waiting for file lock after {_LOCK_TIMEOUT:.1f}s"
+                    ) from exc
+                time.sleep(min(delay, remaining))
+                delay = min(delay * 2, _LOCK_RETRY_MAX)
 
     def _flock(fd: int, operation: int) -> None:
         """Approximate fcntl.flock with msvcrt.locking."""
@@ -100,7 +142,7 @@ if IS_WINDOWS:
         pos = os.lseek(fd, 0, os.SEEK_CUR)
         try:
             os.lseek(fd, _LOCK_OFFSET, os.SEEK_SET)
-            msvcrt.locking(fd, _locking_op(operation), 1)
+            _acquire_lock(fd, operation, 1)
         finally:
             os.lseek(fd, pos, os.SEEK_SET)
 
@@ -113,7 +155,7 @@ if IS_WINDOWS:
         pos = os.lseek(fd, 0, os.SEEK_CUR)
         try:
             os.lseek(fd, start, whence)
-            msvcrt.locking(fd, _locking_op(operation), length)
+            _acquire_lock(fd, operation, length)
         finally:
             os.lseek(fd, pos, os.SEEK_SET)
 
@@ -150,6 +192,8 @@ def pid_alive(pid: int) -> bool:
     if not IS_WINDOWS:
         try:
             os.kill(pid, 0)
+        except PermissionError:
+            return True
         except (OSError, ProcessLookupError):
             return False
         return True
@@ -181,14 +225,33 @@ def kill_process_tree(pid: int, sig: int | None = None) -> None:
     terminate() first and use this as the hammer.
     """
     if IS_WINDOWS:
-        subprocess.run(
-            ["taskkill", "/PID", str(pid), "/T", "/F"],
-            capture_output=True,
-            check=False,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
+        killed = False
+        try:
+            proc = subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                check=False,
+                timeout=2.0,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            killed = proc.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            killed = False
+        if not killed:
+            import ctypes
+
+            PROCESS_TERMINATE = 0x0001
+            handle = ctypes.windll.kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
+            if handle:
+                try:
+                    ctypes.windll.kernel32.TerminateProcess(handle, 1)
+                finally:
+                    ctypes.windll.kernel32.CloseHandle(handle)
         return
-    os.killpg(pid, sig if sig is not None else signal.SIGKILL)
+    try:
+        os.killpg(pid, sig if sig is not None else signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 
 def subprocess_hidden_kwargs() -> dict:
@@ -234,6 +297,21 @@ def atomic_replace(src, dst, *, attempts: int = 10, delay: float = 0.05) -> None
             time.sleep(delay * (i + 1))
 
 
+def fsync_dir(path: Path) -> None:
+    """Fsync a directory so file creation/rename entries are crash-durable.
+
+    Windows cannot ``os.open`` a directory with ``O_RDONLY`` (raises
+    ``PermissionError``); return immediately there.
+    """
+    if IS_WINDOWS:
+        return
+    dir_fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 def getuid() -> int:
     """os.getuid() or -1 where it doesn't exist (Windows)."""
     return os.getuid() if hasattr(os, "getuid") else -1
@@ -242,12 +320,14 @@ def getuid() -> int:
 def safe_dir_name(name: str) -> str:
     """Map a chat_id to a filesystem-safe directory name.
 
-    POSIX keeps the historic ``/``→``_`` mapping so existing session dirs
-    keep their names. Windows additionally strips NTFS-illegal characters —
+    Replaces both POSIX ``/`` and Windows ``\\`` separators with ``_`` and
+    strips NUL bytes on all platforms so existing POSIX session dirs keep
+    their historic names while traversal segments cannot escape the parent
+    directory. Windows additionally replaces NTFS-illegal characters —
     ``:`` alone makes ``mesh:hermes`` an ADS-syntax path — plus trailing
     dots/spaces and reserved device basenames (``CON``, ``COM3``, …).
     """
-    safe = name.replace("/", "_")
+    safe = name.replace("\x00", "").replace("/", "_").replace("\\", "_")
     if IS_WINDOWS:
         safe = (
             "".join("_" if ch in _WIN_ILLEGAL_CHARS or ord(ch) < 32 else ch for ch in safe).rstrip(
@@ -257,6 +337,8 @@ def safe_dir_name(name: str) -> str:
         )
         if safe.split(".", 1)[0].upper() in _WIN_RESERVED_NAMES:
             safe = "_" + safe
+    if not safe or all(ch == "." for ch in safe):
+        safe = "_" + safe
     return safe
 
 

@@ -293,15 +293,12 @@ class AgentRuntime(RuntimeAPI):
         )
         failed = self._plugins.validate_all()
         if failed:
-            for name in failed:
-                self._incidents.record(
-                    plugin=name,
-                    phase="startup",
-                    error=f"Startup validation failed for {name}",
-                    action="disabled",
-                )
+            # validate_all() already recorded one startup incident per plugin
+            # with the full traceback; avoid writing a duplicate row here.
+            logger.warning("Disabling plugins that failed startup validation: %s", failed)
             self._plugins.disable_plugins(set(failed))
             self.config.harness.plugins = self._plugins._plugins
+            self._config_manager._plugins_overridden = True
             self._config_manager._save_runtime_overrides()
 
         self._restart = RuntimeRestart(
@@ -483,6 +480,8 @@ class AgentRuntime(RuntimeAPI):
             planning=self._planning,
             subagent=self._subagent,
             runtime_api=self,
+            engine_fn=lambda: self.engine,
+            notifier_fn=lambda: getattr(self, "notifier", None),
         )
 
     def _create_engine(self, metrics: MetricsCollector | None = None) -> AgentEngine:
@@ -948,16 +947,19 @@ class AgentRuntime(RuntimeAPI):
     # ---------------------------------------------------------------- helpers
 
     def _memory_manager(self, chat_id: str) -> MemoryManager:
-        if chat_id not in self._memory_managers:
-            self._memory_managers[chat_id] = MemoryManager(
-                config=self.config.harness.memory,
-                persona=self.config.persona,
-                sessions_root=self.sessions_root,
-                chat_id=chat_id,
-                devin_client=self.engine,
-                metrics=self.metrics,
-            )
-        return self._memory_managers[chat_id]
+        with self._lock:
+            mgr = self._memory_managers.get(chat_id)
+            if mgr is None:
+                mgr = MemoryManager(
+                    config=self.config.harness.memory,
+                    persona=self.config.persona,
+                    sessions_root=self.sessions_root,
+                    chat_id=chat_id,
+                    devin_client=self.engine,
+                    metrics=self.metrics,
+                )
+                self._memory_managers[chat_id] = mgr
+            return mgr
 
     def _record_restart_memory(self, chat_id: str, reason: str | None = None) -> None:
         """Record a brief ACP restart observation for memory_recall."""

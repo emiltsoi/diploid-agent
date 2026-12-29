@@ -17,10 +17,12 @@ from pathlib import Path
 
 import pytest
 
+from diploid_agent import _compat
 from diploid_agent._compat import (
     IS_WINDOWS,
     atomic_replace,
     fcntl,
+    fsync_dir,
     getuid,
     kill_process_tree,
     pid_alive,
@@ -72,6 +74,46 @@ def test_safe_dir_name_windows_reserved_names() -> None:
     assert safe_dir_name("com10") == "com10"  # only COM1-9 are reserved
 
 
+def test_safe_dir_name_blocks_traversal_and_nul(tmp_path: Path) -> None:
+    samples = [
+        "",
+        ".",
+        "..",
+        "...",
+        "../secret",
+        "..\\secret",
+        "\x00",
+        "a\\b",
+        "a\x00/b\x00\\c",
+        ".\x00.",
+    ]
+    root = tmp_path.resolve()
+    for raw in samples:
+        result = safe_dir_name(raw)
+        assert result != "", f"{raw!r} mapped to empty name"
+        assert "\x00" not in result
+        assert "/" not in result
+        assert "\\" not in result
+        assert not all(ch == "." for ch in result), f"{raw!r} mapped to dot-only {result!r}"
+        assert (root / result).resolve().parent == root, f"{raw!r} escaped root as {result!r}"
+    assert safe_dir_name("a\\b") == "a_b"
+    assert safe_dir_name("../secret") == ".._secret"
+    assert safe_dir_name("..\\secret") == ".._secret"
+    assert safe_dir_name("a\x00/b\x00\\c") == "a_b_c"
+
+
+def test_safe_dir_name_posix_branch_hardening(monkeypatch) -> None:
+    monkeypatch.setattr(_compat, "IS_WINDOWS", False)
+    assert safe_dir_name("") == "_"
+    assert safe_dir_name("\x00") == "_"
+    assert safe_dir_name(".") == "_."
+    assert safe_dir_name("..") == "_.."
+    assert safe_dir_name("...") == "_..."
+    assert safe_dir_name("../secret") == ".._secret"
+    assert safe_dir_name("..\\secret") == ".._secret"
+    assert safe_dir_name("mesh:hermes") == "mesh:hermes"
+
+
 # --------------------------------------------------------------------------
 # flock / lockf
 # --------------------------------------------------------------------------
@@ -106,19 +148,70 @@ def test_flock_preserves_fd_position(tmp_path) -> None:
 
 @pytest.mark.skipif(not IS_WINDOWS, reason="msvcrt shim specifics")
 def test_flock_windows_contention_nb(tmp_path) -> None:
-    """A second handle must fail LOCK_NB while the lock is held, succeed after release."""
+    """A second handle must fail LOCK_NB with BlockingIOError while held, succeed after release."""
     path = tmp_path / "x.lock"
     fd1 = os.open(path, os.O_RDWR | os.O_CREAT)
     fd2 = os.open(path, os.O_RDWR | os.O_CREAT)
     try:
         fcntl.flock(fd1, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with pytest.raises(OSError):
+        with pytest.raises(BlockingIOError):
             fcntl.flock(fd2, fcntl.LOCK_EX | fcntl.LOCK_NB)
         fcntl.flock(fd1, fcntl.LOCK_UN)
         fcntl.flock(fd2, fcntl.LOCK_EX | fcntl.LOCK_NB)  # now free — must not raise
     finally:
         os.close(fd1)
         os.close(fd2)
+
+
+@pytest.mark.skipif(not IS_WINDOWS, reason="msvcrt shim specifics")
+def test_flock_windows_blocking_retries_lk_nblck_with_backoff(tmp_path, monkeypatch) -> None:
+    import errno
+    import msvcrt
+
+    modes: list[int] = []
+    sleeps: list[float] = []
+    calls = 0
+
+    def fake_locking(fd: int, mode: int, nbytes: int) -> None:
+        nonlocal calls
+        modes.append(mode)
+        calls += 1
+        if calls < 3:
+            raise OSError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(msvcrt, "locking", fake_locking)
+    monkeypatch.setattr(_compat.time, "sleep", sleeps.append)
+
+    fd = os.open(tmp_path / "x.lock", os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    finally:
+        os.close(fd)
+
+    assert modes == [msvcrt.LK_NBLCK, msvcrt.LK_NBLCK, msvcrt.LK_NBLCK]
+    assert sleeps == [_compat._LOCK_RETRY_INITIAL, _compat._LOCK_RETRY_INITIAL * 2]
+
+
+@pytest.mark.skipif(not IS_WINDOWS, reason="msvcrt shim specifics")
+def test_flock_windows_blocking_timeout_raises(tmp_path, monkeypatch) -> None:
+    import errno
+    import msvcrt
+
+    def always_locked(fd: int, mode: int, nbytes: int) -> None:
+        raise OSError(errno.EACCES, "Permission denied")
+
+    clock = iter([0.0, 0.01, 0.05, 0.1])
+    monkeypatch.setattr(msvcrt, "locking", always_locked)
+    monkeypatch.setattr(_compat, "_LOCK_TIMEOUT", 0.05)
+    monkeypatch.setattr(_compat.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(_compat.time, "sleep", lambda _d: None)
+
+    fd = os.open(tmp_path / "x.lock", os.O_RDWR | os.O_CREAT)
+    try:
+        with pytest.raises(TimeoutError):
+            fcntl.flock(fd, fcntl.LOCK_EX)
+    finally:
+        os.close(fd)
 
 
 @pytest.mark.skipif(not IS_WINDOWS, reason="shim behavior; POSIX lockf defers to OS")
@@ -206,6 +299,88 @@ def test_atomic_replace_success(tmp_path) -> None:
 def test_atomic_replace_missing_src_raises(tmp_path) -> None:
     with pytest.raises(OSError):
         atomic_replace(tmp_path / "nope", tmp_path / "dst")
+
+
+def test_fsync_dir_noop_on_windows(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(_compat, "IS_WINDOWS", True)
+
+    real_open = os.open
+
+    def fake_open(*args, **kwargs):
+        if len(args) == 2 and not kwargs and Path(args[0]) == tmp_path:
+            raise AssertionError("fsync_dir must not open directories on Windows")
+        return real_open(*args, **kwargs)
+
+    def fake_fsync(fd):
+        raise AssertionError("fsync_dir must not fsync directories on Windows")
+
+    monkeypatch.setattr(os, "open", fake_open)
+    monkeypatch.setattr(os, "fsync", fake_fsync)
+    assert fsync_dir(tmp_path) is None
+
+
+def test_fsync_dir_posix_opens_fsyncs_and_closes(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(_compat, "IS_WINDOWS", False)
+    events: list[tuple] = []
+
+    real_open = os.open
+    real_close = os.close
+
+    def fake_open(path, flags, *args, **kwargs):
+        if args or kwargs:
+            return real_open(path, flags, *args, **kwargs)
+        events.append(("open", path, flags))
+        return 42
+
+    def fake_fsync(fd):
+        events.append(("fsync", fd))
+
+    def fake_close(fd):
+        if fd != 42:
+            return real_close(fd)
+        events.append(("close", fd))
+
+    monkeypatch.setattr(os, "open", fake_open)
+    monkeypatch.setattr(os, "fsync", fake_fsync)
+    monkeypatch.setattr(os, "close", fake_close)
+
+    fsync_dir(tmp_path)
+    assert events == [
+        ("open", tmp_path, os.O_RDONLY),
+        ("fsync", 42),
+        ("close", 42),
+    ]
+
+
+def test_fsync_dir_posix_closes_fd_on_error(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(_compat, "IS_WINDOWS", False)
+    closed: list[int] = []
+
+    real_open = os.open
+    real_close = os.close
+
+    def fake_open(path, flags, *args, **kwargs):
+        if args or kwargs:
+            return real_open(path, flags, *args, **kwargs)
+        return 99
+
+    monkeypatch.setattr(os, "open", fake_open)
+
+    def boom(_fd):
+        raise OSError("fsync failed")
+
+    monkeypatch.setattr(os, "fsync", boom)
+
+    def fake_close(fd):
+        if fd != 99:
+            return real_close(fd)
+        closed.append(fd)
+
+    monkeypatch.setattr(os, "close", fake_close)
+
+    with pytest.raises(OSError, match="fsync failed"):
+        fsync_dir(tmp_path)
+    assert closed == [99]
 
 
 def test_getuid_returns_int() -> None:

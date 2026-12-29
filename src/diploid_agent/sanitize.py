@@ -27,6 +27,8 @@ def sanitize_json_value(value: Any) -> Any:
         return sanitize_surrogates(value)
     if isinstance(value, list):
         return [sanitize_json_value(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(sanitize_json_value(v) for v in value)
     if isinstance(value, dict):
         return {sanitize_json_value(k): sanitize_json_value(v) for k, v in value.items()}
     return value

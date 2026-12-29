@@ -75,3 +75,10 @@ def test_transcript_append_survives_surrogate(tmp_path: Path) -> None:
     ]
     assert entries[0]["content"] == "has � surrogate"
     assert entries[1]["content"] == "reply ok"
+
+
+def test_sanitize_json_value_recurses_into_tuple() -> None:
+    clean = sanitize_json_value(("ok", "bad\udc82", ("nested\udc83",)))
+    assert isinstance(clean, tuple)
+    assert clean == ("ok", "bad\ufffd", ("nested\ufffd",))
+    json.dumps(clean).encode("utf-8")

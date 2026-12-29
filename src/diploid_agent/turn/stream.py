@@ -14,6 +14,31 @@ from typing import Any
 
 from diploid_agent.models import PartialTurn
 
+MAX_SIDE_EFFECTS = 32
+MAX_INPUT_VALUE_CHARS = 80
+
+
+def _compact_input_value(
+    value: Any, *, max_chars: int = MAX_INPUT_VALUE_CHARS, depth: int = 0
+) -> Any:
+    """Recursively truncate/stringify rawInput values for compact breadcrumbs."""
+    if value is None or isinstance(value, (int, float, bool)):
+        return value
+    if isinstance(value, str):
+        return value[:max_chars]
+    if depth >= 3:
+        return str(value)[:max_chars]
+    if isinstance(value, dict):
+        return {
+            str(k)[:40]: _compact_input_value(v, max_chars=max_chars, depth=depth + 1)
+            for k, v in list(value.items())[:6]
+        }
+    if isinstance(value, (list, tuple)):
+        return [
+            _compact_input_value(v, max_chars=max_chars, depth=depth + 1) for v in list(value)[:6]
+        ]
+    return str(value)[:max_chars]
+
 
 class TurnStream:
     """Stream callbacks for one in-flight turn on one chat."""
@@ -28,14 +53,13 @@ class TurnStream:
         self._tool_commands: dict[str, str] = {}
 
     def _maybe_emit_partial(self) -> None:
-        a = self._runtime._active_turns.get(self._chat_id)
-        if a is None:
-            return
-        record = self._runtime.active_record(self._chat_id)
-        self._runtime._plugins.on_partial(
-            self._chat_id,
-            PartialTurn.from_active(a, record),
-        )
+        with self._runtime._lock:
+            a = self._runtime._active_turns.get(self._chat_id)
+            if a is None:
+                return
+            record = self._runtime.active_record(self._chat_id)
+            partial = PartialTurn.from_active(a, record)
+        self._runtime._plugins.on_partial(self._chat_id, partial)
 
     def on_chunk(self, text: str) -> None:
         with self._runtime._lock:
@@ -109,13 +133,36 @@ class TurnStream:
                         a.last_side_effect_at = now
                     # Record rawInput keys so breadcrumbs reveal which fields
                     # the agent actually emits when our guesses miss.
-                    entry = {"title": title, "status": status, "at": now}
+                    entry: dict[str, Any] = {
+                        "title": title[:160],
+                        "status": str(status)[:40],
+                        "at": now,
+                    }
+                    if isinstance(call_id, str) and call_id:
+                        entry["call_id"] = call_id[:80]
                     if isinstance(raw_input, dict) and raw_input:
-                        entry["input"] = {
-                            k: (v[:80] if isinstance(v, str) else v)
-                            for k, v in list(raw_input.items())[:6]
-                        }
-                    a.side_effects.append(entry)
+                        entry["input"] = _compact_input_value(raw_input)
+                    # Coalesce updates for the same toolCallId into one entry
+                    # (replacing with a new dict so shallow snapshots stay safe).
+                    coalesced = False
+                    if isinstance(call_id, str) and call_id:
+                        short_call_id = call_id[:80]
+                        for idx in range(len(a.side_effects) - 1, -1, -1):
+                            existing = a.side_effects[idx]
+                            if (
+                                isinstance(existing, dict)
+                                and existing.get("call_id") == short_call_id
+                            ):
+                                if "input" not in entry and "input" in existing:
+                                    entry["input"] = existing["input"]
+                                a.side_effects.pop(idx)
+                                a.side_effects.append(entry)
+                                coalesced = True
+                                break
+                    if not coalesced:
+                        a.side_effects.append(entry)
+                    if len(a.side_effects) > MAX_SIDE_EFFECTS:
+                        del a.side_effects[:-MAX_SIDE_EFFECTS]
             if a and changed:
                 with a._condition:
                     a._condition.notify_all()
@@ -123,11 +170,18 @@ class TurnStream:
             return
         if session_update not in ("agent_thought", "agent_thought_chunk"):
             return
-        content = update.get("content", {})
+        content = update.get("content")
         if isinstance(content, list):
-            text = "".join(b.get("text", "") for b in content if b.get("type") == "text")
-        elif content.get("type") == "text":
-            text = content.get("text", "")
+            text = "".join(
+                t
+                for b in content
+                if isinstance(b, dict)
+                and b.get("type") == "text"
+                and isinstance((t := b.get("text")), str)
+            )
+        elif isinstance(content, dict) and content.get("type") == "text":
+            raw_text = content.get("text")
+            text = raw_text if isinstance(raw_text, str) else ""
         else:
             text = ""
         if not text:

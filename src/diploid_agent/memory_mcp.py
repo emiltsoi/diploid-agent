@@ -18,6 +18,7 @@ import logging
 import os
 import sys
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -128,10 +129,15 @@ class MemoryMcpServer:
             },
         ]
 
-    def _handle(self, request: dict[str, Any]) -> dict[str, Any] | None:
+    def _handle(self, request: Any) -> dict[str, Any] | None:
+        if not isinstance(request, dict):
+            return _error_response(None, "Invalid request: expected object")
         method = request.get("method")
         req_id = request.get("id")
-        params = request.get("params") or {}
+        raw_params = request.get("params")
+        if raw_params is not None and not isinstance(raw_params, dict):
+            return _error_response(req_id, "Invalid params: expected object")
+        params = raw_params if isinstance(raw_params, dict) else {}
 
         if method == "initialize":
             protocol = params.get("protocolVersion", DEFAULT_PROTOCOL_VERSION)
@@ -156,11 +162,16 @@ class MemoryMcpServer:
 
         if method == "tools/call":
             name = params.get("name")
-            arguments = params.get("arguments") or {}
+            raw_args = params.get("arguments")
+            if raw_args is not None and not isinstance(raw_args, dict):
+                return _error_response(req_id, "Invalid arguments: expected object")
+            arguments = raw_args if isinstance(raw_args, dict) else {}
             if name in ("memory_recall", "memory_retain", "memory_promote", "memory_status"):
                 return self._call_tool(name, arguments, req_id)
             return _error_response(req_id, f"Unknown tool: {name}")
 
+        if "id" not in request or (isinstance(method, str) and method.startswith("notifications/")):
+            return None
         return _error_response(req_id, f"Unknown method: {method}")
 
     def _call_tool(self, name: str, arguments: dict[str, Any], req_id: Any) -> dict[str, Any]:
@@ -173,7 +184,12 @@ class MemoryMcpServer:
             if "kind" in arguments:
                 body["kind"] = arguments["kind"]
             if "max_tokens" in arguments:
-                body["max_tokens"] = int(arguments["max_tokens"])
+                raw_max = arguments["max_tokens"]
+                if isinstance(raw_max, bool) or not isinstance(raw_max, int):
+                    return _tool_result(req_id, "max_tokens must be an integer", is_error=True)
+                if raw_max <= 0:
+                    return _tool_result(req_id, "max_tokens must be positive", is_error=True)
+                body["max_tokens"] = raw_max
             result = self._request("POST", "/recall", body)
             text = result.get("reply") or json.dumps(result, ensure_ascii=False)
             return _tool_result(req_id, text, is_error="error" in result)
@@ -197,7 +213,8 @@ class MemoryMcpServer:
             return _tool_result(req_id, text, is_error="error" in result)
 
         if name == "memory_status":
-            result = self._request("GET", f"/status/{self.chat_id}")
+            encoded_chat_id = quote(self.chat_id, safe="")
+            result = self._request("GET", f"/status/{encoded_chat_id}")
             text = json.dumps(result, ensure_ascii=False, indent=2)
             return _tool_result(req_id, text, is_error="error" in result)
 

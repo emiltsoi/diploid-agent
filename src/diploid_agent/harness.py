@@ -26,4 +26,6 @@ class ConversationHarness:
         self.runtime.client = value
 
     def __getattr__(self, name: str) -> Any:
+        if name == "runtime" or "runtime" not in self.__dict__:
+            raise AttributeError(name)
         return getattr(self.runtime, name)

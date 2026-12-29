@@ -48,14 +48,24 @@ class TelegramTransport(Transport):
         with self._poller._worker_lock:
             workers = list(self._poller._active_workers.values())
             delivery_workers = list(self._poller._delivery_workers.values())
+            global_delivery = self._poller._global_delivery_worker
+            wake_displays = list(self._poller._wake_displays.values())
         for worker in workers:
             worker.stop()
         for worker in delivery_workers:
             worker.stop()
+        if global_delivery is not None:
+            global_delivery.stop()
+        for wake_display in wake_displays:
+            wake_display.stop()
         for worker in workers:
             worker.join(timeout=5.0)
         for worker in delivery_workers:
             worker.join(timeout=5.0)
+        if global_delivery is not None:
+            global_delivery.join(timeout=5.0)
+        for wake_display in wake_displays:
+            wake_display.join(timeout=5.0)
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=5.0)
         self._thread = None

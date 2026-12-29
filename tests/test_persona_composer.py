@@ -53,3 +53,10 @@ def test_identity_anchor_lists_existing_files(tmp_path: Path) -> None:
     assert str(root / "AGENTS.md") in anchor
     assert str(root / "MEMORY.md") in anchor
     assert str(fleet / "shared" / "AGENTS.md") in anchor
+
+
+def test_trim_to_section_non_positive_limit() -> None:
+    from diploid_agent.persona_composer import _trim_to_section
+
+    assert _trim_to_section("hello world", 0) == ""
+    assert _trim_to_section("hello world", -5) == ""

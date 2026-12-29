@@ -140,3 +140,57 @@ def test_reload_clears_instances_for_all_chats() -> None:
     assert "p" not in manager._instances.get("c2", {})
     for fake in fakes.values():
         fake.stop.assert_called_once()
+
+
+def test_reload_rejects_removed_plugin_class_and_restores_modules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If a reload drops ``Plugin``, live instances stay intact and modules restore."""
+    name = "hotswap_pkg_no_cls"
+    _write_pkg(tmp_path, name, "v1")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    try:
+        manager = _manager(PluginConfig(name="p", enabled=True, module=name))
+        old = manager._plugins_for("c1")[0]
+        assert old.MARKER == "v1"
+
+        (tmp_path / name / "impl.py").write_text(
+            _IMPL_TEMPLATE.format(marker="v2-mutated"), encoding="utf-8"
+        )
+        (tmp_path / name / "__init__.py").write_text("NOT_PLUGIN = 1\n", encoding="utf-8")
+        shutil.rmtree(tmp_path / name / "__pycache__", ignore_errors=True)
+        importlib.invalidate_caches()
+
+        with pytest.raises(ImportError, match="Plugin"):
+            manager.reload_plugin("c1", "p")
+
+        assert manager._instances["c1"]["p"] is old
+        assert not old.stopped
+        assert sys.modules[name].Plugin is type(old)
+        assert sys.modules[f"{name}.impl"].Impl.MARKER == "v1"
+    finally:
+        _drop_pkg_from_sys_modules(name)
+
+
+def test_reload_skips_deleted_submodule(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Deleting an unimported submodule must not crash deep reload."""
+    name = "hotswap_pkg_deleted_sub"
+    _write_pkg(tmp_path, name, "v1")
+    pkg = tmp_path / name
+    (pkg / "obsolete.py").write_text("VALUE = 1\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    try:
+        manager = _manager(PluginConfig(name="p", enabled=True, module=name))
+        old = manager._plugins_for("c1")[0]
+        importlib.import_module(f"{name}.obsolete")
+        assert f"{name}.obsolete" in sys.modules
+
+        (pkg / "obsolete.py").unlink()
+        _write_pkg(tmp_path, name, "v2")
+        assert "reloaded" in manager.reload_plugin("c1", "p")
+        assert old.stopped
+        assert f"{name}.obsolete" not in sys.modules
+        new = manager._plugins_for("c1")[0]
+        assert new.MARKER == "v2"
+    finally:
+        _drop_pkg_from_sys_modules(name)

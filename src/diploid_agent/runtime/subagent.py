@@ -123,7 +123,27 @@ class RuntimeSubagent:
             )
         )
 
-        self.task_engine.start_task(plan.id, task.id)
+        try:
+            self.task_engine.start_task(plan.id, task.id)
+        except Exception as exc:
+            logger.warning("Subagent %s failed to start: %s", dispatch.id, exc)
+            try:
+                self.dispatch_store.fail(dispatch.id, f"subagent could not start: {exc}")
+            except Exception:
+                logger.exception("Failed to mark dispatch %s failed during rollback", dispatch.id)
+            try:
+                self.wake_queue.complete(wake_id)
+            except Exception:
+                logger.exception("Failed to remove wake %s during rollback", wake_id)
+            try:
+                self.plan_manager.fail_task(
+                    plan.id,
+                    task.id,
+                    log=f"subagent could not start: {exc}",
+                )
+            except Exception:
+                logger.exception("Failed to mark task %s failed during rollback", task.id)
+            raise
         return ChatResult(
             reply="Subagent started. I'll report back when it finishes.",
             dispatch_id=dispatch.id,
@@ -203,10 +223,7 @@ class RuntimeSubagent:
 
         wake_id = f"wake-{task.dispatch_id}"
         try:
-            wake = self.wake_queue.get(wake_id)
-            if wake is not None and wake.payload is not None:
-                wake.payload["result"] = result
-            self.wake_queue.ready(wake_id, now=time.time())
+            self.wake_queue.ready(wake_id, now=time.time(), payload_updates={"result": result})
         except Exception:
             logger.exception("Failed to mark subagent wake %s ready", wake_id)
 

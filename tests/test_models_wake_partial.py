@@ -74,3 +74,59 @@ def test_idle_context_fields() -> None:
     c = IdleContext(chat_id="chat-1", now=1.0, instance_id="i-1")
     assert c.now == 1.0
     assert "record" in {f.name for f in fields(IdleContext)}
+
+
+def test_active_turn_sticky_thought_prefix_prevents_leak_past_cap() -> None:
+    from diploid_agent.models import MAX_THOUGHT_TEXT_CHARS
+
+    a = ActiveTurn(chat_id="chat-1", session_id="s1", user_message="hi", start_time=1.0)
+    # Feed matching thought + message chunks beyond MAX_THOUGHT_TEXT_CHARS.
+    chunk = "t" * 5000
+    for _ in range(5):
+        a.append_thought_text(chunk)
+        a.append_full_text(chunk)
+        a.recompute_message_text()
+
+    assert a.thought_total == 25000
+    assert a.thought_total > MAX_THOUGHT_TEXT_CHARS
+    assert a.message_text == ""
+
+    # Actual answer after the long thought should appear cleanly.
+    a.append_full_text("FINAL ANSWER")
+    a.recompute_message_text()
+    assert a.message_text == "FINAL ANSWER"
+
+    a.reset_stream_buffers()
+    assert a.message_text == ""
+    assert a.thought_text == ""
+    assert a.thought_total == 0
+    assert a.full_text_offset == 0
+
+
+def test_partial_turn_from_active_copies_side_effects() -> None:
+    a = ActiveTurn(chat_id="chat-1", session_id="s1", user_message="hi", start_time=1.0)
+    a.side_effects.append({"title": "exec", "status": "running", "at": 1.0})
+    partial = PartialTurn.from_active(a, None)
+    a.side_effects.append({"title": "edit", "status": "done", "at": 2.0})
+    assert len(partial.side_effects) == 1
+
+
+def test_partial_turn_from_persisted_filters_non_dict_side_effects() -> None:
+    partial = PartialTurn.from_persisted(
+        "chat-1",
+        {
+            "user_message": "hi",
+            "session_number": 1,
+            "turn_number": 2,
+            "side_effects": [{"title": "ok"}, "bad", 123, None],
+        },
+        "hi",
+    )
+    assert partial is not None
+    assert partial.side_effects == [{"title": "ok"}]
+
+
+def test_active_turn_whitespace_only_user_message_does_not_crash() -> None:
+    for msg in ("", "   ", "\n\t\r\n"):
+        turn = ActiveTurn(chat_id="chat-ws", session_id="s1", user_message=msg, start_time=1.0)
+        assert turn.current_intent == ""

@@ -40,6 +40,7 @@ class InstanceManager:
         self._heartbeat_interval = heartbeat_interval or ttl_seconds / 2
         self._held: set[str] = set()
         self._holder: dict[str, tuple[int, int]] = {}
+        self._depth: dict[str, int] = {}
         self._lock = threading.Lock()
         self._fds: dict[str, int] = {}
         self._heartbeat_thread: threading.Thread | None = None
@@ -136,6 +137,7 @@ class InstanceManager:
             if chat_id in self._held:
                 holder_pid, holder_tid = self._holder[chat_id]
                 if holder_pid == current_pid and holder_tid == current_tid:
+                    self._depth[chat_id] = self._depth.get(chat_id, 1) + 1
                     fd = self._fds[chat_id]
                     self._write_lock_fd(fd)
                     return True
@@ -177,12 +179,30 @@ class InstanceManager:
             self._write_lock_fd(fd)
             self._held.add(chat_id)
             self._holder[chat_id] = (current_pid, current_tid)
+            self._depth[chat_id] = 1
             self._fds[chat_id] = fd
             self._start_heartbeat()
             return True
 
     def release(self, chat_id: str) -> None:
+        current = (os.getpid(), threading.get_ident())
         with self._lock:
+            if chat_id not in self._held:
+                return
+            holder = self._holder.get(chat_id)
+            if holder != current:
+                logger.warning(
+                    "Ignoring cross-thread release of chat %s lock by %s (held by %s)",
+                    chat_id,
+                    current,
+                    holder,
+                )
+                return
+            depth = self._depth.get(chat_id, 1) - 1
+            if depth > 0:
+                self._depth[chat_id] = depth
+                return
+            self._depth.pop(chat_id, None)
             self._held.discard(chat_id)
             self._holder.pop(chat_id, None)
             fd = self._fds.pop(chat_id, None)
@@ -216,15 +236,29 @@ class InstanceManager:
 
     def start_heartbeat(self) -> None:
         """Start the background heartbeat thread."""
-        self._start_heartbeat()
+        with self._lock:
+            self._start_heartbeat()
 
     def _start_heartbeat(self) -> None:
+        # Caller must hold self._lock.
+        self._stop_heartbeat.clear()
         if self._heartbeat_thread is not None and self._heartbeat_thread.is_alive():
             return
-        self._stop_heartbeat.clear()
 
         def _run() -> None:
-            while not self._stop_heartbeat.wait(timeout=self._heartbeat_interval):
+            while True:
+                if self._stop_heartbeat.wait(timeout=self._heartbeat_interval):
+                    with self._lock:
+                        if not self._held:
+                            self._heartbeat_thread = None
+                            return
+                        if self._stop_heartbeat.is_set():
+                            # Explicit stop_heartbeat() while locks are held.
+                            self._heartbeat_thread = None
+                            return
+                        # Concurrent acquire() cleared the stop event before we
+                        # exited; stay alive to keep beating the new lock.
+                        continue
                 self.heartbeat()
 
         self._heartbeat_thread = threading.Thread(target=_run, daemon=True)
@@ -232,7 +266,11 @@ class InstanceManager:
 
     def stop_heartbeat(self) -> None:
         """Signal the heartbeat thread to stop and wait for it to finish."""
-        self._stop_heartbeat.set()
-        if self._heartbeat_thread is not None and self._heartbeat_thread.is_alive():
-            self._heartbeat_thread.join(timeout=self._heartbeat_interval + 1.0)
-        self._heartbeat_thread = None
+        with self._lock:
+            self._stop_heartbeat.set()
+            thread = self._heartbeat_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=self._heartbeat_interval + 1.0)
+        with self._lock:
+            if self._heartbeat_thread is thread:
+                self._heartbeat_thread = None

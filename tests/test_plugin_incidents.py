@@ -55,3 +55,58 @@ def test_record_if_absent_is_deterministic(tmp_path: Path) -> None:
     assert created_second is False
     assert first.id == second.id == "logical-1"
     assert len(store.recent()) == 1
+
+
+def test_recent_skips_malformed_and_blank_lines(tmp_path: Path) -> None:
+    path = tmp_path / "incidents.jsonl"
+    path.write_text(
+        '\n{not-json}\n"just-a-string"\n{"id":"1","ts":1.0,"plugin":"p1","chat_id":"","phase":"h","error":"e","action":""}\n\n',
+        encoding="utf-8",
+    )
+    store = PluginIncidentStore(path)
+    rows = store.recent()
+    assert len(rows) == 1
+    assert rows[0]["plugin"] == "p1"
+
+
+def test_for_plugin_filters_before_limit(tmp_path: Path) -> None:
+    store = PluginIncidentStore(tmp_path / "incidents.jsonl")
+    store.record(plugin="quiet", phase="health", error="needle")
+    for i in range(10):
+        store.record(plugin="noisy", phase="health", error=f"spam-{i}")
+    rows = store.for_plugin("quiet", limit=3)
+    assert len(rows) == 1
+    assert rows[0]["error"] == "needle"
+
+
+def test_incident_store_rotates_on_max_bytes(tmp_path: Path) -> None:
+    path = tmp_path / "incidents.jsonl"
+    store = PluginIncidentStore(path, max_bytes=200)
+    for i in range(10):
+        store.record(plugin="p1", phase="health", error=f"error-payload-{i}-" + "x" * 40)
+    rotated = tmp_path / "incidents.jsonl.1"
+    assert rotated.exists()
+    assert path.exists()
+
+
+def test_incident_store_concurrent_record_integrity(tmp_path: Path) -> None:
+    import threading
+
+    store = PluginIncidentStore(tmp_path / "incidents.jsonl")
+    errors: list[Exception] = []
+
+    def _worker(tid: int) -> None:
+        try:
+            for i in range(15):
+                store.record(plugin=f"p{tid}", phase="health", error=f"e-{i}")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(t,)) for t in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    assert len(store.recent(limit=200)) == 60

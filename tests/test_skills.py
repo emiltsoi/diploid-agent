@@ -480,3 +480,136 @@ def test_scan_scope_memoizes_list_skills(tmp_path: Path, monkeypatch) -> None:
     loads.clear()
     manager.list_skills()
     assert len(loads) == 2  # the memo is dropped outside the scope
+
+
+def test_skill_name_validation_rejects_traversal(tmp_path: Path) -> None:
+    import pytest
+
+    shared = tmp_path / "personas" / "shared"
+    shared.mkdir(parents=True)
+    sessions = tmp_path / "sessions"
+    manager = SkillManager(
+        personas_root=tmp_path / "personas",
+        shared_root=shared,
+        chat_cwd_root=sessions,
+    )
+
+    for bad_name in ("../escape", "a/b", "a\\b", ".hidden", "a..b", "bad\x00name", ""):
+        with pytest.raises(ValueError, match="Invalid skill name"):
+            manager.create_chat_skill("chat-1", bad_name, "---\nname: ok\n---\n\nHi.\n")
+        assert manager._source_skill(bad_name, "chat-1") is None
+
+    cwd = sessions / "chat-1"
+    cwd.mkdir(parents=True)
+    manager.sync_to_chat("chat-1", cwd, enabled={"../escape", "a/b", ".hidden"})
+    manager.refresh_to_chat("chat-1", cwd, {"../escape", "a/b", ".hidden"})
+    assert not (tmp_path / "escape").exists()
+    assert not (cwd / ".devin" / "escape").exists()
+
+    # Frontmatter name traversal is ignored during loading.
+    _write_skill(
+        shared / "skills",
+        "safe-dir",
+        "---\nname: ../evil\n---\n\nShould not load.\n",
+    )
+    assert manager.list_skills() == []
+
+
+def test_chat_skill_root_sanitizes_chat_id(tmp_path: Path) -> None:
+    sessions = tmp_path / "sessions"
+    manager = SkillManager(
+        personas_root=tmp_path / "personas",
+        shared_root=tmp_path / "personas" / "shared",
+        chat_cwd_root=sessions,
+    )
+    chat_root = manager._chat_skill_root("../evil")
+    assert chat_root is not None
+    assert chat_root.resolve().is_relative_to(sessions.resolve())
+    assert ".." not in chat_root.parts
+
+
+def test_sync_to_chat_preserves_chat_only_skills(tmp_path: Path) -> None:
+    shared = tmp_path / "personas" / "shared"
+    shared.mkdir(parents=True)
+    _write_skill(
+        shared / "skills",
+        "review",
+        "---\nname: review\n---\n\nShared review.\n",
+    )
+    sessions = tmp_path / "sessions"
+    manager = SkillManager(
+        personas_root=tmp_path / "personas",
+        shared_root=shared,
+        chat_cwd_root=sessions,
+    )
+    chat_dir = manager.create_chat_skill("chat-1", "memo", "---\nname: memo\n---\n\nKeep me.\n")
+    (chat_dir / "extra.txt").write_text("companion", encoding="utf-8")
+    cwd = sessions / "chat-1"
+
+    # Sync with only 'review' enabled — chat-only 'memo' must survive.
+    manager.sync_to_chat("chat-1", cwd, enabled={"review"})
+    assert (cwd / ".devin" / "skills" / "review" / "SKILL.md").exists()
+    assert (
+        (cwd / ".devin" / "skills" / "memo" / "SKILL.md")
+        .read_text(encoding="utf-8")
+        .endswith("Keep me.\n")
+    )
+    assert (cwd / ".devin" / "skills" / "memo" / "extra.txt").read_text(
+        encoding="utf-8"
+    ) == "companion"
+
+
+def test_skill_discovery_scoped_to_active_persona(tmp_path: Path) -> None:
+    personas = tmp_path / "personas"
+    shared = personas / "shared"
+    alpha = personas / "alpha"
+    beta = personas / "beta"
+    shared.mkdir(parents=True)
+    _write_skill(shared / "skills", "common", "---\nname: common\n---\n\nCommon.\n")
+    _write_skill(alpha / "skills", "alpha-only", "---\nname: alpha-only\n---\n\nAlpha.\n")
+    _write_skill(beta / "skills", "beta-only", "---\nname: beta-only\n---\n\nBeta.\n")
+
+    mgr_name = SkillManager(
+        personas_root=personas,
+        shared_root=shared,
+        active_persona="alpha",
+    )
+    assert {s.name for s in mgr_name.list_skills()} == {"common", "alpha-only"}
+
+    mgr_root = SkillManager(
+        personas_root=personas,
+        shared_root=shared,
+        active_persona="alpha",
+        persona_profile_root=alpha,
+    )
+    assert {s.name for s in mgr_root.list_skills()} == {"common", "alpha-only"}
+
+
+def test_frontmatter_crlf_and_triggers_string_and_boundary_matching(tmp_path: Path) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir(parents=True)
+    _write_skill(
+        shared / "skills",
+        "review",
+        "---\r\nname: review\r\ntriggers: run review now\r\n---\r\n\r\n"
+        "Outside: {chat_id}\r\n```python\nd = {'id': '{chat_id}'}\n```\r\nAfter: {chat_id}\r\n",
+    )
+    manager = SkillManager(
+        personas_root=tmp_path,
+        shared_root=shared,
+        chat_cwd_root=tmp_path / "sessions",
+    )
+    skill = manager.skill("review", "chat-9")
+    assert skill is not None
+    assert skill.triggers == ["run review now"]
+    assert "Outside: chat-9" in skill.content
+    assert "After: chat-9" in skill.content
+    assert "{'id': '{chat_id}'}" in skill.content
+
+    # Slash matching requires start/whitespace boundaries.
+    assert manager.match_skills("/review", "chat-9") == {"review"}
+    assert manager.match_skills("please /review this", "chat-9") == {"review"}
+    assert manager.match_skills("https://example.com/review", "chat-9") == set()
+    assert manager.match_skills("/path/to/review", "chat-9") == set()
+    assert manager.match_skills("run review now", "chat-9") == {"review"}
+    assert manager.match_skills("r", "chat-9") == set()

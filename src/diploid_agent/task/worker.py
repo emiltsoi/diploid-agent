@@ -60,6 +60,8 @@ class WorkerPool:
 
     def submit(self, task_id: str, fn: Callable[[], Any]) -> None:
         with self._lock:
+            if not self._running:
+                raise RuntimeError("WorkerPool is shut down")
             self._prune_done()
             future = self._futures.get(task_id)
             if future is not None and not future.done():

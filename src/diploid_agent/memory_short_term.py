@@ -12,14 +12,17 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from diploid_agent._compat import safe_dir_name
+from diploid_agent._compat import atomic_replace, safe_dir_name
 from diploid_agent.engine import TurnRequest
 from diploid_agent.memory_backends import _trim_to_section
+from diploid_agent.sanitize import sanitize_surrogates
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +49,7 @@ class ShortTermMemory:
         sessions_root: Path,
         *,
         load_transcript: Callable[[], list[dict[str, Any]]],
+        load_transcript_tail: Callable[[int], list[dict[str, Any]]] | None = None,
         devin_client: Any,
         retain: Callable[..., None],
     ) -> None:
@@ -53,6 +57,7 @@ class ShortTermMemory:
         self._chat_id = chat_id
         self._sessions_root = sessions_root
         self._load_transcript = load_transcript
+        self._load_transcript_tail = load_transcript_tail
         self._devin_client = devin_client
         self._retain = retain
 
@@ -90,8 +95,33 @@ class ShortTermMemory:
 
     def _summary_path(self, entries: list[dict[str, Any]]) -> Path:
         content = json.dumps(entries, sort_keys=True)
-        h = hashlib.md5(content.encode()).hexdigest()[:12]
+        h = hashlib.md5(content.encode("utf-8", errors="replace")).hexdigest()[:12]
         return self._cache_dir / f"short-term-summary-{h}.md"
+
+    def _write_cache_file(self, path: Path, content: str) -> None:
+        """Atomically write a sanitized summary cache file."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        clean = sanitize_surrogates(content)
+        tmp_path: Path | None = None
+        try:
+            fd, tmp_name = tempfile.mkstemp(
+                dir=path.parent,
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+            )
+            tmp_path = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(clean)
+                f.flush()
+                os.fsync(f.fileno())
+            atomic_replace(tmp_path, path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     # --------------------------------------------------------------- window
 
@@ -99,13 +129,19 @@ class ShortTermMemory:
         self,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
         """Return (recent, fresh, older) transcript windows for short-term handling."""
-        transcript = self._load_transcript()
         n = self._config.short_term_turns * 2
+        if n > 0 and self._load_transcript_tail is not None:
+            transcript = self._load_transcript_tail(n)
+        else:
+            transcript = self._load_transcript()
         recent = transcript[-n:] if n > 0 else transcript
         min_pairs = max(0, self._config.min_short_term_turns * 2)
-        if len(recent) <= min_pairs:
+        if min_pairs == 0:
+            fresh = []
+            older = recent
+        elif len(recent) <= min_pairs:
             fresh = recent
-            older: list[dict[str, Any]] = []
+            older = []
         else:
             fresh = recent[-min_pairs:]
             older = recent[:-min_pairs]
@@ -115,7 +151,7 @@ class ShortTermMemory:
     def format_recent_turns(entries: list[dict[str, Any]]) -> str:
         lines = ["Recent conversation:"]
         for entry in entries:
-            role = entry.get("role", "unknown").capitalize()
+            role = (entry.get("role") or "unknown").capitalize()
             lines.append(f"{role}: {entry.get('content', '')}")
         return "\n\n".join(lines)
 
@@ -185,11 +221,16 @@ class ShortTermMemory:
             return False
         if self._config.short_term_strategy != "smart":
             return False
-        if turn_number < self._config.precompute_short_term_summary_min_turns:
+        min_turns = self._config.precompute_short_term_summary_min_turns
+        if turn_number < min_turns:
             return False
 
-        recent, _, _ = self.window()
-        if not recent:
+        stride = max(1, self._config.short_term_turns - self._config.min_short_term_turns)
+        if (turn_number - min_turns) % stride != 0:
+            return False
+
+        recent, _, older = self.window()
+        if not recent or not older:
             return False
 
         raw_text = self.format_recent_turns(recent)
@@ -204,6 +245,7 @@ class ShortTermMemory:
 
         Returns the summary text and writes it to the `.cache` short-term summary
         path so `compaction_context` can load it without running the model again.
+        Cache hits and failed-summary fallbacks do NOT call ``self._retain()``.
         """
         if not self._config.include_short_term:
             return ""
@@ -231,14 +273,15 @@ class ShortTermMemory:
         if max_entries and len(older) > max_entries:
             older = older[:max_entries]
 
-        summary = self._load_or_summarize(older, model)
+        summary, generated = self._load_or_summarize_with_status(older, model)
         if not summary:
             return ""
 
-        self._retain(
-            summary,
-            tags=["compaction", f"chat:{self._chat_id}"],
-        )
+        if generated:
+            self._retain(
+                summary,
+                tags=["compaction", f"chat:{self._chat_id}", "no-promote"],
+            )
         return summary
 
     def compaction_context(self, model: str | None = None) -> str:
@@ -267,18 +310,26 @@ class ShortTermMemory:
         if older:
             path = self._summary_path(older)
             if path.exists():
-                summary = path.read_text(encoding="utf-8")
+                try:
+                    summary = path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    summary = ""
             else:
                 # Fall back to the most recent summary in the cache directory.
                 cache_dir = path.parent
                 if cache_dir.exists():
-                    paths = sorted(
-                        cache_dir.glob("short-term-summary-*.md"),
-                        key=lambda p: p.stat().st_mtime,
-                        reverse=True,
-                    )
-                    for p in paths:
-                        summary = p.read_text(encoding="utf-8")
+                    candidates: list[tuple[float, Path]] = []
+                    for p in cache_dir.glob("short-term-summary-*.md"):
+                        try:
+                            candidates.append((p.stat().st_mtime, p))
+                        except OSError:
+                            continue
+                    candidates.sort(key=lambda item: item[0], reverse=True)
+                    for _, p in candidates:
+                        try:
+                            summary = p.read_text(encoding="utf-8", errors="replace")
+                        except OSError:
+                            continue
                         if summary:
                             break
 
@@ -302,13 +353,25 @@ class ShortTermMemory:
         model: str | None,
     ) -> str:
         """Return a cached summary of the older short-term entries, or generate one."""
+        summary, _generated = self._load_or_summarize_with_status(entries, model)
+        return summary
+
+    def _load_or_summarize_with_status(
+        self,
+        entries: list[dict[str, Any]],
+        model: str | None,
+    ) -> tuple[str, bool]:
+        """Return ``(summary, generated)``; ``generated`` is True only for fresh LLM output."""
         path = self._summary_path(entries)
         if path.exists():
-            return path.read_text(encoding="utf-8")
+            try:
+                return path.read_text(encoding="utf-8", errors="replace"), False
+            except OSError:
+                pass
 
         lines = []
         for entry in entries:
-            role = entry.get("role", "unknown").capitalize()
+            role = (entry.get("role") or "unknown").capitalize()
             lines.append(f"{role}: {entry.get('content', '')}")
         text = "\n\n".join(lines)
 
@@ -327,8 +390,15 @@ class ShortTermMemory:
             summary = result.reply.strip()
         except Exception as exc:  # noqa: BLE001
             logger.warning("Short-term summary failed: %s", exc)
-            summary = _trim_to_section(text, self._config.max_short_term_chars)
+            # Do NOT cache failed/fallback truncated transcripts.
+            return _trim_to_section(text, self._config.max_short_term_chars), False
 
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(summary, encoding="utf-8")
-        return summary
+        if not summary:
+            return "", False
+
+        try:
+            self._write_cache_file(path, summary)
+            self.prune_cache()
+        except OSError as exc:
+            logger.warning("Could not write short-term summary cache %s: %s", path, exc)
+        return summary, True

@@ -8,11 +8,15 @@ message instead of dropping it.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import shlex
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -71,9 +75,10 @@ def _transcribe_faster_whisper(path: Path, model_name: str) -> str | None:
         return None
     with _model_cache_lock:
         model = _model_cache.get(model_name)
-        if model is None:
-            model = WhisperModel(model_name, device="cpu", compute_type="int8")
-            _model_cache[model_name] = model
+    if model is None:
+        loaded = WhisperModel(model_name, device="cpu", compute_type="int8")
+        with _model_cache_lock:
+            model = _model_cache.setdefault(model_name, loaded)
     segments, _info = model.transcribe(str(path))
     text = " ".join(seg.text.strip() for seg in segments).strip()
     return text or None
@@ -152,12 +157,17 @@ def _synthesize_piper(text: str, model_path: str, work_dir: Path) -> Path | None
             if now - last_used > _VOICE_IDLE_TTL:
                 _voice_cache.pop(key, None)
         entry = _voice_cache.get(model_path)
-        if entry is None:
-            entry = (PiperVoice.load(model_path), now)
+        if entry is not None:
+            voice = entry[0]
+            _voice_cache[model_path] = (voice, now)
         else:
-            entry = (entry[0], now)
-        _voice_cache[model_path] = entry
-        voice = entry[0]
+            voice = None
+    if voice is None:
+        loaded = PiperVoice.load(model_path)
+        publish_now = time.monotonic()
+        with _model_cache_lock:
+            voice, _ = _voice_cache.setdefault(model_path, (loaded, publish_now))
+            _voice_cache[model_path] = (voice, publish_now)
 
     import wave
 
@@ -246,3 +256,55 @@ def synthesize_bounded(
     if outcome[1] is not None:
         raise outcome[1]
     return outcome[0]
+
+
+@contextlib.contextmanager
+def synthesized_audio(
+    text: str,
+    config: TelegramConfig,
+    timeout: float = _TTS_TIMEOUT,
+) -> Iterator[Path | None]:
+    """Synthesize into a temp dir, deferring cleanup if the worker times out.
+
+    If synthesis finishes within ``timeout``, the caller owns cleanup on exit.
+    If the worker is still running when ``timeout`` expires, ownership transfers
+    to the worker thread so its temp directory is not deleted out from under it.
+    """
+    td = Path(tempfile.mkdtemp(prefix="tts-"))
+    outcome: list[Any] = [None, None]
+    lock = threading.Lock()
+    worker_done = False
+    worker_owns_cleanup = False
+
+    def _run() -> None:
+        nonlocal worker_done
+        try:
+            outcome[0] = synthesize(text, config, td)
+        except Exception as exc:  # noqa: BLE001
+            outcome[1] = exc
+        finally:
+            with lock:
+                worker_done = True
+                cleanup = worker_owns_cleanup
+            if cleanup:
+                shutil.rmtree(td, ignore_errors=True)
+
+    worker = threading.Thread(target=_run, daemon=True, name="tts-synth")
+    worker.start()
+    worker.join(timeout)
+    with lock:
+        if not worker_done:
+            worker_owns_cleanup = True
+            timed_out = True
+        else:
+            timed_out = False
+    if timed_out:
+        logger.warning("TTS synthesis exceeded %ss; falling back to text", timeout)
+        yield None
+        return
+    try:
+        if outcome[1] is not None:
+            raise outcome[1]
+        yield outcome[0]
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
