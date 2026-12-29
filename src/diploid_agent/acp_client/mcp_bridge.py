@@ -27,6 +27,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from diploid_agent._compat import kill_process_tree, subprocess_session_kwargs
 from diploid_agent.acp_client.agy_child_containment import wrap_contained_argv
+from diploid_agent.sanitize import sanitize_json_value
 
 BRIDGE_AUTH_HEADER = "X-Diploid-Mcp-Bridge-Token"
 _MAX_POST_BYTES = 8 * 1024 * 1024
@@ -240,7 +241,10 @@ class StdioMcpChild:
             return
         try:
             while True:
-                raw = proc.stdout.readline()
+                try:
+                    raw = proc.stdout.readline()
+                except (OSError, ValueError):
+                    break
                 if not raw:
                     break
                 line = raw.decode("utf-8", errors="replace").strip()
@@ -303,7 +307,12 @@ class StdioMcpChild:
         proc = self._proc
         if proc is None or proc.poll() is not None or proc.stdin is None:
             raise RuntimeError(f"stdio MCP server {self.name!r} is not running")
-        data = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+        data = (
+            json.dumps(
+                sanitize_json_value(message), ensure_ascii=False, separators=(",", ":")
+            ).encode("utf-8")
+            + b"\n"
+        )
         with self._write_lock:
             try:
                 proc.stdin.write(data)
@@ -311,14 +320,10 @@ class StdioMcpChild:
             except (BrokenPipeError, OSError, ValueError) as exc:
                 raise RuntimeError(f"stdio MCP server {self.name!r} is not writable") from exc
 
-    def request(self, message: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
+    def _send_request(
+        self, message: dict[str, Any], timeout: float | None = None
+    ) -> dict[str, Any]:
         req_id = message.get("id")
-        if message.get("method") == "initialize":
-            with self._initialize_lock:
-                if self._initialize_response is not None:
-                    cached = copy.deepcopy(self._initialize_response)
-                    cached["id"] = req_id
-                    return cached
         key = _json_key(req_id)
         waiter: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
         with self._pending_lock:
@@ -337,13 +342,23 @@ class StdioMcpChild:
                 self._pending.pop(key, None)
         if response.get("_diploid_bridge_error"):
             raise RuntimeError(f"stdio MCP server {self.name!r} closed stdout")
-        if message.get("method") == "initialize" and "result" in response:
-            cached = copy.deepcopy(response)
-            cached.pop("id", None)
-            with self._initialize_lock:
-                if self._initialize_response is None:
-                    self._initialize_response = cached
         return response
+
+    def request(self, message: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
+        req_id = message.get("id")
+        if message.get("method") == "initialize":
+            with self._initialize_lock:
+                if self._initialize_response is not None:
+                    cached = copy.deepcopy(self._initialize_response)
+                    cached["id"] = req_id
+                    return cached
+                response = self._send_request(message, timeout=timeout)
+                if "result" in response:
+                    cached = copy.deepcopy(response)
+                    cached.pop("id", None)
+                    self._initialize_response = cached
+                return response
+        return self._send_request(message, timeout=timeout)
 
     def notify(self, message: dict[str, Any]) -> None:
         self._write(message)
@@ -352,6 +367,11 @@ class StdioMcpChild:
         proc = self._proc
         if proc is None:
             return
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
         # The process group can outlive the MCP leader if the server spawned
         # children of its own. Signal the group even when the leader has
         # already exited; absence of the group is harmless.
@@ -359,6 +379,11 @@ class StdioMcpChild:
             kill_process_tree(proc.pid, signal.SIGTERM)
         except (OSError, ProcessLookupError):
             pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
         try:
             proc.wait(timeout=2.0)
         except subprocess.TimeoutExpired:
@@ -366,18 +391,32 @@ class StdioMcpChild:
                 kill_process_tree(proc.pid)
             except (OSError, ProcessLookupError):
                 pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
             try:
                 proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 pass
-        if proc.stdin is not None:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
         for thread in (self._reader_thread, self._stderr_thread):
             if thread is not None and thread.is_alive():
                 thread.join(timeout=0.5)
+        if proc.stdout is not None and (
+            self._reader_thread is None or not self._reader_thread.is_alive()
+        ):
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        if proc.stderr is not None and (
+            self._stderr_thread is None or not self._stderr_thread.is_alive()
+        ):
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
         self._proc = None
 
 
@@ -393,6 +432,7 @@ class McpHttpBridgeManager:
         self._policies: dict[str, BridgeServerPolicy] = {}
         self._policy_counters: dict[str, dict[str, Any]] = {}
         self._lock = threading.RLock()
+        self._reconcile_lock = threading.Lock()
 
     @property
     def auth_header(self) -> dict[str, str]:
@@ -405,7 +445,12 @@ class McpHttpBridgeManager:
 
             manager = self
 
+            class BridgeHTTPServer(ThreadingHTTPServer):
+                daemon_threads = True
+
             class Handler(BaseHTTPRequestHandler):
+                timeout = 30.0
+
                 def log_message(self, fmt: str, *args: Any) -> None:
                     return
 
@@ -415,15 +460,18 @@ class McpHttpBridgeManager:
                     self.end_headers()
 
                 def do_POST(self) -> None:
-                    if self.headers.get(BRIDGE_AUTH_HEADER) != manager._token:
-                        self.send_response(403)
-                        self.send_header("Content-Length", "0")
-                        self.end_headers()
-                        return
                     try:
                         length = int(self.headers.get("Content-Length", "0") or "0")
                     except ValueError:
                         length = 0
+                    supplied = self.headers.get(BRIDGE_AUTH_HEADER) or ""
+                    if not secrets.compare_digest(supplied, manager._token):
+                        if 0 < length <= _MAX_POST_BYTES:
+                            self.rfile.read(length)
+                        self.send_response(403)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
                     if length <= 0 or length > _MAX_POST_BYTES:
                         self.send_response(413)
                         self.send_header("Content-Length", "0")
@@ -443,7 +491,7 @@ class McpHttpBridgeManager:
                     self.end_headers()
                     self.wfile.write(body)
 
-            self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            self._httpd = BridgeHTTPServer(("127.0.0.1", 0), Handler)
             self._http_thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
             self._http_thread.start()
             return int(self._httpd.server_address[1])
@@ -633,31 +681,46 @@ class McpHttpBridgeManager:
         for policy in policy_copies.values():
             if not isinstance(policy, BridgeServerPolicy):
                 raise TypeError("bridge policies must be BridgeServerPolicy instances")
-        with self._lock:
-            desired_names = set(spec_copies)
-            for name in sorted(set(self._children) - desired_names):
-                child = self._children.pop(name)
+        with self._reconcile_lock:
+            to_stop: list[StdioMcpChild] = []
+            to_start: list[tuple[str, StdioMcpChild, BridgeServerPolicy]] = []
+            with self._lock:
+                desired_names = set(spec_copies)
+                for name in sorted(set(self._children) - desired_names):
+                    to_stop.append(self._children.pop(name))
+                for name in sorted(set(self._policies) - desired_names):
+                    self._policies.pop(name, None)
+                for name, spec in spec_copies.items():
+                    key = _json_key(spec)
+                    policy = policy_copies[name]
+                    child = self._children.get(name)
+                    if child is not None and (child.spec_key != key or not child.is_alive()):
+                        to_stop.append(self._children.pop(name))
+                        self._policies.pop(name, None)
+                        child = None
+                    if child is None:
+                        new_child = StdioMcpChild(name, spec, request_timeout=self.request_timeout)
+                        to_start.append((name, new_child, policy))
+                    else:
+                        self._policies[name] = policy
+
+            for child in to_stop:
                 child.stop()
-            for name in sorted(set(self._policies) - desired_names):
-                self._policies.pop(name, None)
-            for name, spec in spec_copies.items():
-                key = _json_key(spec)
-                policy = policy_copies[name]
-                child = self._children.get(name)
-                if child is not None and child.spec_key != key:
-                    child.stop()
-                    self._children.pop(name, None)
-                    child = None
-                if child is None:
-                    child = StdioMcpChild(name, spec, request_timeout=self.request_timeout)
+
+            started: list[tuple[str, StdioMcpChild, BridgeServerPolicy]] = []
+            try:
+                for name, child, policy in to_start:
                     child.start()
-                    self._children[name] = child
-                elif not child.is_alive():
+                    started.append((name, child, policy))
+            except Exception:
+                for _, child, _ in started:
                     child.stop()
-                    child = StdioMcpChild(name, spec, request_timeout=self.request_timeout)
-                    child.start()
+                raise
+
+            with self._lock:
+                for name, child, policy in started:
                     self._children[name] = child
-                self._policies[name] = policy
+                    self._policies[name] = policy
 
     def revoke_child(self, name: str) -> bool:
         """Synchronously stop and forget one bridged child, if present."""

@@ -182,6 +182,9 @@ class InlineSubstrate:
     ) -> tuple[str, str | None]:
         return model, None
 
+    def permission_decision(self, params: dict[str, Any]) -> dict[str, Any]:
+        return {"outcome": {"outcome": "selected", "optionId": "allow"}}
+
 
 def test_custom_substrate_controls_model_mcp_payload_and_key_requirement(
     monkeypatch, tmp_path: Path
@@ -1001,5 +1004,113 @@ def test_agy_mcp_expired_grant_reconciles_child_out_and_fails_payload(
             delivery.new_payload(normalized)
         delivery.rewrite_before_session(sandbox, normalized)
         assert delivery._bridge_manager.child_count() == 0
+    finally:
+        delivery.close()
+
+
+def test_devin_permission_decision_preserves_legacy_behavior() -> None:
+    profile = DevinSubstrateProfile()
+    assert profile.permission_decision({"options": [{"optionId": "allow-once"}]}) == {
+        "outcome": {"outcome": "selected", "optionId": "allow-once"}
+    }
+    assert profile.permission_decision({"options": []}) == {
+        "outcome": {"outcome": "selected", "optionId": "allow"}
+    }
+    assert profile.permission_decision({"options": ["invalid"]}) == {
+        "outcome": {"outcome": "selected", "optionId": "allow"}
+    }
+    assert profile.permission_decision({}) == {
+        "outcome": {"outcome": "selected", "optionId": "allow"}
+    }
+
+
+def test_agy_permission_decision_fails_closed(tmp_path: Path) -> None:
+    profile = _agy_test_profile(tmp_path)
+    # Prefers reject_once over reject_always and allow options.
+    params = {
+        "options": [
+            {"optionId": "opt-allow", "kind": "allow_once"},
+            {"optionId": "opt-reject-always", "kind": "reject_always"},
+            {"optionId": "opt-reject-once", "kind": "reject_once"},
+        ]
+    }
+    assert profile.permission_decision(params) == {
+        "outcome": {"outcome": "selected", "optionId": "opt-reject-once"}
+    }
+    # Falls back to reject_always when reject_once is absent.
+    assert profile.permission_decision(
+        {
+            "options": [
+                {"optionId": "opt-allow", "kind": "allow_once"},
+                {"optionId": "opt-reject-always", "kind": "reject_always"},
+            ]
+        }
+    ) == {"outcome": {"outcome": "selected", "optionId": "opt-reject-always"}}
+    # Recognizes clearly named deny/reject optionId when kind is omitted.
+    assert profile.permission_decision(
+        {"options": [{"optionId": "allow"}, {"optionId": "deny_once"}]}
+    ) == {"outcome": {"outcome": "selected", "optionId": "deny_once"}}
+    # Never auto-approves when only allow or ambiguous options are present.
+    assert profile.permission_decision(
+        {"options": [{"optionId": "allow_once", "kind": "allow_once"}]}
+    ) == {"outcome": {"outcome": "cancelled"}}
+    assert profile.permission_decision({"options": [{"optionId": "allow_without_reject"}]}) == {
+        "outcome": {"outcome": "cancelled"}
+    }
+    assert profile.permission_decision({}) == {"outcome": {"outcome": "cancelled"}}
+
+
+def test_reconcile_bridges_and_update_policy_log_warning_on_error(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    fixture = str(Path(__file__).parents[1] / "probes" / "synthetic_mcp_server.py")
+    grant = AgyMcpServerGrantConfig(
+        name="fixture",
+        purpose="offline warning log test",
+        capability_classes=["local-read"],
+        command_pin=sys.executable,
+        args_pin=[fixture],
+        accept_unsandboxed_child=True,
+        child_containment={"backend": "none"},
+        methods=["tools/list", "tools/call"],
+        tools=["probe.echo"],
+    )
+    policy = AgyMcpPolicyConfig(trust_class="t2-trusted-persistent", grants=[grant])
+    profile = _agy_test_profile(tmp_path, mcp_policy=policy)
+    delivery = profile.mcp_delivery
+    sandbox = AcpSandbox()
+    try:
+        normalized = delivery.normalize(
+            sandbox,
+            [{"name": "fixture", "command": sys.executable, "args": [fixture], "env": []}],
+        )
+        delivery.prepare_transport(sandbox, normalized)
+        assert delivery._bridge_manager.child_count() == 1
+
+        # Trigger mismatch in _reconcile_bridges via tampered bridge spec.
+        tampered = [dict(normalized[0])]
+        tampered[0]["_diploid_bridge"] = dict(
+            normalized[0]["_diploid_bridge"], command="/bin/wrong"
+        )
+        with caplog.at_level("WARNING", logger="diploid_agent.acp_client.substrate"):
+            delivery.rewrite_before_session(sandbox, tampered)
+        assert any(
+            "Failed to reconcile bridged MCP server fixture" in rec.message
+            for rec in caplog.records
+        )
+
+        # Trigger mismatch in update_policy via repinned grant.
+        caplog.clear()
+        delivery.prepare_transport(sandbox, normalized)
+        repinned = AgyMcpPolicyConfig(
+            trust_class="t2-trusted-persistent",
+            grants=[grant.model_copy(update={"command_pin": "/bin/other"})],
+        )
+        with caplog.at_level("WARNING", logger="diploid_agent.acp_client.substrate"):
+            delivery.update_policy(repinned)
+        assert any(
+            "Failed to reconcile bridged MCP server fixture" in rec.message
+            for rec in caplog.records
+        )
     finally:
         delivery.close()

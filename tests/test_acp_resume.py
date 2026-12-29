@@ -1209,3 +1209,150 @@ def test_can_resume_record_expected_skills_baseline(monkeypatch, tmp_path: Path)
         assert session._can_resume_record("chat-br", record, expected_skills={"skill-a"}) is True
     finally:
         harness.client.close()
+
+
+# ------------------------------------------------------------------ Wave 1B tests
+
+
+def test_prompt_pre_cancelled_cleans_up_active_prompts_and_pending(
+    client: AcpClient, monkeypatch
+) -> None:
+    """When cancel() races ahead of registration, _prompt must not leak entries."""
+
+    async def fake_cancel(_session_id: str) -> None:
+        return None
+
+    monkeypatch.setattr(client, "_send_cancel_notification", fake_cancel)
+    client._pending_cancels.add("s-race")
+
+    result = client._loop.run_until_complete(client._prompt("s-race", "hi"))
+    assert result.cancelled is True
+    assert result.partial is True
+    assert "s-race" not in client._active_prompts
+    assert client._pending == {}
+
+
+def test_prompt_reraises_external_cancelled_error(client: AcpClient, monkeypatch) -> None:
+    """External task cancellation (not user/watchdog cancel) must propagate."""
+
+    async def hanging_send(*args: Any, **kwargs: Any) -> None:
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(client._transport, "_send", hanging_send)
+
+    async def run_and_cancel() -> None:
+        task = asyncio.create_task(client._prompt("s-ext", "hi"))
+        await asyncio.sleep(0.02)
+        task.cancel()
+        await task
+
+    with pytest.raises(asyncio.CancelledError):
+        client._loop.run_until_complete(run_and_cancel())
+    assert "s-ext" not in client._active_prompts
+    assert client._pending == {}
+
+
+def test_send_message_skips_previously_rejected_model_and_preserves_usage(
+    client: AcpClient, monkeypatch
+) -> None:
+    """After a model rejection, follow-up turns must not retry or invalidate usage."""
+    from diploid_agent.acp_client.errors import AcpModelError
+    from diploid_agent.acp_client.types import AcpContextUsage
+
+    client._transport.generation = 1
+    client._state._context_usage["s-rej"] = AcpContextUsage(
+        session_id="s-rej",
+        size=1000,
+        used=200,
+        observed_at_wall=1.0,
+        observed_at_monotonic=1.0,
+        transport_generation=1,
+    )
+
+    set_calls = 0
+
+    async def fake_call(method: str, params: dict[str, Any], **kwargs: Any) -> Any:
+        nonlocal set_calls
+        if method == "session/set_config_option" and params.get("configId") == "model":
+            set_calls += 1
+            raise AcpModelError(
+                method,
+                {
+                    "code": -32602,
+                    "message": "Invalid params",
+                    "data": "Invalid value 'bad-model' for config option 'model'",
+                },
+            )
+        return {}
+
+    async def fake_prompt(session_id: str, text: str, **kwargs: Any) -> AcpPromptResult:
+        return AcpPromptResult(reply="ok", session_id=session_id)
+
+    monkeypatch.setattr(client, "_call", fake_call)
+    monkeypatch.setattr(client, "_prompt", fake_prompt)
+
+    client._loop.run_until_complete(client._send_message("s-rej", "turn 1", model="bad-model"))
+    assert set_calls == 1
+    # Re-stamp fresh usage truth; turn 2 must NOT invalidate it.
+    client._state._context_usage["s-rej"] = AcpContextUsage(
+        session_id="s-rej",
+        size=1000,
+        used=300,
+        observed_at_wall=2.0,
+        observed_at_monotonic=2.0,
+        transport_generation=1,
+    )
+    client._loop.run_until_complete(client._send_message("s-rej", "turn 2", model="bad-model"))
+    assert set_calls == 1
+    assert client._state._context_usage["s-rej"].is_fresh
+
+
+def test_call_with_resume_retry_caps_jitter_to_remaining_budget(
+    client: AcpClient, monkeypatch
+) -> None:
+    client.acp_resume_max_retries = 1
+    slept: list[float] = []
+
+    async def fake_call(method: str, params: dict[str, Any], **kwargs: Any) -> Any:
+        raise AcpError(method, {"code": -32000, "message": "transient"})
+
+    async def fake_sleep(delay: float) -> None:
+        slept.append(delay)
+
+    monkeypatch.setattr(client, "_call", fake_call)
+    monkeypatch.setattr(client, "_resume_jitter", lambda _attempt: 10.0)
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    with pytest.raises(AcpError):
+        client._loop.run_until_complete(
+            client._call_with_resume_retry("session/resume", {}, 5.0, budget=lambda: 0.25)
+        )
+    assert slept == [0.25]
+
+
+def test_empty_model_options_not_permanently_cached(client: AcpClient, monkeypatch) -> None:
+    responses = iter(
+        [
+            {"sessionId": "s-1", "configOptions": []},
+            {
+                "sessionId": "s-2",
+                "configOptions": [{"id": "model", "options": [{"value": "swe-2-high"}]}],
+            },
+        ]
+    )
+
+    async def fake_call(method: str, params: dict[str, Any], **kwargs: Any) -> Any:
+        if method == "session/new":
+            return next(responses)
+        return {}
+
+    async def fake_prompt(*args: Any, **kwargs: Any) -> AcpPromptResult:
+        return AcpPromptResult(reply="ok")
+
+    monkeypatch.setattr(client, "_call", fake_call)
+    monkeypatch.setattr(client, "_prompt", fake_prompt)
+
+    client._loop.run_until_complete(client._create_session("first"))
+    assert client._state._model_options is None
+    client._loop.run_until_complete(client._create_session("second"))
+    assert client._state._model_options == ["swe-2-high"]

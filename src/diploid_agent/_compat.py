@@ -151,6 +151,8 @@ def pid_alive(pid: int) -> bool:
     if not IS_WINDOWS:
         try:
             os.kill(pid, 0)
+        except PermissionError:
+            return True
         except (OSError, ProcessLookupError):
             return False
         return True
@@ -182,14 +184,33 @@ def kill_process_tree(pid: int, sig: int | None = None) -> None:
     terminate() first and use this as the hammer.
     """
     if IS_WINDOWS:
-        subprocess.run(
-            ["taskkill", "/PID", str(pid), "/T", "/F"],
-            capture_output=True,
-            check=False,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
+        killed = False
+        try:
+            proc = subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                check=False,
+                timeout=2.0,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            killed = proc.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            killed = False
+        if not killed:
+            import ctypes
+
+            PROCESS_TERMINATE = 0x0001
+            handle = ctypes.windll.kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
+            if handle:
+                try:
+                    ctypes.windll.kernel32.TerminateProcess(handle, 1)
+                finally:
+                    ctypes.windll.kernel32.CloseHandle(handle)
         return
-    os.killpg(pid, sig if sig is not None else signal.SIGKILL)
+    try:
+        os.killpg(pid, sig if sig is not None else signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 
 def subprocess_hidden_kwargs() -> dict:

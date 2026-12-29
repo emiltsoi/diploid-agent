@@ -108,7 +108,7 @@ def test_mcp_manager_renders_placeholders(tmp_path: Path) -> None:
     assert enabled[0]["args"][3] == "chat/1"
     assert Path(enabled[0]["args"][5]).is_absolute()
     assert f"CHAT_DIR={tmp_path / 'chat_1'}" in enabled[0]["env"]
-    assert "HARNESS_URL=http://127.0.0.1:4003" in enabled[0]["env"]
+    assert "HARNESS_URL=http://localhost:4003" in enabled[0]["env"]
 
 
 def test_mcp_manager_renders_harness_url(tmp_path: Path) -> None:
@@ -143,7 +143,31 @@ def test_mcp_manager_renders_harness_url(tmp_path: Path) -> None:
     manager = McpManager(config)
     enabled = manager.enabled_servers(chat_id="chat-1")
     assert len(enabled) == 1
-    assert enabled[0]["args"][5] == "http://127.0.0.1:4003"
+    assert enabled[0]["args"][5] == "http://localhost:4003"
+
+
+def test_mcp_manager_normalizes_harness_url_hosts(tmp_path: Path) -> None:
+    cases = [
+        ("0.0.0.0", "http://localhost:4003"),
+        ("::", "http://localhost:4003"),
+        ("[::]", "http://localhost:4003"),
+        ("127.0.0.1", "http://localhost:4003"),
+        ("::1", "http://localhost:4003"),
+        ("[::1]", "http://localhost:4003"),
+        ("", "http://localhost:4003"),
+        ("harness.internal", "http://harness.internal:4003"),
+    ]
+    for listen_host, expected in cases:
+        config = Config(
+            persona={"name": "test-pilot", "profile_root": "/tmp"},
+            harness={
+                "listen_host": listen_host,
+                "listen_port": 4003,
+                "sessions_root": str(tmp_path),
+                "mcp": McpConfig(servers=[], default_enabled=[]),
+            },
+        )
+        assert McpManager(config)._harness_url == expected
 
 
 def test_mcp_manager_renders_http_server_shape(tmp_path: Path) -> None:
@@ -193,3 +217,55 @@ def test_mcp_server_config_rejects_mixed_transport_shapes() -> None:
 
     with pytest.raises(ValueError, match="cannot define command/args/env"):
         McpServerConfig(name="mixed", type="http", url="https://x.test", command="cmd")
+
+
+def test_stdio_mcp_server_jsonrpc_error_and_notification_handling(monkeypatch) -> None:
+    import io
+    import json
+
+    from diploid_agent.mcp_stdio import StdioMcpServer, _write
+
+    class BoomServer(StdioMcpServer):
+        def _call_tool(self, name: str, arguments: dict, req_id):
+            raise RuntimeError("boom")
+
+    server = BoomServer("fixture")
+    assert server._handle({"jsonrpc": "2.0", "method": "notifications/unknown"}) is None
+    assert server._handle({"jsonrpc": "2.0", "id": 1, "method": "no/such"})["error"]["code"] == (
+        -32601
+    )
+    assert server._handle("not-an-object")["error"]["code"] == -32600
+    assert (
+        server._handle({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": []})["error"]["code"]
+        == -32602
+    )
+    assert (
+        server._handle(
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "boom"}}
+        )["error"]["code"]
+        == -32603
+    )
+
+    out = io.StringIO()
+    monkeypatch.setattr("sys.stdin", io.StringIO("{bad json\n[]\n"))
+    monkeypatch.setattr("sys.stdout", out)
+    server.run()
+    lines = [json.loads(line) for line in out.getvalue().splitlines()]
+    assert lines[0]["error"]["code"] == -32700
+    assert lines[1]["error"]["code"] == -32600
+
+    sanitized_out = io.StringIO()
+    monkeypatch.setattr("sys.stdout", sanitized_out)
+    _write({"text": "a\ud800b"})
+    assert json.loads(sanitized_out.getvalue()) == {"text": "a\ufffdb"}
+
+    class BrokenStdout:
+        def write(self, data: str) -> int:
+            raise BrokenPipeError()
+
+        def flush(self) -> None:
+            raise BrokenPipeError()
+
+    monkeypatch.setattr("sys.stdin", io.StringIO('{"jsonrpc":"2.0","id":1,"method":"ping"}\n'))
+    monkeypatch.setattr("sys.stdout", BrokenStdout())
+    server.run()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -16,6 +17,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from diploid_agent._compat import IS_WINDOWS, getuid, short_temp_dir
 from diploid_agent.acp_client.errors import AcpTransportError
@@ -27,8 +29,12 @@ logger = logging.getLogger(__name__)
 # the sharer's env) still pass the token check. A foreign process can never
 # reach this table — the token stays out of the wire protocol.
 _LIVE_LISTENERS: dict[str, ControlListener] = {}
+_LIVE_LISTENERS_LOCK = threading.Lock()
 
 _CONTROL_DIR_MODE = 0o700
+_CONTROL_SOCKET_MODE = 0o600
+_MAX_REQUEST_BYTES = 64 * 1024  # 64 KiB
+_CONN_TIMEOUT_SECONDS = 5.0
 _PROBE_TIMEOUT_SECONDS = 0.5
 # Connect errors that prove nobody is listening on the path. Anything else —
 # including a connect timeout or BlockingIOError on a full accept backlog,
@@ -182,7 +188,7 @@ class ControlListener:
     def _bind(self) -> socket.socket | None:
         """Create and bind the control socket used by the fake systemctl wrapper."""
         try:
-            self._control_socket_dir.mkdir(parents=True, exist_ok=True)
+            self._control_socket_dir.mkdir(parents=True, exist_ok=True, mode=_CONTROL_DIR_MODE)
             self._ensure_control_dir_permissions()
             if self._control_socket_path.exists():
                 state = self._probe_socket()
@@ -212,6 +218,8 @@ class ControlListener:
                 self._control_socket_path.unlink(missing_ok=True)
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sock.bind(str(self._control_socket_path))
+            if not IS_WINDOWS:
+                os.chmod(self._control_socket_path, _CONTROL_SOCKET_MODE)
             sock.listen(1)
             sock.settimeout(1.0)
             st = self._control_socket_path.lstat()
@@ -221,7 +229,8 @@ class ControlListener:
                 # since env() is re-read for every new child anyway.
                 self._token = secrets.token_hex(16)
                 self._token_adopted = False
-            _LIVE_LISTENERS[str(self._control_socket_path)] = self
+            with _LIVE_LISTENERS_LOCK:
+                _LIVE_LISTENERS[str(self._control_socket_path)] = self
             return sock
         except ControlSocketInUseError:
             raise
@@ -231,14 +240,16 @@ class ControlListener:
 
     def _adopt_owner_token(self) -> None:
         """Copy the in-process socket owner's control token (share case)."""
-        owner = _LIVE_LISTENERS.get(str(self._control_socket_path))
+        with _LIVE_LISTENERS_LOCK:
+            owner = _LIVE_LISTENERS.get(str(self._control_socket_path))
         if owner is not None and owner is not self:
             self._token = owner._token
             self._token_adopted = True
 
     def _deregister(self) -> None:
-        if _LIVE_LISTENERS.get(str(self._control_socket_path)) is self:
-            _LIVE_LISTENERS.pop(str(self._control_socket_path), None)
+        with _LIVE_LISTENERS_LOCK:
+            if _LIVE_LISTENERS.get(str(self._control_socket_path)) is self:
+                _LIVE_LISTENERS.pop(str(self._control_socket_path), None)
 
     def _ensure_control_dir_permissions(self) -> None:
         """Enforce that the control socket directory is private to this user.
@@ -254,6 +265,9 @@ class ControlListener:
         except OSError as exc:
             raise ControlSocketInUseError(self._control_socket_path) from exc
 
+        if not stat.S_ISDIR(st.st_mode):
+            raise ControlSocketInUseError(self._control_socket_path)
+
         uid = getuid()
         if uid >= 0 and st.st_uid != uid:
             raise ControlSocketInUseError(self._control_socket_path)
@@ -268,7 +282,7 @@ class ControlListener:
                 st = path.lstat()
             except OSError as exc:
                 raise ControlSocketInUseError(self._control_socket_path) from exc
-            if stat.S_IMODE(st.st_mode) != _CONTROL_DIR_MODE:
+            if not stat.S_ISDIR(st.st_mode) or stat.S_IMODE(st.st_mode) != _CONTROL_DIR_MODE:
                 raise ControlSocketInUseError(self._control_socket_path)
 
     def _probe_socket(self) -> str:
@@ -336,23 +350,67 @@ class ControlListener:
                     continue
                 with conn:
                     try:
-                        data = b""
+                        conn.settimeout(_CONN_TIMEOUT_SECONDS)
+                        data = bytearray()
+                        too_large = False
+                        parsed_msg: Any = None
                         while True:
                             chunk = conn.recv(4096)
                             if not chunk:
                                 break
-                            data += chunk
-                            if len(chunk) < 4096:
+                            data.extend(chunk)
+                            if len(data) > _MAX_REQUEST_BYTES:
+                                too_large = True
                                 break
+                            if b"\n" in chunk:
+                                break
+                            # Allow single-write JSON clients that neither send
+                            # a trailing newline nor half-close the socket,
+                            # while continuing to read fragmented JSON frames.
+                            try:
+                                parsed_msg = json.loads(data.decode("utf-8"))
+                                break
+                            except (json.JSONDecodeError, UnicodeDecodeError):
+                                parsed_msg = None
+                        if too_large:
+                            conn.sendall(
+                                json.dumps(
+                                    {
+                                        "status": "rejected: request too large",
+                                        "pid": os.getpid(),
+                                        "service": self._service_name,
+                                    }
+                                ).encode("utf-8")
+                            )
+                            continue
                         if not data:
                             continue
-                        msg = json.loads(data.decode("utf-8"))
+                        msg = (
+                            parsed_msg
+                            if parsed_msg is not None
+                            else json.loads(data.decode("utf-8"))
+                        )
+                        if not isinstance(msg, dict):
+                            conn.sendall(
+                                json.dumps(
+                                    {
+                                        "status": "rejected: invalid request",
+                                        "pid": os.getpid(),
+                                        "service": self._service_name,
+                                    }
+                                ).encode("utf-8")
+                            )
+                            continue
                         action = msg.get("action")
                         service = msg.get("service") or self._service_name or "unknown.service"
                         reason = msg.get("reason", "")
-                        status = "ok"
-                        if action == "restart_service":
-                            if msg.get("token") != self._token:
+                        if action == "control_ping":
+                            status = "ok"
+                        elif action == "restart_service":
+                            provided_token = msg.get("token")
+                            if not isinstance(provided_token, str) or not hmac.compare_digest(
+                                provided_token, self._token
+                            ):
                                 logger.warning(
                                     "Control request for %s rejected: bad/missing token",
                                     service,
@@ -372,6 +430,13 @@ class ControlListener:
                                     )
                                     or "ok"
                                 )
+                        else:
+                            logger.warning(
+                                "Control request for %s rejected: unknown action %r",
+                                service,
+                                action,
+                            )
+                            status = "rejected: unknown action"
                         conn.sendall(
                             json.dumps(
                                 {

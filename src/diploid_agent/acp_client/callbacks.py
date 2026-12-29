@@ -46,8 +46,13 @@ class AcpCallbackPump:
 
     def start(self) -> None:
         """Spawn the callback worker thread for this transport generation."""
+        cb_queue: queue.Queue[tuple[Callable[[Any], None], Any] | None] = queue.Queue(maxsize=2048)
+        self._cb_queue = cb_queue
         self._cb_thread = threading.Thread(
-            target=self._cb_worker, name="acp-prompt-cb", daemon=True
+            target=self._cb_worker,
+            args=(cb_queue,),
+            name="acp-prompt-cb",
+            daemon=True,
         )
         self._cb_thread.start()
 
@@ -60,29 +65,27 @@ class AcpCallbackPump:
         the join timeout below bounds the wait even if the worker is wedged.
         """
         cb_thread = self._cb_thread
+        cb_queue = self._cb_queue
         self._cb_thread = None
         if cb_thread is not None:
             try:
-                self._cb_queue.put_nowait(None)
+                cb_queue.put_nowait(None)
             except queue.Full:
                 try:
-                    self._cb_queue.get_nowait()
+                    cb_queue.get_nowait()
                 except queue.Empty:
                     pass
                 try:
-                    self._cb_queue.put_nowait(None)
+                    cb_queue.put_nowait(None)
                 except queue.Full:
                     pass
             if cb_thread.is_alive():
                 await asyncio.to_thread(cb_thread.join, 2.0)
-            # If the worker was wedged or already dead, the sentinel is still
-            # queued and would kill the next generation's worker on its first
-            # get().  Drain the queue so the next start() begins clean; while
-            # _cb_thread is None, _dispatch_cb runs inline so nothing new can
-            # be enqueued concurrently.
+            # Drain this generation's queue so no stale callbacks or sentinel
+            # linger if the worker was wedged or already dead.
             while True:
                 try:
-                    self._cb_queue.get_nowait()
+                    cb_queue.get_nowait()
                 except queue.Empty:
                     break
 
@@ -126,10 +129,12 @@ class AcpCallbackPump:
 
     def _route_update(self, msg: dict[str, Any]) -> None:
         """Route a `session/update` notification to its in-flight prompt."""
-        params = msg.get("params", {})
+        params = msg.get("params") or {}
+        if not isinstance(params, dict):
+            return
         session_id = params.get("sessionId")
-        update = params.get("update", {})
-        if not session_id:
+        update = params.get("update") or {}
+        if not session_id or not isinstance(update, dict):
             return
 
         # Capture server-reported context truth centrally before choosing the
@@ -215,7 +220,10 @@ class AcpCallbackPump:
                     self._cb_dropped,
                 )
 
-    def _cb_worker(self) -> None:
+    def _cb_worker(
+        self,
+        cb_queue: queue.Queue[tuple[Callable[[Any], None], Any] | None] | None = None,
+    ) -> None:
         """Run prompt callbacks sequentially on a dedicated thread.
 
         ``on_chunk``/``on_update`` call into harness code that acquires
@@ -223,8 +231,9 @@ class AcpCallbackPump:
         that on the ACP loop would starve the stdout reader: the pipe fills,
         the child blocks on write, and the turn hangs with no error.
         """
+        q = cb_queue if cb_queue is not None else self._cb_queue
         while True:
-            item = self._cb_queue.get()
+            item = q.get()
             if item is None:
                 return
             cb, arg = item

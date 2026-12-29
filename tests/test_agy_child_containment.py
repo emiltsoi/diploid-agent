@@ -911,3 +911,80 @@ def test_server_write_and_network_grants_do_not_leak_across_servers(tmp_path: Pa
         stopping = True
         listener.close()
         thread.join(timeout=1)
+
+
+def test_read_roots_do_not_grant_file_map_executable(tmp_path: Path) -> None:
+    data_root = tmp_path / "data-only"
+    data_root.mkdir()
+    _, rendered = _render(
+        tmp_path,
+        config=AgyMcpChildContainmentConfig(python_runtime=True, read_roots=[data_root]),
+    )
+    profile = Path(rendered.spec_entry["profile_path"]).read_text()
+    data_line = f'  (subpath "{data_root.resolve()}")'
+    lines = profile.splitlines()
+    idx = lines.index(data_line)
+    # Walk back to the enclosing (allow ...) rule header.
+    header = next(line for line in reversed(lines[:idx]) if line.startswith("(allow "))
+    assert "file-map-executable" not in header
+    assert "file-read*" in header
+
+
+def test_runtime_root_ancestors_inside_operator_home_get_metadata_only(tmp_path: Path) -> None:
+    builder = _builder(tmp_path)
+    runtime_parent = Path(sys.prefix).resolve().parent
+    builder.operator_home = runtime_parent
+    rendered = builder.render(
+        server_name="fixture",
+        command=sys.executable,
+        args=[],
+        env={},
+        config=AgyMcpChildContainmentConfig(python_runtime=True),
+    )
+    profile = Path(rendered.spec_entry["profile_path"]).read_text()
+    assert "(allow file-read-metadata" in profile
+    assert f'  (literal "{runtime_parent}")' in profile
+
+
+def test_symlink_file_arg_is_rejected_before_render(tmp_path: Path) -> None:
+    target = tmp_path / "target.py"
+    target.write_text("print('hi')\n")
+    link = tmp_path / "link.py"
+    link.symlink_to(target)
+    with pytest.raises(ValueError, match="must not be a symlink"):
+        _render(tmp_path, args=[str(link)])
+
+
+def test_ensure_dir_and_wrap_reject_wrong_uid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, rendered = _render(tmp_path)
+    profile = Path(rendered.spec_entry["profile_path"])
+    real_lstat = os.lstat
+
+    def fake_lstat(path: Any) -> os.stat_result:
+        st = real_lstat(path)
+        if Path(path) == profile:
+            values = list(st)
+            values[4] = os.getuid() + 1
+            return os.stat_result(values)
+        return st
+
+    monkeypatch.setattr(child_containment.os, "lstat", fake_lstat)
+    with pytest.raises(RuntimeError, match="owned by current user"):
+        wrap_contained_argv(sys.executable, [], rendered.spec_entry)
+
+    target_dir = tmp_path / "owned-check"
+    target_dir.mkdir(mode=0o700)
+
+    def fake_dir_lstat(path: Any) -> os.stat_result:
+        st = real_lstat(path)
+        if Path(path) == target_dir:
+            values = list(st)
+            values[4] = os.getuid() + 1
+            return os.stat_result(values)
+        return st
+
+    monkeypatch.setattr(child_containment.os, "lstat", fake_dir_lstat)
+    with pytest.raises(ValueError, match="owned by current user"):
+        AgyMcpChildContainmentBuilder._ensure_dir(target_dir)

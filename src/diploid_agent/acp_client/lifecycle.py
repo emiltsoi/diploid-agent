@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import tempfile
 import threading
 import time
 from collections import deque
@@ -13,9 +15,49 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from diploid_agent._compat import atomic_replace
 from diploid_agent.acp_client.errors import AcpTransportError
 
 logger = logging.getLogger(__name__)
+
+_TRIM_SLACK = 500
+_MIN_SCOPED_TAIL_SCAN = 200
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Atomically write ``content`` to ``path`` via a sibling temp file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        atomic_replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _parse_json_lines(lines: list[str]) -> list[dict[str, Any]]:
+    """Parse JSONL lines, skipping malformed or non-object entries."""
+    events: list[dict[str, Any]] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            logger.warning("Skipping malformed line in ACP lifecycle log")
+            continue
+        if isinstance(parsed, dict):
+            events.append(parsed)
+    return events
 
 
 @dataclass
@@ -50,10 +92,22 @@ class AcpLifecycleLog:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._max_lines = max(1, max_lines)
+        self._line_count: int | None = None
         # Optional provider called on every write to stamp process/transport
         # identity (pid, transport_gen) so events can be attributed to a
         # specific process and transport generation across restarts.
         self.context = context
+
+    def _count_lines(self) -> int:
+        """Count non-empty lines currently on disk."""
+        if not self.path.exists():
+            return 0
+        count = 0
+        with self.path.open("r", encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    count += 1
+        return count
 
     def _read_tail(self, n: int) -> list[str]:
         """Return the last ``n`` non-empty lines without loading the whole file."""
@@ -67,15 +121,17 @@ class AcpLifecycleLog:
     def _trim_if_needed(self) -> None:
         """Keep the log at or below ``_max_lines`` by trimming from the head."""
         if not self.path.exists():
+            self._line_count = 0
             return
         with self._lock:
             # Reading max_lines + 1 lets us detect whether any trimming is needed.
             lines = self._read_tail(self._max_lines + 1)
             if len(lines) <= self._max_lines:
+                self._line_count = len(lines)
                 return
             trimmed = lines[-self._max_lines :]
-            with self.path.open("w", encoding="utf-8") as f:
-                f.writelines(trimmed)
+            _atomic_write_text(self.path, "".join(trimmed))
+            self._line_count = self._max_lines
 
     def write(
         self,
@@ -112,9 +168,15 @@ class AcpLifecycleLog:
             transport_gen=transport_gen,
         )
         line = json.dumps(asdict(entry), default=str, sort_keys=True) + "\n"
-        with self._lock, self.path.open("a", encoding="utf-8") as f:
-            f.write(line)
-        self._trim_if_needed()
+        with self._lock:
+            with self.path.open("a", encoding="utf-8") as f:
+                f.write(line)
+            if self._line_count is None:
+                self._line_count = self._count_lines()
+            else:
+                self._line_count += 1
+            if self._line_count >= self._max_lines + _TRIM_SLACK:
+                self._trim_if_needed()
 
     def recent_events(self, limit: int = 200) -> list[dict[str, Any]]:
         """Return the most recent log entries without loading the whole file."""
@@ -122,7 +184,7 @@ class AcpLifecycleLog:
             return []
         with self._lock:
             lines = self._read_tail(limit)
-        return [json.loads(line) for line in lines if line.strip()]
+        return _parse_json_lines(lines)
 
     def recent_events_for(
         self,
@@ -140,9 +202,10 @@ class AcpLifecycleLog:
         types = frozenset(event_types) if event_types is not None else None
         # Read a larger tail so the filtered result is likely to contain enough
         # entries; if not, callers get fewer results.
+        scan_limit = max(limit * 10, _MIN_SCOPED_TAIL_SCAN)
         with self._lock:
-            lines = self._read_tail(limit * 10)
-        events = [json.loads(line) for line in lines if line.strip()]
+            lines = self._read_tail(scan_limit)
+        events = _parse_json_lines(lines)
         events.reverse()
         results: list[dict[str, Any]] = []
         for event in events:
@@ -226,10 +289,8 @@ class AcpRestartHistory:
         if self.path is None:
             return
         with self._lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("w", encoding="utf-8") as f:
-                for entry in self._history:
-                    f.write(json.dumps(entry, default=str) + "\n")
+            content = "".join(json.dumps(entry, default=str) + "\n" for entry in self._history)
+            _atomic_write_text(self.path, content)
 
     def record(self, reason: str = "transport_error") -> None:
         """Record that a restart attempt is happening, pruning old entries."""

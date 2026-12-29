@@ -307,3 +307,78 @@ def test_write_mcp_configs_respects_explicit_stdio_encoding(tmp_path: Path) -> N
     )
     config = json.loads((tmp_path / "AppData/Roaming/devin/mcp_config.json").read_text())
     assert config["mcpServers"]["s"]["env"]["PYTHONIOENCODING"] == "latin-1"
+
+
+def test_systemctl_wrapper_pins_sys_executable() -> None:
+    import sys
+
+    from diploid_agent.acp_client.sandbox import _systemctl_wrapper
+
+    script = _systemctl_wrapper()
+    assert script.startswith(f"#!{sys.executable}\n")
+    assert "#!/usr/bin/env python3" not in script
+
+
+def test_darwin_installs_launchctl_wrapper(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import sys
+
+    import diploid_agent.acp_client.sandbox as sandbox_mod
+
+    monkeypatch.setattr(sandbox_mod, "IS_DARWIN", True)
+    sandbox = AcpSandbox()
+    sandbox.devin_home = tmp_path
+    sandbox._write_sandbox_binaries()
+
+    launchctl = tmp_path / ".local" / "bin" / "launchctl"
+    assert launchctl.exists()
+    content = launchctl.read_text()
+    assert content.startswith(f"#!{sys.executable}\n")
+    assert "bootout" in content
+    assert "kickstart" in content
+
+
+@pytest.mark.parametrize("permission_mode", [None, "normal", "auto", "accept-edits"])
+def test_prepare_does_not_write_wildcard_permissions_for_safe_modes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, permission_mode: str | None
+) -> None:
+    base = tmp_path / "acp-homes"
+    fake_home = tmp_path / "fake-home"
+    fake_home.mkdir()
+    monkeypatch.setenv("DIPLOID_ACP_HOME_ROOT", str(base))
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+    monkeypatch.setenv("APPDATA", str(fake_home / "AppData" / "Roaming"))
+    monkeypatch.setenv("LOCALAPPDATA", str(fake_home / "AppData" / "Local"))
+
+    sandbox = AcpSandbox(permission_mode=permission_mode)
+    sandbox.prepare(mcp_servers=[])
+    try:
+        assert sandbox.devin_home is not None
+        cfg_path = sandbox.devin_home / ".config" / "devin" / "config.json"
+        cfg = json.loads(cfg_path.read_text())
+        assert cfg == {"version": 1}
+        assert "permissions" not in cfg
+    finally:
+        sandbox.cleanup()
+
+
+@pytest.mark.parametrize("permission_mode", ["dangerous", "bypass"])
+def test_prepare_writes_wildcard_permissions_for_dangerous_modes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, permission_mode: str
+) -> None:
+    base = tmp_path / "acp-homes"
+    fake_home = tmp_path / "fake-home"
+    fake_home.mkdir()
+    monkeypatch.setenv("DIPLOID_ACP_HOME_ROOT", str(base))
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+    monkeypatch.setenv("APPDATA", str(fake_home / "AppData" / "Roaming"))
+    monkeypatch.setenv("LOCALAPPDATA", str(fake_home / "AppData" / "Local"))
+
+    sandbox = AcpSandbox(permission_mode=permission_mode)
+    sandbox.prepare(mcp_servers=[])
+    try:
+        assert sandbox.devin_home is not None
+        cfg_path = sandbox.devin_home / ".config" / "devin" / "config.json"
+        cfg = json.loads(cfg_path.read_text())
+        assert cfg == {"version": 1, "permissions": {"allow": ["*"]}}
+    finally:
+        sandbox.cleanup()

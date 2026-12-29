@@ -150,7 +150,10 @@ class AcpClient:
             restart_history_path,
             self._restart_backoff_window,
         )
-        self._sandbox = AcpSandbox(service_name=service_name)
+        self._sandbox = AcpSandbox(
+            service_name=service_name,
+            permission_mode=permission_mode,
+        )
         self._control = ControlListener(
             service_name=service_name or "unknown.service",
             on_service_restart=on_service_restart,
@@ -241,8 +244,18 @@ class AcpClient:
         on_update: Callable[[dict[str, Any]], None] | None = None,
     ) -> AcpPromptResult:
         """Create a new ACP session, send the first prompt, return the result."""
+        self._transport._last_normalized_mcp_servers = None
         self._ensure_started(mcp_servers)
-        normalized_mcp_servers = self.substrate.mcp_delivery.normalize(self._sandbox, mcp_servers)
+        normalized_mcp = self._transport._last_normalized_mcp_servers
+        self._transport._last_normalized_mcp_servers = None
+        if normalized_mcp is not None:
+            normalized_mcp_servers = normalized_mcp
+        elif mcp_servers is None:
+            normalized_mcp_servers = list(self._state._mcp_servers)
+        else:
+            normalized_mcp_servers = self.substrate.mcp_delivery.normalize(
+                self._sandbox, mcp_servers
+            )
         if cwd is not None:
             cwd = Path(cwd)
         effective_timeout = timeout if timeout is not None else self.timeout
@@ -475,14 +488,17 @@ class AcpClient:
         resume is an opportunistic optimization and should give up quickly so
         the caller can fall back to prompt rehydration.
         """
+        self._transport._last_normalized_mcp_servers = None
         self._ensure_started(mcp_servers)
+        normalized_mcp = self._transport._last_normalized_mcp_servers
+        self._transport._last_normalized_mcp_servers = None
         effective_timeout = timeout if timeout is not None else self.timeout
         return self._run(
             self._resume_session(
                 session_id,
                 cwd=cwd,
                 model=model,
-                mcp_servers=mcp_servers,
+                mcp_servers=None if normalized_mcp is not None else mcp_servers,
                 timeout=effective_timeout,
             ),
             timeout=effective_timeout + 30.0 if effective_timeout is not None else None,
@@ -541,6 +557,7 @@ class AcpClient:
 
     def close(self) -> None:
         """Terminate the ACP subprocess and stop the background loop."""
+        atexit.unregister(self.close)
         with self._lifecycle_lock:
             with self._lock:
                 if not self._initialized and self._loop is None and self._proc is None:
@@ -725,8 +742,18 @@ class AcpClient:
                 reason=reason,
                 detail={"reason": reason} if reason else None,
             )
-        self._check_restart_backoff(reason)
-        self._record_restart_attempt(reason)
+        bucket = self._categorize_restart_reason(reason)
+        current_gen = self._transport.generation
+        already_recorded = (
+            bucket == "transport_error"
+            and getattr(self._state, "_watchdog_recorded_gen", None) == current_gen
+            and not self._transport.healthy()
+        )
+        if already_recorded:
+            self._state._watchdog_recorded_gen = None
+        else:
+            self._check_restart_backoff(reason)
+            self._record_restart_attempt(reason)
         if self.metrics is not None:
             self.metrics.inc("acp_restarts_total")
         # Serialize with concurrent _ensure_started/close callers so a racing

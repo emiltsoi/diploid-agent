@@ -222,7 +222,14 @@ class AgyMcpChildContainmentBuilder:
             raise ValueError(f"agy MCP child containment path is not a real directory: {path}")
         if not existed:
             path.mkdir(parents=True, mode=0o700)
-        mode = stat.S_IMODE(path.stat().st_mode)
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"agy MCP child containment path is not a real directory: {path}")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise ValueError(
+                f"agy MCP child containment directory {path} must be owned by current user"
+            )
+        mode = stat.S_IMODE(st.st_mode)
         if mode != 0o700:
             if existed:
                 raise ValueError(f"agy MCP child containment directory {path} must have mode 0700")
@@ -340,7 +347,13 @@ class AgyMcpChildContainmentBuilder:
             runtime_roots.add(Path(diploid_agent.__file__).resolve().parent.parent)
         for arg in args:
             candidate = Path(arg).expanduser()
-            if candidate.is_absolute() and candidate.exists() and candidate.is_file():
+            if not candidate.is_absolute():
+                continue
+            if candidate.is_symlink():
+                if not candidate.is_dir():
+                    raise ValueError("contained agy MCP child file argument must not be a symlink")
+                continue
+            if candidate.exists() and candidate.is_file():
                 runtime_literals.add(candidate.resolve())
 
         read_roots = [
@@ -362,10 +375,21 @@ class AgyMcpChildContainmentBuilder:
             self._ensure_dir(path)
         profile_path = runtime / "profile.sb"
 
+        runtime_ancestors: set[Path] = set()
+        for rt_path in runtime_roots:
+            if _is_within(rt_path, self.operator_home) and rt_path != self.operator_home:
+                current = rt_path.parent
+                while _is_within(current, self.operator_home):
+                    runtime_ancestors.add(current)
+                    if current == self.operator_home:
+                        break
+                    current = current.parent
+
         executable_literals = {launch_path.resolve(), launch_realpath}
         executable_literals.update(path for pair in additional_executables for path in pair)
         runtime_rules = sorted({str(path) for path in runtime_roots})
         read_rules = sorted({str(path) for path in read_roots})
+        ancestor_rules = sorted({str(path) for path in runtime_ancestors})
         write_rules = sorted({str(path) for path in [home, tmp, *write_roots]})
         literal_rules = sorted({str(path) for path in runtime_literals})
         executable_rules = sorted({str(path) for path in executable_literals})
@@ -378,11 +402,17 @@ class AgyMcpChildContainmentBuilder:
             "(deny file-read*",
             f"  (subpath {_seatbelt_string(str(self.operator_home))}))",
         ]
-        if runtime_rules or read_rules:
+        if ancestor_rules:
+            lines.append("(allow file-read-metadata")
+            lines.extend(f"  (literal {_seatbelt_string(path)})" for path in ancestor_rules)
+            lines.append(")")
+        if runtime_rules:
             lines.append("(allow file-read* file-test-existence file-map-executable")
-            lines.extend(
-                f"  (subpath {_seatbelt_string(path)})" for path in [*runtime_rules, *read_rules]
-            )
+            lines.extend(f"  (subpath {_seatbelt_string(path)})" for path in runtime_rules)
+            lines.append(")")
+        if read_rules:
+            lines.append("(allow file-read* file-test-existence")
+            lines.extend(f"  (subpath {_seatbelt_string(path)})" for path in read_rules)
             lines.append(")")
         if literal_rules:
             lines.append("(allow file-read* file-test-existence")
@@ -451,9 +481,15 @@ def wrap_contained_argv(command: str, args: list[str], containment: dict[str, An
     if not profile:
         raise RuntimeError("seatbelt-contained stdio MCP child is missing profile_path")
     path = Path(profile)
-    if path.is_symlink() or not path.is_file():
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise RuntimeError("seatbelt containment profile is missing or invalid") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise RuntimeError("seatbelt containment profile is missing or invalid")
-    mode = stat.S_IMODE(path.stat().st_mode)
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        raise RuntimeError("seatbelt containment profile must be owned by current user")
+    mode = stat.S_IMODE(st.st_mode)
     if mode != 0o600:
         raise RuntimeError("seatbelt containment profile must have mode 0600")
     expected_digest = str(containment.get("profile_sha256") or "")

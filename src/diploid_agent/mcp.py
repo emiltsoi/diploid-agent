@@ -77,7 +77,10 @@ class McpManager:
 
     @property
     def _harness_url(self) -> str:
-        return f"http://{self.config.harness.listen_host}:{self.config.harness.listen_port}"
+        raw_host = (self.config.harness.listen_host or "").strip()
+        bare_host = raw_host.strip("[]")
+        host = "localhost" if bare_host in {"", "0.0.0.0", "::", "127.0.0.1", "::1"} else raw_host
+        return f"http://{host}:{self.config.harness.listen_port}"
 
     def _render_server(
         self,
