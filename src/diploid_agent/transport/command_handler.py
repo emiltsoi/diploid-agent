@@ -26,8 +26,11 @@ def _coerce_chat_result(raw: Any) -> ChatResult:
     if isinstance(raw, ChatResult):
         return raw
     if isinstance(raw, dict):
+        reply = raw.get("reply", "")
+        if not reply and raw.get("error"):
+            reply = str(raw["error"])
         return ChatResult(
-            reply=raw.get("reply", ""),
+            reply=reply,
             notice=raw.get("notice"),
             dispatch_id=raw.get("dispatch_id"),
             session_id=raw.get("session_id"),
@@ -99,6 +102,8 @@ class CommandHandler:
 
         client = self._http_client()
         if self.harness_url is None or client is None:
+            if not catch:
+                raise RuntimeError("No runtime or harness URL configured.")
             return {"error": "No runtime or harness URL configured."}
 
         headers = {}
@@ -107,14 +112,24 @@ class CommandHandler:
 
         try:
             path = http_path.format(chat_id=str(chat_id)) if "{chat_id}" in http_path else http_path
-            if http_method == "GET":
+            method_upper = http_method.upper()
+            if method_upper == "GET":
                 params = {k: v for k, v in kwargs.items() if v is not None}
                 resp = client.get(f"{self.harness_url}{path}", headers=headers, params=params)
-            else:
-                if http_body is not None:
-                    body = dict(http_body)
-                else:
-                    body = dict(kwargs)
+            elif method_upper == "DELETE":
+                params = {k: v for k, v in kwargs.items() if v is not None}
+                resp = client.delete(f"{self.harness_url}{path}", headers=headers, params=params)
+            elif method_upper == "PATCH":
+                body = dict(http_body) if http_body is not None else dict(kwargs)
+                if requires_chat_id and chat_id is not None:
+                    body["chat_id"] = str(chat_id)
+                resp = client.patch(
+                    f"{self.harness_url}{path}",
+                    json=body,
+                    headers=headers,
+                )
+            elif method_upper == "POST":
+                body = dict(http_body) if http_body is not None else dict(kwargs)
                 if requires_chat_id and chat_id is not None:
                     body["chat_id"] = str(chat_id)
                 resp = client.post(
@@ -122,6 +137,8 @@ class CommandHandler:
                     json=body,
                     headers=headers,
                 )
+            else:
+                raise ValueError(f"Unsupported HTTP method: {http_method}")
             resp.raise_for_status()
             return resp.json()
         except Exception as exc:
@@ -129,6 +146,8 @@ class CommandHandler:
                 logger.debug("HTTP %s %s not yet reachable: %s", http_method, http_path, exc)
             else:
                 logger.exception("HTTP %s %s failed", http_method, http_path)
+            if not catch:
+                raise
             return {"error": f"Sorry, the harness call for {method} failed."}
 
     def handle(self, command: str, chat_id: str | int, arg: str = "") -> ChatResult:

@@ -1190,20 +1190,17 @@ def test_file_trigger_missing_and_recreate(tmp_path: Path) -> None:
     svc = _make_service(config, tmp_path)
     svc._tick()
     state = svc._state.get("watcher")
-    assert state.trigger_seen_mtime is None  # absent: nothing observed
+    assert state.trigger_seen_mtime == 0.0  # absent recorded so creation fires
     _touch(watch)
-    svc._tick()  # appearing counts as first sight — adopt, no fire
-    assert svc._state.get("watcher").running_task_id is None
-    _touch(watch, delta=10)
-    svc._tick()  # change — fire
-    assert svc._state.get("watcher").running_task_id is not None
+    svc._tick()  # file created after being observed absent — fires
+    assert svc._state.get("watcher").last_task_id is not None
     _finish_running(svc, "watcher")
     # Deletion is not an edge; recreation after deletion is a change.
     watch.unlink()
     svc._tick()
     _touch(watch, delta=20)
     svc._tick()
-    assert svc._state.get("watcher").running_task_id is not None
+    assert svc._state.get("watcher").last_task_id is not None
 
 
 # ------------------------------------------------------------- body trigger
@@ -1521,3 +1518,203 @@ def test_hot_edit_body_trigger_keeps_cooldown(tmp_path: Path) -> None:
     svc._state.update(state)
     svc._tick()
     assert svc._state.get("bodyguard").running_task_id is not None
+
+
+# ------------------------------------------------------------------ Wave 3B
+
+
+def test_persona_script_confinement_rejects_shell_wrappers_and_bad_cwd(tmp_path: Path) -> None:
+    bad_jobs = [
+        _script_job(id="j-sh", call={"type": "script", "command": "sh -c 'id'"}),
+        _script_job(id="j-bash", call={"type": "script", "command": "/bin/bash -c 'id'"}),
+        _script_job(id="j-env", call={"type": "script", "command": "/usr/bin/env bash -c 'id'"}),
+        _script_job(id="j-zsh", call={"type": "script", "command": "zsh -c 'id'"}),
+        _script_job(id="j-dash", call={"type": "script", "command": "dash -c 'id'"}),
+        _script_job(id="j-cmd", call={"type": "script", "command": "cmd /c dir"}),
+        _script_job(id="j-ps", call={"type": "script", "command": "powershell -Command id"}),
+        _script_job(id="j-pwsh", call={"type": "script", "command": "pwsh -Command id"}),
+        _script_job(id="j-py", call={"type": "script", "command": "python3 -c 'print(1)'"}),
+        _script_job(id="j-perl", call={"type": "script", "command": "perl -e 'print 1'"}),
+        _script_job(id="j-ruby", call={"type": "script", "command": "ruby -e 'puts 1'"}),
+        _script_job(id="j-osa", call={"type": "script", "command": "osascript -e 'beep'"}),
+        _script_job(
+            id="j-cwd-abs",
+            call={"type": "script", "command": "echo hi", "cwd": "/etc"},
+        ),
+        _script_job(
+            id="j-cwd-rel",
+            call={"type": "script", "command": "echo hi", "cwd": "../../outside"},
+        ),
+    ]
+    good_jobs = [
+        _script_job(
+            id="ok-tools",
+            call={
+                "type": "script",
+                "command": "python -m diploid_agent.cron_tools quarantine-lint --file x",
+            },
+        ),
+        _script_job(
+            id="ok-cwd",
+            call={"type": "script", "command": "echo hi", "cwd": "sub"},
+        ),
+    ]
+    config = _make_config(
+        tmp_path,
+        max_jobs_per_persona=50,
+        persona_crons={"jobs": bad_jobs + good_jobs},
+    )
+    svc = _make_service(config, tmp_path)
+    assert set(svc._jobs) == {"ok-tools", "ok-cwd"}
+    assert len(svc._warnings) == len(bad_jobs)
+
+
+def test_persona_cron_permission_revoked_at_runtime(tmp_path: Path) -> None:
+    config = _make_config(tmp_path, cron_enabled=True, persona_crons={"jobs": [_script_job()]})
+    svc = _make_service(config, tmp_path)
+    assert "tidy" in svc._jobs
+
+    # Disable authorship cron_enabled without touching crons.yaml mtime.
+    for plugin in config.harness.plugins:
+        if plugin.name == "authorship":
+            plugin.config = {"cron_enabled": False}
+    svc._tick()
+    assert svc._jobs == {}
+    assert any("cron_enabled" in w for w in svc._warnings)
+
+
+def test_script_job_wires_timeout_and_caps_at_max(tmp_path: Path) -> None:
+    jobs = [
+        _script_job(
+            id="bounded", call={"type": "script", "command": "echo hi", "timeout_seconds": 12.0}
+        ),
+        _script_job(
+            id="capped", call={"type": "script", "command": "echo hi", "timeout_seconds": 999.0}
+        ),
+        _script_job(id="defaulted", call={"type": "script", "command": "echo hi"}),
+    ]
+    config = _make_config(
+        tmp_path,
+        max_script_timeout_seconds=45.0,
+        persona_crons={"jobs": jobs},
+    )
+    svc = _make_service(config, tmp_path)
+    svc._tick()
+    for job_id, expected in (("bounded", 12.0), ("capped", 45.0), ("defaulted", 45.0)):
+        state = svc._state.get(job_id)
+        state.next_due_at = time.time() - 1
+        svc._state.update(state)
+        svc._tick()
+        st = svc._state.get(job_id)
+        task = svc._plan_manager.get_task(st.running_plan_id or "", st.last_task_id or "")
+        assert task is not None
+        assert task.acp_timeout == expected
+
+
+def test_cron_plan_prunes_completed_tasks(tmp_path: Path) -> None:
+    from diploid_agent.plan.models import Task
+    from diploid_agent.runtime.cron_service import _MAX_COMPLETED_CRON_TASKS
+
+    config = _make_config(tmp_path, persona_crons={"jobs": [_script_job()]})
+    svc = _make_service(config, tmp_path)
+    plan_id = svc._cron_plan_id("chat-1")
+    for i in range(_MAX_COMPLETED_CRON_TASKS + 10):
+        t = svc._plan_manager.add_task(plan_id, Task(name=f"done-{i}", command="echo"))
+        assert t is not None
+        svc._plan_manager.start_task(plan_id, t.id)
+        svc._plan_manager.complete_task(plan_id, t.id, result="ok")
+    active = svc._plan_manager.add_task(plan_id, Task(name="active", command="echo"))
+    assert active is not None
+    svc._plan_manager.start_task(plan_id, active.id)
+    state = svc._state.ensure("tidy")
+    state.running_task_id = active.id
+    state.running_plan_id = plan_id
+    svc._state.update(state)
+
+    svc._prune_cron_plan(plan_id)
+    plan = svc._plan_manager.get_plan(plan_id)
+    assert plan is not None
+    done_tasks = [t for t in plan.tasks if t.status == TaskStatus.DONE]
+    assert len(done_tasks) == _MAX_COMPLETED_CRON_TASKS
+    assert any(t.id == active.id for t in plan.tasks)
+
+
+def test_next_due_uses_iana_timezone(tmp_path: Path, monkeypatch) -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    from diploid_agent.runtime.cron_service import _local_tzinfo
+
+    try:
+        ny = ZoneInfo("America/New_York")
+    except ZoneInfoNotFoundError:
+        pytest.skip("zoneinfo America/New_York unavailable")
+
+    monkeypatch.setenv("TZ", "America/New_York")
+    assert _local_tzinfo() == ny
+
+    config = _make_config(
+        tmp_path,
+        persona_crons={"jobs": [_script_job(schedule={"at_daily": "09:00"})]},
+    )
+    svc = _make_service(config, tmp_path)
+    # Day before US spring-forward DST (2026-03-07 10:00 EST -> 2026-03-08 09:00 EDT is 22h).
+    base = datetime(2026, 3, 7, 10, 0, tzinfo=ny).timestamp()
+    nxt = svc._next_due(svc._jobs["tidy"].spec, base)
+    expected = datetime(2026, 3, 8, 9, 0, tzinfo=ny).timestamp()
+    assert nxt == pytest.approx(expected)
+
+
+def test_run_now_and_tick_do_not_double_fire(tmp_path: Path) -> None:
+    import threading
+
+    config = _make_config(
+        tmp_path,
+        persona_crons={"jobs": [_script_job(schedule={"every_seconds": 3600})]},
+    )
+    svc = _make_service(config, tmp_path)
+    svc._tick()
+    state = svc._state.get("tidy")
+    state.next_due_at = time.time() - 1
+    svc._state.update(state)
+
+    start_calls: list[str] = []
+    start_lock = threading.Lock()
+    orig_start = svc._task_engine.start_task
+
+    def spy_start(plan_id: str, task_id: str | None = None):
+        with start_lock:
+            start_calls.append(task_id or "")
+        time.sleep(0.05)
+        return orig_start(plan_id, task_id)
+
+    svc._task_engine.start_task = spy_start  # type: ignore[method-assign]
+    barrier = threading.Barrier(2)
+
+    def call_run_now() -> None:
+        barrier.wait()
+        try:
+            svc.run_now("tidy")
+        except RuntimeError:
+            pass
+
+    def call_tick() -> None:
+        barrier.wait()
+        svc._tick()
+
+    t1 = threading.Thread(target=call_run_now)
+    t2 = threading.Thread(target=call_tick)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert len(start_calls) == 1
+
+
+def test_record_turn_delivery_atomic_transaction(tmp_path: Path) -> None:
+    config = _make_config(tmp_path, persona_crons={"jobs": [_script_job()]})
+    svc = _make_service(config, tmp_path)
+    svc._state.ensure("tidy")
+    svc.record_turn_delivery("tidy")
+    svc.record_turn_delivery("tidy")
+    assert svc._state.get("tidy").turn_count == 2

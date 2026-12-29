@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shlex
 import subprocess
 import sys
 import threading
@@ -40,6 +41,23 @@ CONTINUATION_REPORT_SHAPE = "restart-health-v1"
 _CONTINUATION_INPUT_KEYS = frozenset({"intent", "no_continuation"})
 _CONTINUATION_PROVENANCE_KEYS = frozenset({"witness", "created_by", "restart_nonce", "expiry"})
 _CONTINUATION_DOORS = frozenset({"agent", "operator"})
+_SAFE_UNIT_RE = re.compile(r"^[A-Za-z0-9_.@:/-]+$")
+
+
+def _is_safe_unit_name(name: str) -> bool:
+    """Return True if ``name`` is a safe service/unit/label identifier."""
+    if not isinstance(name, str) or not name:
+        return False
+    if ".." in name or "\n" in name or "\r" in name:
+        return False
+    return bool(_SAFE_UNIT_RE.fullmatch(name))
+
+
+def _validate_unit_name(name: str) -> str:
+    """Validate a service/unit/label identifier or raise ``ValueError``."""
+    if not _is_safe_unit_name(name):
+        raise ValueError(f"invalid service/unit name: {name!r}")
+    return name
 
 
 class _SystemdBackend:
@@ -51,6 +69,8 @@ class _SystemdBackend:
         return unit_map.get(service, service)
 
     def exists(self, target: str) -> bool:
+        if not _is_safe_unit_name(target):
+            return False
         try:
             proc = subprocess.run(
                 ["systemctl", "--user", "cat", target],
@@ -68,6 +88,12 @@ class _SystemdBackend:
 
     def active(self, target: str) -> tuple[bool, dict[str, Any]]:
         """Read-only active-state probe for continuation evidence."""
+        if not _is_safe_unit_name(target):
+            return False, {
+                "backend": self.name,
+                "target": target,
+                "error": "invalid service/unit name",
+            }
         try:
             proc = subprocess.run(
                 ["systemctl", "--user", "is-active", target],
@@ -87,11 +113,13 @@ class _SystemdBackend:
         }
 
     def schedule(self, target: str, delay: float) -> subprocess.CompletedProcess:
+        _validate_unit_name(target)
+        safe_delay = max(0.0, float(delay))
         return subprocess.run(
             [
                 "systemd-run",
                 "--user",
-                f"--on-active={delay}s",
+                f"--on-active={safe_delay}s",
                 "--timer-property=AccuracySec=1s",
                 "/usr/bin/systemctl",
                 "--user",
@@ -123,12 +151,15 @@ class _LaunchdBackend:
         return f"local.devin.agent.{stem}"
 
     def _target(self, label: str) -> str:
+        _validate_unit_name(label)
         if "/" in label:
             return label  # already a domain target, e.g. gui/502/foo
         uid = os.getuid() if hasattr(os, "getuid") else 501
         return f"gui/{uid}/{label}"
 
     def exists(self, label: str) -> bool:
+        if not _is_safe_unit_name(label):
+            return False
         try:
             proc = subprocess.run(
                 ["launchctl", "print", self._target(label)],
@@ -139,17 +170,16 @@ class _LaunchdBackend:
             )
         except (OSError, subprocess.SubprocessError):
             return True
-        if proc.returncode == 0:
-            return True
-        output = f"{proc.stdout}\n{proc.stderr}".lower()
-        return (
-            "could not find" not in output
-            and "not found" not in output
-            and "bad request" not in output
-        )
+        return proc.returncode == 0
 
     def active(self, label: str) -> tuple[bool, dict[str, Any]]:
         """Read-only active-state probe for continuation evidence."""
+        if not _is_safe_unit_name(label):
+            return False, {
+                "backend": self.name,
+                "target": label,
+                "error": "invalid service/unit name",
+            }
         target = self._target(label)
         try:
             proc = subprocess.run(
@@ -176,12 +206,15 @@ class _LaunchdBackend:
 
     def schedule(self, label: str, delay: float) -> subprocess.CompletedProcess:
         target = self._target(label)
+        _validate_unit_name(target)
+        delay_str = f"{max(0.0, float(delay)):.3f}"
+        quoted_target = shlex.quote(target)
         return subprocess.run(
             [
                 "/bin/sh",
                 "-c",
                 (
-                    f"( sleep {delay}; launchctl kickstart -k {target} )"
+                    f"( sleep {delay_str}; launchctl kickstart -k {quoted_target} )"
                     " </dev/null >/dev/null 2>&1 &"
                 ),
             ],
@@ -210,6 +243,8 @@ class _WindowsBackend:
         return service.removesuffix(".service")
 
     def exists(self, service_name: str) -> bool:
+        if not _is_safe_unit_name(service_name):
+            return False
         try:
             proc = subprocess.run(
                 ["sc.exe", "query", service_name],
@@ -228,6 +263,12 @@ class _WindowsBackend:
 
     def active(self, service_name: str) -> tuple[bool, dict[str, Any]]:
         """Read-only active-state probe for continuation evidence."""
+        if not _is_safe_unit_name(service_name):
+            return False, {
+                "backend": self.name,
+                "target": service_name,
+                "error": "invalid service/unit name",
+            }
         try:
             proc = subprocess.run(
                 ["sc.exe", "query", service_name],
@@ -249,10 +290,9 @@ class _WindowsBackend:
         }
 
     def schedule(self, service_name: str, delay: float) -> subprocess.CompletedProcess:
-        inner = (
-            f"Start-Sleep -Seconds {max(1, int(delay))}; "
-            f"Restart-Service -Name '{service_name}' -Force"
-        )
+        _validate_unit_name(service_name)
+        safe_delay = max(1, int(float(delay)))
+        inner = f"Start-Sleep -Seconds {safe_delay}; Restart-Service -Name '{service_name}' -Force"
         creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
             subprocess, "DETACHED_PROCESS", 0
         )
@@ -335,6 +375,7 @@ class RuntimeRestart:
         self._unit_exists = unit_exists_fn
         self._memory_manager = memory_manager
         self._last_restart_memory_written: dict[str, float] = {}
+        self._restart_generation = 0
 
     def _is_self_unit(self, service: str) -> bool:
         """True when the restart target is this persona's own unit.
@@ -880,15 +921,15 @@ class RuntimeRestart:
             return f"rejected: {verdict}"
         with self._lock:
             now = time.time()
-            if (
-                now - self._state.last_service_restart_at
-                < self._state.service_restart_cooldown_seconds
-            ):
+            prev_restart_at = self._state.last_service_restart_at
+            if now - prev_restart_at < self._state.service_restart_cooldown_seconds:
                 logger.warning(
                     "Ignoring repeat restart request for %s (cooldown active)",
                     service,
                 )
                 return "cooldown"
+            # Reserve cooldown slot atomically so concurrent requests cannot race.
+            self._state.last_service_restart_at = now
 
         logger.warning(
             "ACP subprocess requested restart of %s (reason: %s); scheduling graceful restart",
@@ -924,19 +965,25 @@ class RuntimeRestart:
                 )
 
         # Drain in-flight turns, flush plugin state, then schedule the restart.
-        scheduled, refusal = self.schedule_draining_restart(
-            service,
-            chat_id=chat_id,
-            reason=reason,
-            door="agent",
-            continuation=continuation,
-        )
+        try:
+            scheduled, refusal = self.schedule_draining_restart(
+                service,
+                chat_id=chat_id,
+                reason=reason,
+                door="agent",
+                continuation=continuation,
+            )
+        except Exception:
+            with self._lock:
+                if self._state.last_service_restart_at == now:
+                    self._state.last_service_restart_at = prev_restart_at
+            raise
         if not scheduled:
+            # Roll back reservation so a rejected request does not burn the window.
+            with self._lock:
+                if self._state.last_service_restart_at == now:
+                    self._state.last_service_restart_at = prev_restart_at
             return f"rejected: {refusal or 'no such unit'}"
-        # Stamp the cooldown only after the unit is known to exist, so a
-        # rejected request does not burn the window for a legitimate one.
-        with self._lock:
-            self._state.last_service_restart_at = now
         self._notify_agent_restart(service, reason)
         return "scheduled"
 
@@ -958,6 +1005,9 @@ class RuntimeRestart:
         be durably written. Otherwise returns immediately; the drain runs on a
         background thread so callers never block.
         """
+        if not _is_safe_unit_name(service):
+            logger.error("Refusing graceful restart: invalid service name %r", service)
+            return False, f"invalid service name: {service!r}"
         if not self._unit_exists(service):
             logger.error(
                 "Refusing graceful restart: systemd user unit %s is not installed",
@@ -987,30 +1037,56 @@ class RuntimeRestart:
                 refusal,
             )
             return False, refusal
-        self._state.restart_draining.set()
-        with self._lock:
-            self._state.pending_restart = {
-                "service": service,
-                "reason": reason,
-                "chat_id": chat_id,
-                "continuation_wake_id": continuation_wake_id,
-                "draining_since": time.time(),
-            }
+        is_self = self._is_self_unit(service)
+        generation: int | None = None
+        if is_self:
+            self._state.restart_draining.set()
+            with self._lock:
+                self._restart_generation += 1
+                generation = self._restart_generation
+                self._state.pending_restart = {
+                    "service": service,
+                    "reason": reason,
+                    "chat_id": chat_id,
+                    "continuation_wake_id": continuation_wake_id,
+                    "draining_since": time.time(),
+                    "generation": generation,
+                }
 
         def _drain_then_restart() -> None:
-            try:
-                if not self._wait_for_active_turns(drain_cap):
-                    logger.warning(
-                        "Restart drain cap (%.0fs) expired with turn(s) still active; "
-                        "restarting anyway",
-                        drain_cap,
+            if is_self:
+                try:
+                    if not self._wait_for_active_turns(drain_cap):
+                        logger.warning(
+                            "Restart drain cap (%.0fs) expired with turn(s) still active; "
+                            "restarting anyway",
+                            drain_cap,
+                        )
+                    self._flush_plugins_for_restart()
+                finally:
+                    # Short residual delay so the final reply/outbox can deliver.
+                    self._schedule_service_restart(
+                        service,
+                        delay=5.0,
+                        chat_id=chat_id,
+                        reason=reason,
+                        generation=generation,
                     )
-                self._flush_plugins_for_restart()
-            finally:
-                # Short residual delay so the final reply/outbox can deliver.
-                self._schedule_service_restart(service, delay=5.0, chat_id=chat_id, reason=reason)
-                if self._is_self_unit(service):
-                    self._arm_restart_watchdog(service, due_in=5.0, chat_id=chat_id)
+                    self._arm_restart_watchdog(
+                        service,
+                        due_in=5.0,
+                        chat_id=chat_id,
+                        generation=generation,
+                    )
+            else:
+                # Peer restart: leave local process alive without draining or sleeping plugins.
+                self._schedule_service_restart(
+                    service,
+                    delay=5.0,
+                    chat_id=chat_id,
+                    reason=reason,
+                    generation=None,
+                )
 
         try:
             drain_thread = threading.Thread(
@@ -1019,7 +1095,12 @@ class RuntimeRestart:
             drain_thread.start()
         except Exception as exc:
             logger.exception("Failed to start restart drain thread for %s", service)
-            self._restart_failed(service, chat_id, f"drain thread failed to start: {exc}")
+            self._restart_failed(
+                service,
+                chat_id,
+                f"drain thread failed to start: {exc}",
+                generation=generation,
+            )
             return False, "restart drain failed to start"
         return True, None
 
@@ -1111,31 +1192,45 @@ class RuntimeRestart:
         service: str,
         chat_id: str | None,
         cause: str,
+        *,
+        generation: int | None = None,
     ) -> None:
         """A scheduled restart will not fire: reopen the gate, record, notify.
 
         Called when the backend scheduler fails synchronously and by the
         watchdog when the timer never fires — clears the drain so turns resume
-        of the service refusing work while still alive, and resets the
+        instead of the service refusing work while still alive, and resets the
         cooldown so a retry is not blocked.
         """
+        is_self = self._is_self_unit(service)
+        pending: dict[str, Any] = {}
         with self._lock:
-            pending = dict(self._state.pending_restart or {})
-        self._state.restart_draining.clear()
-        self._state.pending_restart = None
-        self._state.last_service_restart_at = 0.0
-        self._cancel_continuation_after_failure(
-            pending.get("continuation_wake_id"),
-            service,
-            cause,
-        )
+            if generation is not None and generation != self._restart_generation:
+                logger.debug(
+                    "Ignoring stale restart failure for %s (gen=%s, current=%s)",
+                    service,
+                    generation,
+                    self._restart_generation,
+                )
+                return
+            if is_self:
+                pending = dict(self._state.pending_restart or {})
+                self._state.restart_draining.clear()
+                self._state.pending_restart = None
+            self._state.last_service_restart_at = 0.0
+        if is_self:
+            self._cancel_continuation_after_failure(
+                pending.get("continuation_wake_id"),
+                service,
+                cause,
+            )
         if self._incidents is not None:
             try:
                 self._incidents.record(
                     plugin="self_management",
                     phase="graceful_restart",
                     error=f"Scheduled restart of {service} did not fire: {cause}",
-                    action="drain_cleared",
+                    action="drain_cleared" if is_self else "peer_schedule_failed",
                     chat_id=chat_id,
                 )
             except Exception:
@@ -1148,23 +1243,42 @@ class RuntimeRestart:
         due_in: float,
         chat_id: str | None,
         margin: float = 60.0,
+        *,
+        generation: int | None = None,
     ) -> None:
         """Self-heal when a scheduled restart never fires (missing unit,
         timer dropped): clear the drain flag so the service does not wedge
         refusing new turns forever, and tell the requester it is still alive.
         """
+        if generation is None:
+            with self._lock:
+                generation = self._restart_generation
 
         def _reaper() -> None:
             time.sleep(due_in + margin)
-            if not self._state.started or not self._state.restart_draining.is_set():
-                # A real restart/shutdown is already underway, or the schedule
-                # itself failed synchronously and was already reported.
-                return
+            with self._lock:
+                if not self._state.started or not self._state.restart_draining.is_set():
+                    # A real restart/shutdown is already underway, or the schedule
+                    # itself failed synchronously and was already reported.
+                    return
+                if generation != self._restart_generation:
+                    logger.debug(
+                        "Ignoring stale restart watchdog for %s (gen=%s, current=%s)",
+                        service,
+                        generation,
+                        self._restart_generation,
+                    )
+                    return
             logger.error(
                 "Scheduled restart of %s never fired; cleared drain state so turns resume",
                 service,
             )
-            self._restart_failed(service, chat_id, "scheduled restart never fired")
+            self._restart_failed(
+                service,
+                chat_id,
+                "scheduled restart never fired",
+                generation=generation,
+            )
 
         threading.Thread(target=_reaper, daemon=True, name="restart-watchdog").start()
 
@@ -1220,6 +1334,8 @@ class RuntimeRestart:
         delay: float,
         chat_id: str | None,
         reason: str,
+        *,
+        generation: int | None = None,
     ) -> None:
         """Schedule the deferred restart through the platform service backend."""
 
@@ -1230,7 +1346,12 @@ class RuntimeRestart:
                 proc = backend.schedule(target, delay)
             except Exception as exc:
                 logger.exception("Failed to schedule graceful restart of %s", service)
-                self._restart_failed(service, chat_id, f"{backend.name} scheduler error: {exc}")
+                self._restart_failed(
+                    service,
+                    chat_id,
+                    f"{backend.name} scheduler error: {exc}",
+                    generation=generation,
+                )
                 return
             if proc.returncode != 0:
                 detail = (proc.stderr or proc.stdout or "").strip() or f"exit {proc.returncode}"
@@ -1241,15 +1362,8 @@ class RuntimeRestart:
                     proc.returncode,
                     detail,
                 )
-                self._restart_failed(service, chat_id, detail)
+                self._restart_failed(service, chat_id, detail, generation=generation)
                 return
-            if not self._is_self_unit(service):
-                # Cross-service restart: our process survives, so the drain has
-                # served its purpose (final reply delivered, target scheduled).
-                # Release it — there is no timer of ours to watch.
-                self._state.restart_draining.clear()
-                with self._lock:
-                    self._state.pending_restart = None
             if chat_id is not None:
                 logger.info(
                     "Scheduled graceful restart of %s (%s -> %s) in %ss (from chat %s)",

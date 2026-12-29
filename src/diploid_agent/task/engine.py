@@ -6,13 +6,14 @@ import logging
 import os
 import shlex
 import subprocess
+import threading
 import time
 import traceback
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from diploid_agent._compat import subprocess_hidden_kwargs
+from diploid_agent._compat import kill_process_tree, subprocess_session_kwargs
 from diploid_agent.config import Config, TaskConfig
 from diploid_agent.engine import AcpEngine, AgentEngine, TurnRequest
 from diploid_agent.engine.factory import build_engine
@@ -22,6 +23,35 @@ from diploid_agent.runtime.event_bus import Event, EventBus
 from diploid_agent.task.worker import WorkerPool
 
 logger = logging.getLogger(__name__)
+
+_SCRUBBED_ENV_KEYS = frozenset(
+    {
+        "WINDSURF_API_KEY",
+        "ACP_API_KEY",
+        "HARNESS_API_KEY",
+        "TELEGRAM_BOT_TOKEN",
+        "HINDSIGHT_API_KEY",
+    }
+)
+
+
+def _shell_env() -> dict[str, str]:
+    """Return a copy of the process environment with harness secrets removed."""
+    return {k: v for k, v in os.environ.items() if k not in _SCRUBBED_ENV_KEYS}
+
+
+def _resolve_shell_timeout(task: Task, default: float) -> float:
+    """Resolve per-task shell timeout before falling back to TaskConfig."""
+    raw = getattr(task, "timeout_seconds", None)
+    if raw is None:
+        metadata = getattr(task, "metadata", None)
+        if isinstance(metadata, dict):
+            raw = metadata.get("timeout_seconds")
+    if raw is None:
+        raw = task.acp_timeout
+    if raw is not None and raw > 0:
+        return float(raw)
+    return default
 
 
 class TaskEngine:
@@ -67,6 +97,10 @@ class TaskEngine:
         self._on_task_start = on_task_start
         self._on_task_done = on_task_done
         self._on_service_restart = on_service_restart
+        self._active_lock = threading.Lock()
+        self._active_procs: dict[str, subprocess.Popen[str]] = {}
+        self._active_engines: dict[str, AgentEngine] = {}
+        self._shutting_down = False
 
     @property
     def task_config(self) -> TaskConfig:
@@ -205,7 +239,7 @@ class TaskEngine:
 
     def _run_shell(self, task: Task) -> tuple[str, str, int, dict[str, Any] | None]:
         cwd = task.cwd if task.cwd is not None else Path(os.getcwd())
-        timeout = self._task_config.shell_timeout
+        timeout = _resolve_shell_timeout(task, self._task_config.shell_timeout)
         if not task.command or not task.command.strip():
             return "", "Empty shell command", -1, {"stop_reason": "failed"}
         try:
@@ -214,19 +248,38 @@ class TaskEngine:
             return "", f"Invalid shell command: {exc}", -1, {"stop_reason": "failed"}
         if not cmd:
             return "", "Empty shell command after parsing", -1, {"stop_reason": "failed"}
+        proc: subprocess.Popen[str] | None = None
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 cmd,
                 shell=False,
                 cwd=cwd,
-                capture_output=True,
+                env=_shell_env(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=timeout,
-                check=False,
-                **subprocess_hidden_kwargs(),
+                **subprocess_session_kwargs(),
             )
-            return proc.stdout, proc.stderr, proc.returncode, None
+            with self._active_lock:
+                self._active_procs[task.id] = proc
+                shutting_down = self._shutting_down
+            if shutting_down:
+                try:
+                    kill_process_tree(proc.pid)
+                except Exception:  # noqa: BLE001
+                    proc.kill()
+            stdout, stderr = proc.communicate(timeout=timeout)
+            return stdout, stderr, proc.returncode, None
         except subprocess.TimeoutExpired:
+            if proc is not None:
+                try:
+                    kill_process_tree(proc.pid)
+                except Exception:  # noqa: BLE001
+                    proc.kill()
+                try:
+                    proc.communicate(timeout=2.0)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    logger.debug("Shell timeout cleanup wait failed: %s", exc)
             return (
                 "",
                 f"Timed out after {timeout}s",
@@ -235,6 +288,10 @@ class TaskEngine:
             )
         except (OSError, ValueError) as exc:
             return "", str(exc), -1, {"stop_reason": "failed"}
+        finally:
+            if proc is not None:
+                with self._active_lock:
+                    self._active_procs.pop(task.id, None)
 
     def _run_acp(self, task: Task) -> tuple[str, str, int, dict[str, Any] | None]:
         prompt_text = task.prompt or task.command
@@ -250,7 +307,8 @@ class TaskEngine:
         if self.config is None:
             return "ACP engine not configured", "", -1, {"stop_reason": "failed"}
 
-        if self.engine is None or isinstance(self.engine, AcpEngine):
+        owned_engine = self.engine is None or isinstance(self.engine, AcpEngine)
+        if owned_engine:
             api_key = self.config.secrets.windsurf_api_key if self.config.secrets else None
             # Task-spawned children (subagents, cron phantoms) get no restart
             # channel: service_name=None advertises a dead-end control socket
@@ -263,6 +321,17 @@ class TaskEngine:
                 service_name=None,
                 on_service_restart=None,
             )
+            with self._active_lock:
+                self._active_engines[task.id] = engine
+                shutting_down = self._shutting_down
+            if shutting_down:
+                with self._active_lock:
+                    self._active_engines.pop(task.id, None)
+                try:
+                    engine.close()
+                except Exception:
+                    logger.warning("Failed to close task engine during shutdown", exc_info=True)
+                return ("Task cancelled during shutdown", "", -1, {"stop_reason": "cancelled"})
         else:
             engine = self.engine
 
@@ -302,8 +371,13 @@ class TaskEngine:
             logger.exception("ACP task %s failed", task.id)
             return (str(exc), "", -1, {"stop_reason": "failed"})
         finally:
-            if engine is not self.engine:
-                engine.close()
+            if owned_engine:
+                with self._active_lock:
+                    self._active_engines.pop(task.id, None)
+                try:
+                    engine.close()
+                except Exception:
+                    logger.warning("Failed to close task engine %s", task.id, exc_info=True)
 
         stop_reason: str | None = None
         cancelled = turn_result.cancelled and not turn_result.timed_out
@@ -355,4 +429,21 @@ class TaskEngine:
         return self._pool.is_running()
 
     def shutdown(self, wait: bool = True) -> None:
+        with self._active_lock:
+            self._shutting_down = True
+            procs = list(self._active_procs.values())
+            engines = list(self._active_engines.values())
+        for proc in procs:
+            try:
+                kill_process_tree(proc.pid)
+            except Exception:  # noqa: BLE001
+                try:
+                    proc.kill()
+                except OSError as exc:
+                    logger.debug("Failed to kill active shell task process %s: %s", proc.pid, exc)
+        for engine in engines:
+            try:
+                engine.close()
+            except Exception:
+                logger.warning("Failed to close active task engine during shutdown", exc_info=True)
         self._pool.shutdown(wait=wait)

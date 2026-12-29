@@ -4,7 +4,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, status
 
 from diploid_agent.config import (
     Config,
@@ -13,6 +13,31 @@ from diploid_agent.transport.base import RuntimeAPI
 from diploid_agent.transport.command_handler import CommandHandler
 from diploid_agent.transport.http.models import *
 from diploid_agent.transport.http.utils import _to_response
+
+
+def _validate_subagent_cwd(cwd_str: str, config: Config) -> Path:
+    if "\x00" in cwd_str or not cwd_str.strip():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid subagent cwd",
+        )
+    if ".." in Path(cwd_str).parts:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Subagent cwd must not contain '..' segments",
+        )
+    resolved = Path(cwd_str).expanduser().resolve()
+    allowed_roots: list[Path] = [Path(config.harness.sessions_root).expanduser().resolve()]
+    if config.persona and config.persona.profile_root:
+        allowed_roots.append(Path(config.persona.profile_root).expanduser().resolve())
+    if config.persona and config.persona.fleet_root:
+        allowed_roots.append(Path(config.persona.fleet_root).expanduser().resolve())
+    if not any(resolved.is_relative_to(root) for root in allowed_roots):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Subagent cwd must stay within allowed workspace/sessions roots",
+        )
+    return resolved
 
 
 def register_sessions(
@@ -138,13 +163,14 @@ def register_sessions(
         dependencies=[Depends(_require_api_key)],
     )
     def subagent(req: SubagentRequest) -> ChatResponse:
+        cwd = _validate_subagent_cwd(req.cwd, config) if req.cwd else None
         raw = command_handler.call(
             method="subagent_start",
             chat_id=req.chat_id,
             prompt=req.prompt,
             context=req.context,
             model=req.model,
-            cwd=Path(req.cwd) if req.cwd else None,
+            cwd=cwd,
             acp_timeout=req.acp_timeout,
             catch=False,
         )

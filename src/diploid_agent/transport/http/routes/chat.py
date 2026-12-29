@@ -8,11 +8,18 @@ from fastapi import Depends, FastAPI, HTTPException, Query, status
 from diploid_agent.config import (
     Config,
 )
+from diploid_agent.runtime.lifecycle import _WAKE_DROP_REPLIES, _WAKE_RETRY_REPLIES
 from diploid_agent.runtime.outbox import _is_telegram_chat_id
 from diploid_agent.transport.base import RuntimeAPI
 from diploid_agent.transport.command_handler import CommandHandler
 from diploid_agent.transport.http.models import *
 from diploid_agent.transport.http.utils import _to_response
+
+_DRAINING_RETRY_REPLIES = frozenset(
+    {
+        "The service is draining for a restart; please send your message again in a moment.",
+    }
+)
 
 
 def register_chat(
@@ -72,15 +79,20 @@ def register_chat(
             silent=req.silent,
             catch=False,
         )
-        if raw.reply == "Chat is busy; wake re-enqueued.":
+        reply = (
+            raw.reply
+            if hasattr(raw, "reply")
+            else (raw.get("reply", "") if isinstance(raw, dict) else str(raw))
+        )
+        if reply in _WAKE_RETRY_REPLIES or reply in _DRAINING_RETRY_REPLIES:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=raw.reply,
+                detail=reply,
             )
-        if raw.reply == "Unknown or already completed wake event.":
+        if reply in _WAKE_DROP_REPLIES:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=raw.reply,
+                detail=reply,
             )
         if req.event_id is not None:
             runtime.wake_queue.complete(req.event_id)

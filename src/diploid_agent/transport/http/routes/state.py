@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException, status
 
 from diploid_agent.config import (
     Config,
@@ -11,6 +11,20 @@ from diploid_agent.transport.base import RuntimeAPI
 from diploid_agent.transport.command_handler import CommandHandler
 from diploid_agent.transport.http.models import *
 from diploid_agent.transport.http.utils import _to_response
+
+_RESERVED_STATE_PARAM_KEYS = frozenset(
+    {
+        "method",
+        "chat_id",
+        "http_path",
+        "http_method",
+        "http_body",
+        "requires_chat_id",
+        "catch",
+        "plugin",
+        "event",
+    }
+)
 
 
 def register_state(
@@ -22,13 +36,20 @@ def register_state(
 ) -> None:
     @app.post("/state", response_model=ChatResponse, dependencies=[Depends(_require_api_key)])
     def state_event(req: StateEventRequest) -> ChatResponse:
+        params = req.params or {}
+        collisions = sorted(_RESERVED_STATE_PARAM_KEYS.intersection(params))
+        if collisions:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Reserved state event param key(s): {', '.join(collisions)}",
+            )
         raw = command_handler.call(
             method="plugin_event",
             chat_id=req.chat_id,
             plugin=req.plugin,
             event=req.event,
             catch=False,
-            **(req.params or {}),
+            **params,
         )
         return _to_response(raw)
 

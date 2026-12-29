@@ -12,7 +12,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import queue
+import shutil
 import subprocess
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -36,18 +39,43 @@ logger = logging.getLogger(__name__)
 _MIN_LEASE_REMAINING_SECONDS = 30.0
 _PROBE_TIMEOUT_SECONDS = 5.0
 _MCP_TOTAL_PROBE_TIMEOUT_SECONDS = 20.0
+_AGY_CONTINUATION_START_ARGS = [
+    "acp",
+    "--process-per-session",
+    "--sandbox",
+    "--disable-telemetry",
+    "--include-default-customizations=false",
+]
 
 
-def continuation_child_start_args(model: str) -> list[str]:
-    """Argv for the structurally tool-less continuation formatter child."""
+def _substrate_kind(engine_config: Any) -> str:
+    substrate = getattr(engine_config, "substrate", None)
+    return str(getattr(substrate, "kind", "devin") or "devin")
+
+
+def _normalize_health_host(listen_host: str) -> str:
+    """Normalize bind-all and loopback listen addresses to ``localhost``."""
+    raw = (listen_host or "").strip()
+    if raw in ("", "0.0.0.0", "::", "[::]", "127.0.0.1", "::1", "[::1]"):
+        return "localhost"
+    if ":" in raw and not raw.startswith("["):
+        return f"[{raw}]"
+    return raw
+
+
+def continuation_child_start_args(model: str, *, substrate_kind: str = "devin") -> list[str]:
+    """Argv for the structurally constrained continuation formatter child."""
+    if substrate_kind == "agy":
+        return list(_AGY_CONTINUATION_START_ARGS)
     return ["acp", "--agent-type", "summarizer", "--model", _normalize_model(model)]
 
 
 def continuation_child_engine_config(engine_config):
-    """Dedicated child config: summarizer-only, ephemeral data home, no fallback."""
+    """Dedicated child config: constrained child, ephemeral data home, no fallback."""
+    kind = _substrate_kind(engine_config)
     return engine_config.model_copy(
         update={
-            "start_args": continuation_child_start_args(engine_config.model),
+            "start_args": continuation_child_start_args(engine_config.model, substrate_kind=kind),
             "acp_ephemeral_data_home": True,
             "permission_mode": "normal",
         }
@@ -362,7 +390,7 @@ class ContinuationRunner:
         return False, "unknown continuation probe", {"probe": name}
 
     def _probe_health_endpoint(self) -> tuple[bool, str, dict[str, Any]]:
-        host = self._config.harness.listen_host
+        host = _normalize_health_host(self._config.harness.listen_host)
         port = self._config.harness.listen_port
         url = f"http://{host}:{port}/health"
         try:
@@ -476,47 +504,109 @@ class ContinuationRunner:
         ]
         wire = "".join(json.dumps(request) + "\n" for request in requests)
         proc = None
+        responses: dict[int, dict[str, Any]] = {}
+        protocol_errors = 0
+        terminated_by_probe = False
         try:
             proc = subprocess.Popen(
                 [command, *args],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 text=True,
                 cwd=cwd,
                 env=env,
                 **subprocess_session_kwargs(),
             )
-            try:
-                stdout, _stderr = proc.communicate(input=wire, timeout=timeout)
-            except subprocess.TimeoutExpired:
+            line_queue: queue.Queue[str | None] = queue.Queue()
+
+            def _reader() -> None:
+                assert proc.stdout is not None
+                try:
+                    for raw_line in proc.stdout:
+                        line_queue.put(raw_line)
+                finally:
+                    line_queue.put(None)
+
+            threading.Thread(target=_reader, daemon=True, name="mcp-probe-reader").start()
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.write(wire)
+                    proc.stdin.flush()
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+
+            deadline = time.monotonic() + timeout
+            timed_out = False
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                try:
+                    line = line_queue.get(timeout=remaining)
+                except queue.Empty:
+                    timed_out = True
+                    break
+                if line is None:
+                    break
+                if not line.strip():
+                    continue
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    protocol_errors += 1
+                    continue
+                if isinstance(msg, dict) and isinstance(msg.get("id"), int):
+                    responses[msg["id"]] = msg
+                    if 1 in responses and 2 in responses:
+                        break
+
+            if timed_out:
                 try:
                     kill_process_tree(proc.pid)
                 except Exception:  # noqa: BLE001
                     proc.kill()
                 try:
-                    proc.communicate(timeout=1.0)
+                    proc.wait(timeout=1.0)
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("MCP probe cleanup wait failed: %s", exc)
                 evidence["error"] = "MCP probe timed out"
                 return evidence
+
+            # Give the child a brief window to exit on its own; terminate servers
+            # that stay alive after answering tools/list instead of hanging.
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                terminated_by_probe = True
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.0)
+                except Exception:  # noqa: BLE001
+                    try:
+                        kill_process_tree(proc.pid)
+                    except Exception:  # noqa: BLE001
+                        proc.kill()
+                    try:
+                        proc.wait(timeout=1.0)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("MCP probe terminate wait failed: %s", exc)
         except Exception as exc:  # noqa: BLE001
+            if proc is not None and proc.poll() is None:
+                try:
+                    kill_process_tree(proc.pid)
+                except Exception:  # noqa: BLE001
+                    proc.kill()
             evidence["error"] = f"MCP server spawn/probe failed: {exc}"
             return evidence
 
         evidence["exit_code"] = proc.returncode
-        responses: dict[int, dict[str, Any]] = {}
-        protocol_errors = 0
-        for line in stdout.splitlines():
-            if not line.strip():
-                continue
-            try:
-                msg = json.loads(line)
-            except json.JSONDecodeError:
-                protocol_errors += 1
-                continue
-            if isinstance(msg, dict) and isinstance(msg.get("id"), int):
-                responses[msg["id"]] = msg
         evidence["protocol_errors"] = protocol_errors
         if protocol_errors:
             evidence["error"] = "MCP server wrote non-JSON output on stdout"
@@ -538,7 +628,7 @@ class ContinuationRunner:
         evidence["tool_count"] = len(tool_names)
         evidence["tools"] = tool_names[:20]
         evidence["tools_truncated"] = len(tool_names) > 20
-        if proc.returncode != 0:
+        if not terminated_by_probe and proc.returncode != 0:
             evidence["error"] = "MCP server exited nonzero after probe"
         return evidence
 
@@ -665,9 +755,10 @@ class ContinuationRunner:
             hard_timeout = min(65.0, max(0.0, lease_remaining - 5.0))
         soft_timeout = max(1.0, hard_timeout - 5.0)
         binary_evidence = self._child_binary_evidence()
+        substrate_kind = _substrate_kind(self._config.engine)
         evidence: dict[str, Any] = {
             "mode": "constrained-child",
-            "agent_type": "summarizer",
+            "agent_type": "agy-sandbox" if substrate_kind == "agy" else "summarizer",
             "mcp_servers": [],
             "cwd": str(cwd),
             "soft_timeout": soft_timeout,
@@ -699,10 +790,12 @@ class ContinuationRunner:
             evidence["ephemeral_data_home"] = bool(
                 getattr(client, "acp_ephemeral_data_home", False)
             )
-            expected_args = continuation_child_start_args(self._config.engine.model)
+            expected_args = continuation_child_start_args(
+                self._config.engine.model, substrate_kind=substrate_kind
+            )
             if start_args != expected_args:
                 raise RuntimeError(
-                    "continuation child is not the dedicated summarizer configuration"
+                    "continuation child is not the dedicated constrained configuration"
                 )
             if not evidence["ephemeral_data_home"]:
                 raise RuntimeError("continuation child data home is not ephemeral")
@@ -745,6 +838,8 @@ class ContinuationRunner:
                     close()
                 except Exception:
                     logger.warning("Failed to close continuation child engine", exc_info=True)
+            if evidence.get("cwd_created"):
+                shutil.rmtree(cwd, ignore_errors=True)
 
     def _validate_child_report(
         self,

@@ -41,7 +41,7 @@ def register_mesh(
         "/mesh/receipt/status",
         dependencies=[Depends(_require_api_key)],
     )
-    async def mesh_receipt_status() -> dict:
+    def mesh_receipt_status() -> dict:
         """receipt/1 store health — lives in THIS process (the MCP
         subprocess cannot see the store's in-memory failure floor)."""
         return command_handler.call(
@@ -54,7 +54,7 @@ def register_mesh(
         "/mesh/receipt/clear-failures",
         dependencies=[Depends(_require_api_key)],
     )
-    async def mesh_receipt_clear() -> dict:
+    def mesh_receipt_clear() -> dict:
         """receipt/1: clear the write-failure marker (durable first, then memory)."""
         return command_handler.call(
             method="mesh_receipt_clear_failures",
@@ -71,7 +71,7 @@ def register_mesh(
         "/mesh/chat-map",
         dependencies=[Depends(_require_api_key)],
     )
-    async def mesh_chat_map(req: MeshChatMapRequest) -> dict:
+    def mesh_chat_map(req: MeshChatMapRequest) -> dict:
         """Update the mesh chat mapping for sessions or per-sender routing."""
         return command_handler.call(
             method="update_mesh_chat_map",
@@ -87,7 +87,7 @@ def register_mesh(
         status_code=status.HTTP_202_ACCEPTED,
         dependencies=[Depends(_require_api_key)],
     )
-    async def mesh_notify(chat_id: str, req: MeshNotifyRequest) -> dict[str, str]:
+    def mesh_notify(chat_id: str, req: MeshNotifyRequest) -> dict[str, str]:
         """Mirror a successfully sent mesh message to Telegram as a system notice."""
         runtime.float_mesh_to_telegram(
             chat_id,

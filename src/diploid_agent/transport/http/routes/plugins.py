@@ -1,20 +1,38 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 
 from fastapi import Depends, FastAPI, HTTPException, status
+from pydantic import ValidationError
 
 from diploid_agent.config import (
     Config,
+    ConfigPersistenceError,
     PluginConfig,
 )
 from diploid_agent.models import ChatResult
-from diploid_agent.plugins import PluginManager
 from diploid_agent.transport.base import RuntimeAPI
 from diploid_agent.transport.command_handler import CommandHandler
 from diploid_agent.transport.http.models import *
 from diploid_agent.transport.http.utils import _to_response
+
+_SAFE_MODULE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
+
+
+def _validate_module_name(module: str | None) -> None:
+    if module is None:
+        return
+    if (
+        not module
+        or "\x00" in module
+        or ".." in module
+        or module.startswith(".")
+        or module.endswith(".")
+        or not _SAFE_MODULE_NAME_RE.fullmatch(module)
+    ):
+        raise ValueError(f"Invalid or unsafe plugin module name: {module!r}")
 
 
 def register_plugins(
@@ -64,29 +82,62 @@ def register_plugins(
         )
         return _to_response(raw)
 
+    def _sandbox_validate_plugin(plugin_cfg: PluginConfig) -> None:
+        if not plugin_cfg.module:
+            return
+        try:
+            _validate_module_name(plugin_cfg.module)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        try:
+            sandbox_res = command_handler.call(
+                method="plugin_sandbox",
+                module=plugin_cfg.module,
+                plugin=plugin_cfg.model_dump(mode="json", exclude_none=True),
+                requires_chat_id=False,
+                catch=False,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        if not isinstance(sandbox_res, dict) or not sandbox_res.get("ok"):
+            err = (
+                sandbox_res.get("error", "sandbox validation failed")
+                if isinstance(sandbox_res, dict)
+                else "sandbox validation failed"
+            )
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(err))
+
     @app.post(
         "/plugins",
         response_model=ChatResponse,
         dependencies=[Depends(_require_api_key)],
     )
     def plugin_add(req: PluginAddRequest) -> ChatResponse:
-        config = PluginConfig(**req.plugin)
+        try:
+            plugin_cfg = PluginConfig(**req.plugin)
+        except (ValidationError, ValueError, TypeError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+            ) from exc
+        _sandbox_validate_plugin(plugin_cfg)
         if req.dry_run:
-            try:
-                PluginManager.validate_module(config.module)
-                return _to_response(ChatResult(reply=f"Dry run OK for {config.name}"))
-            except Exception as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
-                ) from exc
+            return _to_response(ChatResult(reply=f"Dry run OK for {plugin_cfg.name}"))
         try:
             raw = command_handler.call(
                 method="plugin_add",
-                config=config,
+                config=plugin_cfg,
                 requires_chat_id=False,
                 catch=False,
             )
             return _to_response(raw)
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+            ) from exc
+        except ConfigPersistenceError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+            ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -97,6 +148,7 @@ def register_plugins(
     )
     def plugin_sandbox(req: PluginSandboxRequest) -> ChatResponse:
         try:
+            _validate_module_name(req.module)
             raw = command_handler.call(
                 method="plugin_sandbox",
                 module=req.module,
@@ -104,6 +156,10 @@ def register_plugins(
                 requires_chat_id=False,
                 catch=False,
             )
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+            ) from exc
         except Exception as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
         return _to_response(ChatResult(reply=json.dumps(raw, ensure_ascii=False)))
@@ -127,6 +183,14 @@ def register_plugins(
                 catch=False,
             )
             return _to_response(ChatResult(reply=json.dumps(raw, ensure_ascii=False)))
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+            ) from exc
+        except ConfigPersistenceError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+            ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -144,6 +208,10 @@ def register_plugins(
                 catch=False,
             )
             return _to_response(raw)
+        except ConfigPersistenceError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+            ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -159,38 +227,37 @@ def register_plugins(
             # Validate the merged config before mutating runtime state.
             merged = dict(req.plugin)
             merged["name"] = name
-            config = PluginConfig(**merged)
-        except (ValueError, TypeError) as exc:
+            plugin_cfg = PluginConfig(**merged)
+        except (ValidationError, ValueError, TypeError) as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
             ) from exc
+        _sandbox_validate_plugin(plugin_cfg)
         if req.dry_run:
-            try:
-                PluginManager.validate_module(config.module)
-                return _to_response(ChatResult(reply=f"Dry run OK for {name}"))
-            except Exception as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
-                ) from exc
-        # Validate the module before applying the update.
-        try:
-            PluginManager.validate_module(config.module)
-        except Exception as exc:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+            return _to_response(ChatResult(reply=f"Dry run OK for {name}"))
         # Merge via the existing update_plugins_config path, then reload.
         patch = {"plugins": [{"name": name, **req.plugin}]}
-        command_handler.call(
-            method="update_config",
-            patch=patch,
-            requires_chat_id=False,
-            catch=False,
-        )
-        command_handler.call(
-            method="plugin_reload",
-            name=name,
-            chat_id="0",  # chat_id is ignored by reload for modules
-            catch=False,
-        )
+        try:
+            command_handler.call(
+                method="update_config",
+                patch=patch,
+                requires_chat_id=False,
+                catch=False,
+            )
+            command_handler.call(
+                method="plugin_reload",
+                name=name,
+                chat_id="0",  # chat_id is ignored by reload for modules
+                catch=False,
+            )
+        except (ValidationError, ValueError, TypeError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+            ) from exc
+        except ConfigPersistenceError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+            ) from exc
         return _to_response(ChatResult(reply=f"Plugin {name} updated"))
 
     @app.post(
@@ -208,6 +275,10 @@ def register_plugins(
                 catch=False,
             )
             return _to_response(raw)
+        except ConfigPersistenceError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+            ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -225,6 +296,10 @@ def register_plugins(
                 catch=False,
             )
             return _to_response(raw)
+        except ConfigPersistenceError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+            ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 

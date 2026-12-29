@@ -668,6 +668,14 @@ def test_production_child_engine_config_is_dedicated_summarizer(tmp_path: Path) 
 
 def test_child_cwd_is_created_before_prompt(tmp_path: Path, monkeypatch) -> None:
     child = _ChildEngine()
+    existed_during_prompt: list[bool] = []
+    orig_prompt = child.prompt
+
+    def spy_prompt(request):
+        existed_during_prompt.append(request.cwd.is_dir())
+        return orig_prompt(request)
+
+    child.prompt = spy_prompt  # type: ignore[method-assign]
     runner, _queue, journal, _outbox, _incidents = _runner(tmp_path, child_engine=child)
     monkeypatch.setattr("httpx.get", lambda *a, **k: _Response())
     row = _row()
@@ -675,7 +683,8 @@ def test_child_cwd_is_created_before_prompt(tmp_path: Path, monkeypatch) -> None
     runner.run(row)
 
     assert child.requests
-    assert child.requests[0].cwd.is_dir()
+    assert existed_during_prompt == [True]
+    assert not child.requests[0].cwd.exists(), "temporary continuation cwd must be cleaned up"
     terminal = journal.terminal_outcome(row.id)
     assert terminal is not None
     assert terminal["evidence"]["child_report"]["cwd_created"] is True
@@ -864,3 +873,90 @@ def test_best_effort_transport_failure_does_not_invalidate_durable_acceptance(
 
     assert evidence["outbox_enqueue_error"] == "telegram unavailable"
     assert events.since("chat-1")["events"][0]["kind"] == "restart_continuation_report"
+
+
+def test_health_host_normalization(tmp_path: Path, monkeypatch) -> None:
+    from diploid_agent.runtime.continuation_runner import _normalize_health_host
+
+    for raw in ("", "0.0.0.0", "::", "[::]", "127.0.0.1", "::1", "[::1]"):
+        assert _normalize_health_host(raw) == "localhost"
+    assert _normalize_health_host("example.local") == "example.local"
+    assert _normalize_health_host("fe80::1") == "[fe80::1]"
+
+    seen_urls: list[str] = []
+
+    def fake_get(url, timeout=1.0):
+        seen_urls.append(url)
+        return _Response()
+
+    monkeypatch.setattr("httpx.get", fake_get)
+    runner, *_ = _runner(tmp_path)
+    runner._config.harness.listen_host = "::"
+    ok, _detail, evidence = runner._probe_health_endpoint()
+    assert ok is True
+    assert seen_urls == ["http://localhost:4003/health"]
+    assert evidence["url"] == "http://localhost:4003/health"
+
+
+def test_continuation_child_engine_config_supports_agy(tmp_path: Path) -> None:
+    from diploid_agent.acp_client.substrate import AgySubstrateProfile
+
+    agent_bin = tmp_path / "agy-bin"
+    agent_bin.write_text("#!/bin/sh\n")
+    agent_bin.chmod(0o755)
+    seat_root = tmp_path / "seat"
+    seat_root.mkdir()
+    config = EngineConfig(
+        bin=str(agent_bin),
+        model="agy-model-1",
+        substrate={
+            "kind": "agy",
+            "state_layout": "isolated-seat",
+            "seat_root": seat_root,
+        },
+    )
+    child_cfg = continuation_child_engine_config(config)
+    assert "--agent-type" not in child_cfg.start_args
+    assert "summarizer" not in child_cfg.start_args
+    assert child_cfg.start_args == continuation_child_start_args(config.model, substrate_kind="agy")
+    assert child_cfg.acp_ephemeral_data_home is True
+    # Call validate_start_args without __init__ so the test stays portable on
+    # Windows (where SubstrateHome requires POSIX passwd lookup).
+    AgySubstrateProfile.validate_start_args(
+        object.__new__(AgySubstrateProfile),
+        child_cfg.start_args,
+    )
+
+
+def test_mcp_probe_terminates_server_that_stays_open_after_tools_list(tmp_path: Path) -> None:
+    stay_open_code = """
+import json, sys, time
+for _ in range(3):
+    line = sys.stdin.readline()
+    if not line:
+        break
+    req = json.loads(line)
+    method = req.get("method")
+    req_id = req.get("id")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "stay-open", "version": "0"}}}), flush=True)
+    elif method == "tools/list":
+        print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"tools": [{"name": "live_tool"}]}}), flush=True)
+time.sleep(30)
+"""
+    runner, *_ = _runner(tmp_path)
+    started = time.monotonic()
+    evidence = runner._probe_one_mcp_server(
+        {
+            "name": "stay-open",
+            "command": sys.executable,
+            "args": ["-c", stay_open_code],
+            "env": [],
+        },
+        "chat-1",
+        timeout=10.0,
+    )
+    elapsed = time.monotonic() - started
+    assert "error" not in evidence, evidence
+    assert evidence["tools"] == ["live_tool"]
+    assert elapsed < 5.0

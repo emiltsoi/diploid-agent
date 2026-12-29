@@ -138,3 +138,37 @@ def test_get_wake_quarantine(tmp_path: Path, monkeypatch) -> None:
     assert rows[0]["id"] == "wq1"
     assert rows[0]["last_error"] == "poison"
     assert runtime.wake_queue.get(e.id) is None
+
+
+def test_post_wake_draining_and_retry_replies_return_503_and_keep_event(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from diploid_agent.models import ChatResult, WakeEvent
+    from diploid_agent.runtime.lifecycle import _WAKE_RETRY_REPLIES
+
+    runtime = AgentRuntime(_make_config(tmp_path))
+    runtime.engine = FakeEngine()
+    app = create_app(_make_config(tmp_path), runtime)
+    client = TestClient(app)
+
+    draining_reply = (
+        "The service is draining for a restart; please send your message again in a moment."
+    )
+    for idx, reply in enumerate([draining_reply, *sorted(_WAKE_RETRY_REPLIES)]):
+        event = runtime.wake_queue.enqueue(
+            WakeEvent(
+                id=f"wr-{idx}",
+                chat_id="chat-1",
+                reason="timer",
+                priority=1,
+                scheduled_at=0.0,
+                created_at=0.0,
+                ready=True,
+            )
+        )
+        monkeypatch.setattr(runtime, "wake", lambda *a, _r=reply, **k: ChatResult(reply=_r))
+        resp = client.post(
+            "/wake", json={"chat_id": "chat-1", "reason": "timer", "event_id": event.id}
+        )
+        assert resp.status_code == 503
+        assert runtime.wake_queue.get(event.id) is not None

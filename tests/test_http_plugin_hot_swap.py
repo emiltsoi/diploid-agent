@@ -190,3 +190,62 @@ def test_unknown_plugin_operations(client: TestClient) -> None:
         ).status_code
         == 400
     )
+
+
+def test_plugin_add_validation_and_persistence_errors(client: TestClient, monkeypatch) -> None:
+    from diploid_agent.config import ConfigPersistenceError
+
+    # Pydantic ValidationError (bad state_file) -> 422
+    resp = client.post(
+        "/plugins",
+        json={"plugin": {"name": "bad_state", "state_file": "../escape.json"}},
+    )
+    assert resp.status_code == 422
+
+    # Unsafe module name rejected even when dry_run=False
+    resp = client.post(
+        "/plugins",
+        json={"plugin": {"name": "bad_mod", "module": "os/../evil"}, "dry_run": False},
+    )
+    assert resp.status_code == 400
+
+    # ConfigPersistenceError -> 503
+    runtime = client.app.state.runtime  # type: ignore[attr-defined]
+    monkeypatch.setattr(
+        runtime,
+        "plugin_add",
+        lambda *a, **k: (_ for _ in ()).throw(ConfigPersistenceError("disk full")),
+    )
+    resp = client.post("/plugins", json={"plugin": {"name": "ok_plugin", "enabled": True}})
+    assert resp.status_code == 503
+
+
+def test_plugin_dry_run_uses_sandbox_subprocess(client: TestClient, monkeypatch) -> None:
+    calls: list[str] = []
+    runtime = client.app.state.runtime  # type: ignore[attr-defined]
+
+    def fake_sandbox(module: str, plugin=None):
+        calls.append(module)
+        return {"ok": True, "module": module}
+
+    monkeypatch.setattr(runtime, "plugin_sandbox", fake_sandbox)
+    resp = client.post(
+        "/plugins",
+        json={
+            "plugin": {"name": "cand", "module": "diploid_plugins.self_state"},
+            "dry_run": True,
+        },
+    )
+    assert resp.status_code == 200
+    assert calls == ["diploid_plugins.self_state"]
+
+    resp = client.patch(
+        "/plugins/continuity",
+        json={
+            "name": "continuity",
+            "plugin": {"module": "diploid_plugins.continuity"},
+            "dry_run": True,
+        },
+    )
+    assert resp.status_code == 200
+    assert calls == ["diploid_plugins.self_state", "diploid_plugins.continuity"]

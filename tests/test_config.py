@@ -967,3 +967,77 @@ def test_agy_mcp_review_due_is_non_denying() -> None:
     lifecycle = policy.evidence_summary()["grants"][0]["lifecycle"]
     assert lifecycle["review_due"] is True
     assert lifecycle["expired"] is False
+
+
+def test_config_env_overrides_secrets_env(tmp_path: Path, monkeypatch: Any) -> None:
+    config_path = tmp_path / "config.yaml"
+    secrets_path = tmp_path / "secrets.env"
+    secrets_path.write_text(
+        "WINDSURF_API_KEY=from-file-ws\nHARNESS_API_KEY=from-file-hk\nACP_API_KEY=from-file-acp\n"
+    )
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "persona": {"name": "test-pilot", "profile_root": str(tmp_path / "profile")},
+                "harness": None,
+            }
+        )
+    )
+    monkeypatch.setenv("WINDSURF_API_KEY", "from-env-ws")
+    monkeypatch.setenv("HARNESS_API_KEY", "from-env-hk")
+    monkeypatch.setenv("ACP_API_KEY", "from-env-acp")
+
+    cfg = Config.load(config_path, secrets_path)
+    assert cfg.secrets is not None
+    assert cfg.secrets.windsurf_api_key == "from-env-ws"
+    assert cfg.secrets.harness_api_key == "from-env-hk"
+    assert cfg.secrets.acp_api_key == "from-env-acp"
+
+
+def test_config_load_handles_null_yaml_sections(tmp_path: Path, monkeypatch: Any) -> None:
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "env-tg-tok")
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "persona:\n  name: test-pilot\n  profile_root: /tmp/profile\nharness:\n  telegram: null\n"
+    )
+    cfg = Config.load(config_path, tmp_path / "missing.env")
+    assert cfg.harness.telegram.token == "env-tg-tok"
+
+
+def test_secret_fields_have_repr_false() -> None:
+    from diploid_agent.config import HindsightConfig
+
+    tg = TelegramConfig(token="super-secret-tg", webhook_secret="super-secret-wh")
+    hs = HindsightConfig(api_key="super-secret-hs")
+    assert "super-secret-tg" not in repr(tg)
+    assert "super-secret-wh" not in repr(tg)
+    assert "super-secret-hs" not in repr(hs)
+
+
+@pytest.mark.parametrize(
+    "bad_state_file",
+    ["../escape.json", "/abs/file.json", "sub/file.json", "sub\\file.json", "a..b.json", ".", ""],
+)
+def test_plugin_config_rejects_traversal_state_file(bad_state_file: str) -> None:
+    from diploid_agent.config import PluginConfig
+
+    with pytest.raises(ValueError, match="bare filename"):
+        PluginConfig(name="p", state_file=bad_state_file)
+
+
+def test_config_numeric_bounds() -> None:
+    from diploid_agent.config import CronCallSpec, CronScheduleSpec, HarnessConfig
+
+    assert HarnessConfig(listen_port=8080, instance_ttl_seconds=10.0).listen_port == 8080
+    for bad_port in (0, -1, 65536):
+        with pytest.raises(ValueError):
+            HarnessConfig(listen_port=bad_port)
+    for bad_ttl in (0.0, -5.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError):
+            HarnessConfig(instance_ttl_seconds=bad_ttl)
+    for bad_every in (0.0, -1.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError):
+            CronScheduleSpec(every_seconds=bad_every)
+    for bad_timeout in (0.0, -1.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError):
+            CronCallSpec(type="script", command="echo ok", timeout_seconds=bad_timeout)
