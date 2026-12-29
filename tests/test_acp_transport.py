@@ -402,6 +402,9 @@ def test_agy_durable_home_spawn_env_and_argv_are_allowlisted(
     monkeypatch.setattr(
         "diploid_agent.acp_client.substrate_home._supports_sandbox_exec", lambda: True
     )
+    monkeypatch.setattr(
+        "diploid_agent.acp_client.substrate_home._sandbox_exec_exists", lambda: True
+    )
     transport = _make_transport()
     transport._loop = asyncio.new_event_loop()
     home_root = tmp_path / "seat"
@@ -449,6 +452,9 @@ def test_agy_shared_operator_spawn_env_and_argv_are_allowlisted(
 ) -> None:
     monkeypatch.setattr(
         "diploid_agent.acp_client.substrate_home._supports_sandbox_exec", lambda: True
+    )
+    monkeypatch.setattr(
+        "diploid_agent.acp_client.substrate_home._sandbox_exec_exists", lambda: True
     )
     transport = _make_transport()
     transport._loop = asyncio.new_event_loop()

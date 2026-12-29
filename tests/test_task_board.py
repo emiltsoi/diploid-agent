@@ -117,14 +117,14 @@ def test_board_sends_on_plan_creation(tmp_path: Path) -> None:
 
 
 def test_board_coalesces_burst_into_one_send(tmp_path: Path) -> None:
-    mgr, notifier, board = _make_board(tmp_path)
+    mgr, notifier, board = _make_board(tmp_path, coalesce=0.4)
     try:
         plan = mgr.create_plan("work", chat_id="123", tasks=[Task(name="a"), Task(name="b")])
         mgr.start_task(plan.id, plan.tasks[0].id)
         mgr.complete_task(plan.id, plan.tasks[0].id, result="ok")
         mgr.start_task(plan.id, plan.tasks[1].id)
         _wait_calls(notifier, 1)
-        time.sleep(0.2)
+        time.sleep(0.6)
         assert len(notifier.calls) == 1
         text = notifier.calls[0][1]
         assert "☑ a" in text
