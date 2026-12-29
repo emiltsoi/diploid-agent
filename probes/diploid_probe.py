@@ -106,7 +106,8 @@ class AcpTransport:
         # We need a custom handler for the prompt turn because the response to
         # the `session/prompt` request only contains the stop reason; the actual
         # assistant text arrives as `session/update` notifications.
-        prompt_id = self._next_id + 1
+        self._next_id += 1
+        prompt_id = self._next_id
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending[prompt_id] = future
 
@@ -141,6 +142,7 @@ class AcpTransport:
                 raise RuntimeError(f"session/prompt failed: {msg['error']}")
             result = msg.get("result", {})
         finally:
+            self._pending.pop(prompt_id, None)
             self._message_handler = None
 
         return {
@@ -161,18 +163,22 @@ class AcpTransport:
 
     _message_handler: Any | None = None
 
-    async def _call(self, method: str, params: Any) -> Any:
+    async def _call(self, method: str, params: Any, timeout: float = 30.0) -> Any:
         self._next_id += 1
+        req_id = self._next_id
         msg = {
             "jsonrpc": "2.0",
-            "id": self._next_id,
+            "id": req_id,
             "method": method,
             "params": params,
         }
-        future = asyncio.get_running_loop().create_future()
-        self._pending[self._next_id] = future
-        await self._send(msg)
-        resp = await future
+        future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._pending[req_id] = future
+        try:
+            await self._send(msg)
+            resp = await asyncio.wait_for(future, timeout=timeout)
+        finally:
+            self._pending.pop(req_id, None)
         if "error" in resp:
             raise RuntimeError(f"ACP error on {method}: {resp['error']}")
         return resp["result"]
@@ -187,36 +193,56 @@ class AcpTransport:
     async def _respond(self, req_id: int, result: Any) -> None:
         await self._send({"jsonrpc": "2.0", "id": req_id, "result": result})
 
+    async def _respond_error(self, req_id: int, code: int, message: str) -> None:
+        await self._send(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": code, "message": message},
+            }
+        )
+
+    def _fail_pending(self, exc: BaseException) -> None:
+        for future in self._pending.values():
+            if not future.done():
+                future.set_exception(exc)
+        self._pending.clear()
+
     async def _reader(self) -> None:
-        while True:
-            assert self.proc is not None and self.proc.stdout is not None
-            try:
-                line = await self.proc.stdout.readline()
-            except (OSError, ValueError):
-                break
-            if not line:
-                break
+        error = RuntimeError("ACP process closed stdout")
+        try:
+            while True:
+                assert self.proc is not None and self.proc.stdout is not None
+                try:
+                    line = await self.proc.stdout.readline()
+                except (OSError, ValueError) as exc:
+                    error = RuntimeError(f"ACP reader failed: {exc}")
+                    break
+                if not line:
+                    break
 
-            try:
-                msg = json.loads(line.decode())
-            except json.JSONDecodeError:
-                continue
+                try:
+                    msg = json.loads(line.decode())
+                except json.JSONDecodeError:
+                    continue
 
-            # Agent-to-client request (e.g. permission prompt).
-            if "method" in msg and "id" in msg:
-                await self._handle_request(msg)
-                continue
+                # Agent-to-client request (e.g. permission prompt).
+                if "method" in msg and "id" in msg:
+                    await self._handle_request(msg)
+                    continue
 
-            # Notification.
-            if "id" not in msg:
-                if self._message_handler is not None:
-                    self._message_handler(msg)
-                continue
+                # Notification.
+                if "id" not in msg:
+                    if self._message_handler is not None:
+                        self._message_handler(msg)
+                    continue
 
-            # Response to one of our calls.
-            future = self._pending.pop(msg["id"], None)
-            if future is not None and not future.done():
-                future.set_result(msg)
+                # Response to one of our calls.
+                future = self._pending.pop(msg["id"], None)
+                if future is not None and not future.done():
+                    future.set_result(msg)
+        finally:
+            self._fail_pending(error)
 
     async def _handle_request(self, msg: dict[str, Any]) -> None:
         method = msg["method"]
@@ -232,21 +258,18 @@ class AcpTransport:
             try:
                 text = Path(params["path"]).read_text()
             except (OSError, TypeError, ValueError) as exc:
-                await self._respond(req_id, {"error": {"code": -32000, "message": str(exc)}})
+                await self._respond_error(req_id, -32000, str(exc))
             else:
                 await self._respond(req_id, {"content": text})
         elif method == "fs/write_text_file":
             try:
                 Path(params["path"]).write_text(params["content"])
             except (OSError, TypeError, ValueError) as exc:
-                await self._respond(req_id, {"error": {"code": -32000, "message": str(exc)}})
+                await self._respond_error(req_id, -32000, str(exc))
             else:
                 await self._respond(req_id, None)
         else:
-            await self._respond(
-                req_id,
-                {"error": {"code": -32601, "message": f"Method not found: {method}"}},
-            )
+            await self._respond_error(req_id, -32601, f"Method not found: {method}")
 
 
 def main() -> int:

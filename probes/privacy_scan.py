@@ -62,7 +62,11 @@ FORBIDDEN_WORDS = _decode_terms(_FORBIDDEN_WORDS_B64)
 
 SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("telegram-bot-token", re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{30,}\b")),
-    ("openai-style-key", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")),
+    ("anthropic-key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b")),
+    ("openai-style-key", re.compile(r"\bsk-(?!ant-)[A-Za-z0-9_-]{20,}\b")),
+    ("google-api-key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("slack-token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{20,}\b")),
+    ("gitlab-token", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b")),
     ("github-token", re.compile(r"\b(?:ghp|github_pat)_[A-Za-z0-9_]{20,}\b")),
     ("bearer-token", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{20,}\b", re.IGNORECASE)),
     ("aws-access-key", re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")),
@@ -75,6 +79,11 @@ PRIVATE_IP = re.compile(
     r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"
 )
 LINUX_HOME_PATH = re.compile(r"/home/(?!USER(?:\b|/))[A-Za-z0-9._-]+")
+WINDOWS_HOME_PATH = re.compile(
+    r"(?i)\b[A-Z]:[\\/]+Users[\\/]+"
+    r"(?!USER(?:\b|[\\/])|Public(?:\b|[\\/])|Default(?:\b|[\\/])|demo(?:\b|[\\/]))"
+    r"[A-Za-z0-9._-]+"
+)
 
 
 @dataclass(frozen=True)
@@ -103,7 +112,7 @@ def scan_content(path: str, text: str) -> list[Finding]:
     findings: list[Finding] = []
     lowered = text.lower()
 
-    for term in FORBIDDEN_SUBSTRINGS:
+    for idx, term in enumerate(FORBIDDEN_SUBSTRINGS):
         start = 0
         while True:
             index = lowered.find(term, start)
@@ -113,16 +122,16 @@ def scan_content(path: str, text: str) -> list[Finding]:
             original = line.strip()
             term_in_line = term if term in line.lower() else text[index : index + len(term)]
             findings.append(
-                Finding(path, line_no, f"forbidden-term:{term}", _redact(original, term_in_line))
+                Finding(path, line_no, f"forbidden-term:sub#{idx}", _redact(original, term_in_line))
             )
             start = index + len(term)
 
-    for term in FORBIDDEN_WORDS:
+    for idx, term in enumerate(FORBIDDEN_WORDS):
         pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(term)}(?![A-Za-z0-9])", re.IGNORECASE)
         for match in pattern.finditer(text):
             line_no, line = _line_at(text, match.start())
             findings.append(
-                Finding(path, line_no, f"forbidden-term:{term}", _redact(line, match.group(0)))
+                Finding(path, line_no, f"forbidden-term:word#{idx}", _redact(line, match.group(0)))
             )
 
     for rule, pattern in SECRET_PATTERNS:
@@ -130,7 +139,11 @@ def scan_content(path: str, text: str) -> list[Finding]:
             line_no, line = _line_at(text, match.start())
             findings.append(Finding(path, line_no, rule, _redact(line, match.group(0))))
 
-    for rule, pattern in (("private-ip", PRIVATE_IP), ("linux-home-path", LINUX_HOME_PATH)):
+    for rule, pattern in (
+        ("private-ip", PRIVATE_IP),
+        ("linux-home-path", LINUX_HOME_PATH),
+        ("windows-home-path", WINDOWS_HOME_PATH),
+    ):
         for match in pattern.finditer(text):
             line_no, line = _line_at(text, match.start())
             findings.append(Finding(path, line_no, rule, _redact(line, match.group(0))))
@@ -141,6 +154,14 @@ def scan_content(path: str, text: str) -> list[Finding]:
 def scan_blob(path: str, data: bytes) -> list[Finding]:
     findings = scan_content(path, f"path:{path}\n")
     if len(data) > MAX_FILE_BYTES:
+        findings.append(
+            Finding(
+                path,
+                0,
+                "oversized-file-unscanned",
+                f"file size {len(data)} bytes exceeds MAX_FILE_BYTES ({MAX_FILE_BYTES})",
+            )
+        )
         return findings
     findings.extend(scan_content(path, data.decode("utf-8", errors="ignore")))
     return findings
@@ -202,9 +223,7 @@ def scan_tag_object(repo: Path, objectish: str) -> list[Finding]:
         return []
     raw = _git(repo, "cat-file", "tag", objectish)
     message = raw.split(b"\n\n", 1)[1] if b"\n\n" in raw else b""
-    return scan_content(
-        f"tag:{objectish[:12]}:message", message.decode("utf-8", errors="ignore")
-    )
+    return scan_content(f"tag:{objectish[:12]}:message", message.decode("utf-8", errors="ignore"))
 
 
 def scan_content_file(path: Path, label: str) -> list[Finding]:

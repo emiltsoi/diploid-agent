@@ -3,9 +3,19 @@
 from __future__ import annotations
 
 import json
+import sys
+import time
 from pathlib import Path
 
-from probes.agy_acp_probe import _canonical_sha, fixture_command, run_smoke_probe, sanitize
+import pytest
+
+from probes.agy_acp_probe import (
+    StdioAcpProbe,
+    _canonical_sha,
+    fixture_command,
+    run_smoke_probe,
+    sanitize,
+)
 
 
 def test_probe_fixture_emits_sanitized_capability_evidence(tmp_path: Path) -> None:
@@ -56,3 +66,31 @@ def test_probe_sanitizer_redacts_sensitive_nested_values_and_home() -> None:
     assert clean["nested"][1]["path"] == "<HOME>/scratch"
     assert clean["env"][0]["value"] == "visible"
     assert "secret-value" not in json.dumps(clean)
+
+
+def test_probe_times_out_on_hung_stdout(tmp_path: Path) -> None:
+    cmd = [sys.executable, "-c", "import time; time.sleep(10)"]
+    start = time.monotonic()
+    with (
+        StdioAcpProbe(cmd, tmp_path, timeout=0.3) as probe,
+        pytest.raises(TimeoutError, match="timed out waiting for initialize"),
+    ):
+        probe.request("initialize")
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0
+
+
+def test_probe_drains_large_stderr_without_deadlock(tmp_path: Path) -> None:
+    script = (
+        "import json, sys; "
+        "sys.stderr.write('x' * 262144); sys.stderr.flush(); "
+        "req = json.loads(sys.stdin.readline()); "
+        "print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': {'ok': True}}), flush=True)"
+    )
+    cmd = [sys.executable, "-c", script]
+    with StdioAcpProbe(cmd, tmp_path, timeout=5.0) as probe:
+        result = probe.request("initialize")
+        returncode, stderr = probe.close_process()
+    assert result == {"ok": True}
+    assert returncode == 0
+    assert len(stderr) == 262144
