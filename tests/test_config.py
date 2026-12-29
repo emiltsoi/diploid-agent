@@ -19,7 +19,8 @@ from diploid_agent.config import (
 )
 
 
-def test_config_loads_windsurf_api_key(tmp_path: Path) -> None:
+def test_config_loads_windsurf_api_key(tmp_path: Path, monkeypatch: Any) -> None:
+    monkeypatch.delenv("WINDSURF_API_KEY", raising=False)
     config_path = tmp_path / "config.yaml"
     secrets_path = tmp_path / "secrets.env"
     secrets_path.write_text("WINDSURF_API_KEY='test-key'\n")

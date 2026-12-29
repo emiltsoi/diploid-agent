@@ -304,11 +304,18 @@ def test_atomic_replace_missing_src_raises(tmp_path) -> None:
 def test_fsync_dir_noop_on_windows(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(_compat, "IS_WINDOWS", True)
 
-    def fail(*_args, **_kwargs):
-        raise AssertionError("fsync_dir must not open or fsync directories on Windows")
+    real_open = os.open
 
-    monkeypatch.setattr(os, "open", fail)
-    monkeypatch.setattr(os, "fsync", fail)
+    def fake_open(*args, **kwargs):
+        if len(args) == 2 and not kwargs and Path(args[0]) == tmp_path:
+            raise AssertionError("fsync_dir must not open directories on Windows")
+        return real_open(*args, **kwargs)
+
+    def fake_fsync(fd):
+        raise AssertionError("fsync_dir must not fsync directories on Windows")
+
+    monkeypatch.setattr(os, "open", fake_open)
+    monkeypatch.setattr(os, "fsync", fake_fsync)
     assert fsync_dir(tmp_path) is None
 
 
@@ -316,7 +323,12 @@ def test_fsync_dir_posix_opens_fsyncs_and_closes(tmp_path: Path, monkeypatch) ->
     monkeypatch.setattr(_compat, "IS_WINDOWS", False)
     events: list[tuple] = []
 
-    def fake_open(path, flags):
+    real_open = os.open
+    real_close = os.close
+
+    def fake_open(path, flags, *args, **kwargs):
+        if args or kwargs:
+            return real_open(path, flags, *args, **kwargs)
         events.append(("open", path, flags))
         return 42
 
@@ -324,6 +336,8 @@ def test_fsync_dir_posix_opens_fsyncs_and_closes(tmp_path: Path, monkeypatch) ->
         events.append(("fsync", fd))
 
     def fake_close(fd):
+        if fd != 42:
+            return real_close(fd)
         events.append(("close", fd))
 
     monkeypatch.setattr(os, "open", fake_open)
@@ -342,13 +356,27 @@ def test_fsync_dir_posix_closes_fd_on_error(tmp_path: Path, monkeypatch) -> None
     monkeypatch.setattr(_compat, "IS_WINDOWS", False)
     closed: list[int] = []
 
-    monkeypatch.setattr(os, "open", lambda _path, _flags: 99)
+    real_open = os.open
+    real_close = os.close
+
+    def fake_open(path, flags, *args, **kwargs):
+        if args or kwargs:
+            return real_open(path, flags, *args, **kwargs)
+        return 99
+
+    monkeypatch.setattr(os, "open", fake_open)
 
     def boom(_fd):
         raise OSError("fsync failed")
 
     monkeypatch.setattr(os, "fsync", boom)
-    monkeypatch.setattr(os, "close", closed.append)
+
+    def fake_close(fd):
+        if fd != 99:
+            return real_close(fd)
+        closed.append(fd)
+
+    monkeypatch.setattr(os, "close", fake_close)
 
     with pytest.raises(OSError, match="fsync failed"):
         fsync_dir(tmp_path)

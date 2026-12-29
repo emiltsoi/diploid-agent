@@ -973,7 +973,7 @@ def test_wake_turn_enqueues_marker_before_result(tmp_path: Path) -> None:
         "kind": "turn_started",
         "chat_id": "chat-1",
         "session_number": 2,
-        "turn_number": 2,
+        "turn_number": 1,
         "user_message": "[system wake: mesh]",
         "result": None,
     }

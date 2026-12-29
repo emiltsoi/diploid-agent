@@ -513,9 +513,9 @@ def test_substrate_home_rejects_wrong_uid_on_posix(
 
     real_lstat = os.lstat
 
-    def fake_lstat(path: Any) -> os.stat_result:
-        st = real_lstat(path)
-        if Path(path) == home.profile_path:
+    def fake_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        st = real_lstat(path, *args, **kwargs)
+        if not kwargs.get("dir_fd") and Path(path) == home.profile_path:
             values = list(st)
             values[4] = os.getuid() + 1
             return os.stat_result(values)

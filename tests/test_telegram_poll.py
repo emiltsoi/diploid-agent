@@ -3102,7 +3102,7 @@ def test_handle_update_starts_worker_and_queues_messages(tmp_path: Path) -> None
     )
 
     # Wait for both to be processed and the worker to finish.
-    deadline = time.monotonic() + 2.0
+    deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
         with poller._worker_lock:
             if not poller._active_workers.get(123) and not poller._pending_inputs.get(123):

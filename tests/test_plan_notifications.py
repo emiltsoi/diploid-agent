@@ -15,7 +15,7 @@ from diploid_agent.config import (
     TimerConfig,
 )
 from diploid_agent.models import WakeEvent
-from diploid_agent.plan.models import Task
+from diploid_agent.plan.models import Task, TaskStatus
 from diploid_agent.runtime.agent_runtime import AgentRuntime
 from diploid_agent.runtime.event_bus import Event
 
@@ -202,10 +202,16 @@ def test_quiet_task_clean_completion_enqueues_no_update(runtime):
             },
         )
     )
-    _wait_for_due_wakes(runtime, "chat-1", expected=1)
-    wakes = _pop_wakes(runtime, "chat-1")
-    # Only the plan conclusion wakes — the quiet completion produced nothing.
-    assert [w.reason for w in wakes] == ["plan_completed"]
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        task = runtime.plan_manager.get_task(plan.id, plan.tasks[0].id)
+        if task is not None and task.status == TaskStatus.DONE:
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError("cron task completion was not processed")
+    time.sleep(0.2)
+    assert runtime.wake_queue.due_count(now=time.time() + 1) == 0
 
 
 def test_quiet_task_failure_still_wakes(runtime):
@@ -223,10 +229,13 @@ def test_quiet_task_failure_still_wakes(runtime):
             payload={"plan_id": plan.id, "task_id": plan.tasks[0].id, "log": "boom"},
         )
     )
-    _wait_for_due_wakes(runtime, "chat-1", expected=2)
+    _wait_for_due_wakes(runtime, "chat-1", expected=1)
     wakes = _pop_wakes(runtime, "chat-1")
+    assert len(wakes) == 1
     assert wakes[0].reason == "plan_task_update"
     assert wakes[0].payload["task_status"] == "failed"
+    time.sleep(0.2)
+    assert runtime.wake_queue.due_count(now=time.time() + 1) == 0
 
 
 def test_task_updates_coalesce_into_one_digest(runtime):

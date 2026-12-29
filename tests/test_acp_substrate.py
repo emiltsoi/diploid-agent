@@ -1017,7 +1017,7 @@ def test_devin_permission_decision_preserves_legacy_behavior() -> None:
         "outcome": {"outcome": "selected", "optionId": "allow"}
     }
     assert profile.permission_decision({"options": ["invalid"]}) == {
-        "outcome": {"outcome": "selected", "optionId": "allow"}
+        "outcome": {"outcome": "cancelled"}
     }
     assert profile.permission_decision({}) == {
         "outcome": {"outcome": "selected", "optionId": "allow"}

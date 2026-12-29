@@ -962,9 +962,9 @@ def test_ensure_dir_and_wrap_reject_wrong_uid(
     profile = Path(rendered.spec_entry["profile_path"])
     real_lstat = os.lstat
 
-    def fake_lstat(path: Any) -> os.stat_result:
-        st = real_lstat(path)
-        if Path(path) == profile:
+    def fake_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        st = real_lstat(path, *args, **kwargs)
+        if not kwargs.get("dir_fd") and Path(path) == profile:
             values = list(st)
             values[4] = os.getuid() + 1
             return os.stat_result(values)
@@ -977,9 +977,9 @@ def test_ensure_dir_and_wrap_reject_wrong_uid(
     target_dir = tmp_path / "owned-check"
     target_dir.mkdir(mode=0o700)
 
-    def fake_dir_lstat(path: Any) -> os.stat_result:
-        st = real_lstat(path)
-        if Path(path) == target_dir:
+    def fake_dir_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        st = real_lstat(path, *args, **kwargs)
+        if not kwargs.get("dir_fd") and Path(path) == target_dir:
             values = list(st)
             values[4] = os.getuid() + 1
             return os.stat_result(values)

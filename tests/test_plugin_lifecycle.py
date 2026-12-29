@@ -327,7 +327,7 @@ def test_first_chatresult_wins_and_stops_chain(tmp_path: Path) -> None:
 
 
 def test_on_turn_error_notifies_on_exception(monkeypatch, tmp_path: Path) -> None:
-    """The on_turn_error notify hook is called when a turn raises."""
+    """The on_turn_error notify hook is called when an engine error ends the turn."""
     fixture_root = Path(__file__).parent / "fixtures" / "test-pilot"
     config = _make_config(tmp_path, fixture_root)
     harness = ConversationHarness(config)
@@ -346,8 +346,8 @@ def test_on_turn_error_notifies_on_exception(monkeypatch, tmp_path: Path) -> Non
 
     _install_plugin(harness, ErrorPlugin())
 
-    with pytest.raises(ValueError, match="boom"):
-        harness.process("chat-1", "hello")
+    result = harness.process("chat-1", "hello")
+    assert "Unexpected error: boom" in result.reply
 
     assert captured is not None
     assert captured.chat_id == "chat-1"

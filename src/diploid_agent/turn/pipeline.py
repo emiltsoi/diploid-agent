@@ -290,6 +290,7 @@ class TurnPipeline(TurnComponent):
                     with self._lock:
                         record.last_stop_reason = "error"
                         self.runtime.append_record(record)
+                self._emit_turn_error(chat_id, record, user_message, exc)
                 return ChatResult(
                     reply=f"Unexpected error: {exc}",
                     notice="The turn stopped due to an unexpected error.",
@@ -705,7 +706,7 @@ class TurnPipeline(TurnComponent):
         user_message: str,
         exc: Exception,
     ) -> None:
-        """Fire the on_turn_error plugin hook; caller re-raises."""
+        """Fire the on_turn_error plugin hook for a turn failure."""
         self.runtime._plugins.on_turn_error(
             chat_id,
             TurnErrorContext(
