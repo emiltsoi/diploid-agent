@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from diploid_agent._compat import fcntl
+from diploid_agent._compat import fcntl, fsync_dir
 
 
 @dataclass
@@ -56,11 +56,7 @@ class PluginIncidentStore:
             f.flush()
             os.fsync(f.fileno())
         if created:
-            dir_fd = os.open(self.path.parent, os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
+            fsync_dir(self.path.parent)
         return incident
 
     def record_if_absent(
@@ -106,11 +102,7 @@ class PluginIncidentStore:
                     f.flush()
                     os.fsync(f.fileno())
                 if created_file:
-                    dir_fd = os.open(self.path.parent, os.O_RDONLY)
-                    try:
-                        os.fsync(dir_fd)
-                    finally:
-                        os.close(dir_fd)
+                    fsync_dir(self.path.parent)
                 return incident, True
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)

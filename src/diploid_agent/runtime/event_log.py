@@ -20,6 +20,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from diploid_agent._compat import fsync_dir
+
 # Events are turn-granular, not chunk-granular — a few KB per day.
 _RING_MAX = 500
 
@@ -125,11 +127,7 @@ class EventLog:
                 f.write(json.dumps(event, ensure_ascii=False) + "\n")
                 f.flush()
                 os.fsync(f.fileno())
-            dir_fd = os.open(path.parent, os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
+            fsync_dir(path.parent)
             ring.append(event)
             self._cond.notify_all()
             return event

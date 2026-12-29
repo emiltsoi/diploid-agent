@@ -46,6 +46,7 @@ __all__ = [
     "IS_WINDOWS",
     "atomic_replace",
     "fcntl",
+    "fsync_dir",
     "getuid",
     "kill_process_tree",
     "pid_alive",
@@ -234,6 +235,21 @@ def atomic_replace(src, dst, *, attempts: int = 10, delay: float = 0.05) -> None
             time.sleep(delay * (i + 1))
 
 
+def fsync_dir(path: Path) -> None:
+    """Fsync a directory so file creation/rename entries are crash-durable.
+
+    Windows cannot ``os.open`` a directory with ``O_RDONLY`` (raises
+    ``PermissionError``); return immediately there.
+    """
+    if IS_WINDOWS:
+        return
+    dir_fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 def getuid() -> int:
     """os.getuid() or -1 where it doesn't exist (Windows)."""
     return os.getuid() if hasattr(os, "getuid") else -1
@@ -242,12 +258,14 @@ def getuid() -> int:
 def safe_dir_name(name: str) -> str:
     """Map a chat_id to a filesystem-safe directory name.
 
-    POSIX keeps the historic ``/``→``_`` mapping so existing session dirs
-    keep their names. Windows additionally strips NTFS-illegal characters —
+    Replaces both POSIX ``/`` and Windows ``\\`` separators with ``_`` and
+    strips NUL bytes on all platforms so existing POSIX session dirs keep
+    their historic names while traversal segments cannot escape the parent
+    directory. Windows additionally replaces NTFS-illegal characters —
     ``:`` alone makes ``mesh:hermes`` an ADS-syntax path — plus trailing
     dots/spaces and reserved device basenames (``CON``, ``COM3``, …).
     """
-    safe = name.replace("/", "_")
+    safe = name.replace("\x00", "").replace("/", "_").replace("\\", "_")
     if IS_WINDOWS:
         safe = (
             "".join("_" if ch in _WIN_ILLEGAL_CHARS or ord(ch) < 32 else ch for ch in safe).rstrip(
@@ -257,6 +275,8 @@ def safe_dir_name(name: str) -> str:
         )
         if safe.split(".", 1)[0].upper() in _WIN_RESERVED_NAMES:
             safe = "_" + safe
+    if not safe or all(ch == "." for ch in safe):
+        safe = "_" + safe
     return safe
 
 

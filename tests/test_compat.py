@@ -17,10 +17,12 @@ from pathlib import Path
 
 import pytest
 
+from diploid_agent import _compat
 from diploid_agent._compat import (
     IS_WINDOWS,
     atomic_replace,
     fcntl,
+    fsync_dir,
     getuid,
     kill_process_tree,
     pid_alive,
@@ -70,6 +72,46 @@ def test_safe_dir_name_windows_reserved_names() -> None:
     # non-reserved names containing reserved prefixes stay untouched
     assert safe_dir_name("converge") == "converge"
     assert safe_dir_name("com10") == "com10"  # only COM1-9 are reserved
+
+
+def test_safe_dir_name_blocks_traversal_and_nul(tmp_path: Path) -> None:
+    samples = [
+        "",
+        ".",
+        "..",
+        "...",
+        "../secret",
+        "..\\secret",
+        "\x00",
+        "a\\b",
+        "a\x00/b\x00\\c",
+        ".\x00.",
+    ]
+    root = tmp_path.resolve()
+    for raw in samples:
+        result = safe_dir_name(raw)
+        assert result != "", f"{raw!r} mapped to empty name"
+        assert "\x00" not in result
+        assert "/" not in result
+        assert "\\" not in result
+        assert not all(ch == "." for ch in result), f"{raw!r} mapped to dot-only {result!r}"
+        assert (root / result).resolve().parent == root, f"{raw!r} escaped root as {result!r}"
+    assert safe_dir_name("a\\b") == "a_b"
+    assert safe_dir_name("../secret") == ".._secret"
+    assert safe_dir_name("..\\secret") == ".._secret"
+    assert safe_dir_name("a\x00/b\x00\\c") == "a_b_c"
+
+
+def test_safe_dir_name_posix_branch_hardening(monkeypatch) -> None:
+    monkeypatch.setattr(_compat, "IS_WINDOWS", False)
+    assert safe_dir_name("") == "_"
+    assert safe_dir_name("\x00") == "_"
+    assert safe_dir_name(".") == "_."
+    assert safe_dir_name("..") == "_.."
+    assert safe_dir_name("...") == "_..."
+    assert safe_dir_name("../secret") == ".._secret"
+    assert safe_dir_name("..\\secret") == ".._secret"
+    assert safe_dir_name("mesh:hermes") == "mesh:hermes"
 
 
 # --------------------------------------------------------------------------
@@ -206,6 +248,60 @@ def test_atomic_replace_success(tmp_path) -> None:
 def test_atomic_replace_missing_src_raises(tmp_path) -> None:
     with pytest.raises(OSError):
         atomic_replace(tmp_path / "nope", tmp_path / "dst")
+
+
+def test_fsync_dir_noop_on_windows(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(_compat, "IS_WINDOWS", True)
+
+    def fail(*_args, **_kwargs):
+        raise AssertionError("fsync_dir must not open or fsync directories on Windows")
+
+    monkeypatch.setattr(os, "open", fail)
+    monkeypatch.setattr(os, "fsync", fail)
+    assert fsync_dir(tmp_path) is None
+
+
+def test_fsync_dir_posix_opens_fsyncs_and_closes(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(_compat, "IS_WINDOWS", False)
+    events: list[tuple] = []
+
+    def fake_open(path, flags):
+        events.append(("open", path, flags))
+        return 42
+
+    def fake_fsync(fd):
+        events.append(("fsync", fd))
+
+    def fake_close(fd):
+        events.append(("close", fd))
+
+    monkeypatch.setattr(os, "open", fake_open)
+    monkeypatch.setattr(os, "fsync", fake_fsync)
+    monkeypatch.setattr(os, "close", fake_close)
+
+    fsync_dir(tmp_path)
+    assert events == [
+        ("open", tmp_path, os.O_RDONLY),
+        ("fsync", 42),
+        ("close", 42),
+    ]
+
+
+def test_fsync_dir_posix_closes_fd_on_error(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(_compat, "IS_WINDOWS", False)
+    closed: list[int] = []
+
+    monkeypatch.setattr(os, "open", lambda _path, _flags: 99)
+
+    def boom(_fd):
+        raise OSError("fsync failed")
+
+    monkeypatch.setattr(os, "fsync", boom)
+    monkeypatch.setattr(os, "close", closed.append)
+
+    with pytest.raises(OSError, match="fsync failed"):
+        fsync_dir(tmp_path)
+    assert closed == [99]
 
 
 def test_getuid_returns_int() -> None:

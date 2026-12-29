@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
-from diploid_agent._compat import atomic_replace, fcntl
+from diploid_agent._compat import atomic_replace, fcntl, fsync_dir
 from diploid_agent.models import WakeEvent
 from diploid_agent.sanitize import sanitize_json_value
 
@@ -81,11 +81,7 @@ class WakeQueue:
             f.flush()
             os.fsync(f.fileno())
         atomic_replace(tmp, self._path)
-        dir_fd = os.open(self._path.parent, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        fsync_dir(self._path.parent)
 
     @contextmanager
     def _transaction(self):
@@ -439,11 +435,7 @@ class WakeQueue:
             f.write(json.dumps(row, default=str) + "\n")
             f.flush()
             os.fsync(f.fileno())
-        dir_fd = os.open(self._quarantine_path.parent, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        fsync_dir(self._quarantine_path.parent)
 
     def quarantined(self) -> list[dict]:
         """Read the dead-letter file. Returns [] when nothing quarantined."""
