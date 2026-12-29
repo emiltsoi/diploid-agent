@@ -249,6 +249,7 @@ class RuntimePlugins:
     def plugin_add(self, config: PluginConfig) -> ChatResult:
         result = self._plugins.add_plugin(config)
         self.config.harness.plugins = self._plugins._plugins
+        self._config_manager._plugins_overridden = True
         self._register_plugin_mcp_servers()
         self.context_builder.plugin_manager = self._plugins
         self._config_manager._save_runtime_overrides()
@@ -258,6 +259,7 @@ class RuntimePlugins:
     def plugin_remove(self, name: str) -> ChatResult:
         result = self._plugins.remove_plugin(name)
         self.config.harness.plugins = self._plugins._plugins
+        self._config_manager._plugins_overridden = True
         self._register_plugin_mcp_servers()
         self.context_builder.plugin_manager = self._plugins
         self._config_manager._save_runtime_overrides()
@@ -270,6 +272,7 @@ class RuntimePlugins:
         else:
             result = self._plugins.toggle_plugin(name, enabled)
             self.config.harness.plugins = self._plugins._plugins
+            self._config_manager._plugins_overridden = True
             self._register_plugin_mcp_servers()
             self.context_builder.plugin_manager = self._plugins
             self._config_manager._save_runtime_overrides()
@@ -279,6 +282,7 @@ class RuntimePlugins:
     def plugin_rollback(self, steps: int = 1) -> ChatResult:
         result = self._plugins.rollback(steps)
         self.config.harness.plugins = self._plugins._plugins
+        self._config_manager._plugins_overridden = True
         self._register_plugin_mcp_servers()
         self.context_builder.plugin_manager = self._plugins
         self._config_manager._save_runtime_overrides()

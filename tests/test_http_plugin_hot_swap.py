@@ -114,6 +114,7 @@ def test_plugin_dry_run_validates_module(client: TestClient) -> None:
                 "enabled": True,
                 "module": "diploid_plugins.self_state",
                 "prompt_slot": "self_state",
+                "state_file": "chat_self_state.md",
             },
             "dry_run": True,
         },
