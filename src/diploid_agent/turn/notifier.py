@@ -87,33 +87,45 @@ class _NotifyStream:
             self._update(status)
 
     def _update(self, status: dict[str, Any]) -> None:
+        message_text = status.get("message_text", "")
+        thought_text = status.get("thought_text", "")
         with self._lock:
+            if self._stop.is_set():
+                return
             now = time.monotonic()
             if now - self._last_edit < self.min_edit_interval:
                 return
-            message_text = status.get("message_text", "")
-            thought_text = status.get("thought_text", "")
-            edited = False
-            if (
-                message_text
+            reply_id = self._reply_id
+            thought_id = self._thought_id
+            need_reply = (
+                bool(message_text)
                 and message_text != self._last_text
-                and self._reply_id is not None
+                and reply_id is not None
                 and hasattr(self.notifier, "edit_message")
-            ):
-                self.notifier.edit_message(self.chat_id, self._reply_id, message_text)
-                self._last_text = message_text
-                edited = True
-            if (
-                thought_text
+            )
+            need_thought = (
+                bool(thought_text)
                 and thought_text != self._last_thought
-                and self._thought_id is not None
+                and thought_id is not None
                 and hasattr(self.notifier, "edit_message")
-            ):
-                self.notifier.edit_message(self.chat_id, self._thought_id, thought_text)
+            )
+            if not need_reply and not need_thought:
+                return
+
+        edited = False
+        if need_reply and not self._stop.is_set():
+            self.notifier.edit_message(self.chat_id, reply_id, message_text)
+            with self._lock:
+                self._last_text = message_text
+            edited = True
+        if need_thought and not self._stop.is_set():
+            self.notifier.edit_message(self.chat_id, thought_id, thought_text)
+            with self._lock:
                 self._last_thought = thought_text
-                edited = True
-            if edited:
-                self._last_edit = now
+            edited = True
+        if edited:
+            with self._lock:
+                self._last_edit = time.monotonic()
 
     def finish(self, chat_result: ChatResult) -> list[Any]:
         if not self.notify or self._reply_id is None:
@@ -129,9 +141,25 @@ class _NotifyStream:
         if hasattr(self.notifier, "end_typing"):
             self.notifier.end_typing(self.chat_id)
 
-        # If another continuation is already scheduled, keep the placeholder
-        # alive so the next _NotifyStream can reuse it.
+        # If another continuation is already scheduled, flush final text so
+        # progress is visible and keep the placeholder alive for the next
+        # _NotifyStream to reuse.
         if chat_result.continuation:
+            with self._lock:
+                if (
+                    chat_result.reply
+                    and self._reply_id is not None
+                    and chat_result.reply != self._last_text
+                    and hasattr(self.notifier, "edit_message")
+                ):
+                    self.notifier.edit_message(self.chat_id, self._reply_id, chat_result.reply)
+                    self._last_text = chat_result.reply
+                if (
+                    self._thought_id is not None
+                    and self._last_thought
+                    and hasattr(self.notifier, "edit_message")
+                ):
+                    self.notifier.edit_message(self.chat_id, self._thought_id, self._last_thought)
             return [self._reply_id] if self._reply_id is not None else []
 
         sent: list[Any] = []
@@ -187,6 +215,7 @@ class _OutboxHeartbeat:
         self.first_beat = first_beat
         self.beat_interval = beat_interval
         self._stop = threading.Event()
+        self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
@@ -200,7 +229,8 @@ class _OutboxHeartbeat:
         self._thread.start()
 
     def stop(self) -> None:
-        self._stop.set()
+        with self._lock:
+            self._stop.set()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=1.0)
 
@@ -227,7 +257,10 @@ class _OutboxHeartbeat:
                     notice="Send /stop to cancel this turn if you don't want to wait.",
                     transient=True,
                 )
-                self.runtime._enqueue_outbox(self.chat_id, chat_result)
+                with self._lock:
+                    if self._stop.is_set():
+                        break
+                    self.runtime._enqueue_outbox(self.chat_id, chat_result)
 
             if self._stop.wait(timeout=self.beat_interval):
                 break

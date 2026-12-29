@@ -247,3 +247,109 @@ def test_reconcile_logs_unaccounted_prefix() -> None:
     assert len(diverged) == 1
     assert diverged[0][1]["detail"]["reason"] == "unaccounted_prefix"
     assert diverged[0][1]["detail"]["skipped_users"] == ["foreign turn"]
+
+
+def test_reconstruct_turns_handles_non_chunk_kinds_and_guards_content() -> None:
+    updates = [
+        {
+            "sessionUpdate": "user_message",
+            "content": [{"type": "text", "text": "hi "}, "bad", {"type": "image", "text": "skip"}],
+        },
+        {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": None}},
+        {"sessionUpdate": "user_message_chunk", "content": {"text": "there"}},
+        {"sessionUpdate": "agent_message", "content": {"type": "text", "text": "ok "}},
+        {"sessionUpdate": "agent_message_chunk", "content": {"text": None}},
+        {"sessionUpdate": "agent_message_chunk", "content": [{"type": "text", "text": "done"}]},
+    ]
+    turns = TurnReconcile.reconstruct_turns(updates)
+    assert [(t.user, t.assistant) for t in turns] == [("hi there", "ok done")]
+
+
+def test_reconcile_matches_diploid_wrapped_and_reply_quoted_prompts() -> None:
+    anchor = "You are pilot. Your full identity is in:\n- SOUL.md\nFollow them."
+    wrapped_1 = f"{anchor}\n\n## Current memory (MEMORY.md)\n\nfacts\n\nfirst question"
+    wrapped_2 = (
+        f"{anchor}\n\n[In reply to the assistant's earlier message:]\nprior\n\n"
+        "[Your new message:]\nsecond question"
+    )
+    backend = _FakeBackend(
+        entries=[
+            {"role": "user", "content": "first question"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "second question"},
+            {"role": "assistant", "content": "a2"},
+        ]
+    )
+    updates = [
+        _update("user_message_chunk", wrapped_1),
+        _update("agent_message_chunk", "a1"),
+        _update("user_message_chunk", wrapped_2),
+        _update("agent_message_chunk", "a2"),
+        _update("user_message_chunk", "gui follow-up"),
+        _update("agent_message_chunk", "gui reply"),
+    ]
+    runtime = _FakeRuntime(backend, updates)
+    runtime.lifecycle_log = _FakeLifecycle()
+    appended_records: list[SessionRecord] = []
+    runtime.append_record = appended_records.append  # type: ignore[attr-defined]
+    recon = TurnReconcile(_FakeController(runtime))
+    rec = _record()
+
+    report = recon.reconcile_after_resume("peer:devin", "liberating-sulfur", rec)
+
+    assert report is not None
+    assert report.aligned is True
+    assert [(t.user, t.assistant) for t in report.external_turns] == [
+        ("gui follow-up", "gui reply")
+    ]
+    assert rec.external_turns == 1
+    assert appended_records == [rec]
+    assert [e for e in runtime.lifecycle_log.events if e[0] == "reconcile.diverged"] == []
+
+
+def test_reconcile_fallback_skips_diploid_wrapped_prompts() -> None:
+    anchor = "You are pilot. Your full identity is in:\n- SOUL.md\nFollow them."
+    backend = _FakeBackend(
+        entries=[
+            {"role": "user", "content": "unmatched-old"},
+            {"role": "assistant", "content": "a1"},
+        ]
+    )
+    updates = [
+        _update("user_message_chunk", f"{anchor}\n\nturn one"),
+        _update("agent_message_chunk", "a1"),
+        _update("user_message_chunk", f"{anchor}\n\nturn two"),
+        _update("agent_message_chunk", "a2"),
+        _update("user_message_chunk", "real external turn"),
+        _update("agent_message_chunk", "ext reply"),
+    ]
+    runtime = _FakeRuntime(backend, updates)
+    runtime.lifecycle_log = _FakeLifecycle()
+    recon = TurnReconcile(_FakeController(runtime))
+
+    report = recon.reconcile_after_resume("peer:devin", "liberating-sulfur", _record())
+
+    assert report is not None
+    assert [(t.user, t.assistant) for t in report.external_turns] == [
+        ("real external turn", "ext reply")
+    ]
+    assert backend.appended == [("real external turn", "ext reply", True)]
+    diverged = [e for e in runtime.lifecycle_log.events if e[0] == "reconcile.diverged"]
+    assert len(diverged) == 1
+    assert diverged[0][1]["detail"]["skipped_diploid"] == 1
+
+
+def test_reconcile_scopes_known_users_by_session_metadata() -> None:
+    backend = _FakeBackend(
+        entries=[
+            {"role": "user", "content": "old-s1", "session_number": 1},
+            {"role": "assistant", "content": "a0", "session_number": 1},
+            {"role": "user", "content": "s2-turn", "session_number": 2},
+            {"role": "assistant", "content": "a1", "session_number": 2},
+        ]
+    )
+    rec = _record()
+    rec.session_number = 2
+    rec.session_id = "sess-2"
+    known = TurnReconcile._known_users("chat-1", backend, record=rec)
+    assert known == ["s2-turn"]

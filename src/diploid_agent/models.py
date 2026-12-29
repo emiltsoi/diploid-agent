@@ -163,7 +163,18 @@ class ActiveTurn:
     last_side_effect: str = ""
     last_side_effect_at: float = 0.0
     side_effects: list[dict[str, Any]] = field(default_factory=list)
+    _thought_prefix_detected: bool = field(default=False, repr=False)
     _condition: threading.Condition = field(default_factory=threading.Condition, repr=False)
+
+    def reset_stream_buffers(self) -> None:
+        """Clear accumulated stream text and counters before a turn retry."""
+        self.message_text = ""
+        self.thought_text = ""
+        self.thought_prefix = ""
+        self.full_text = ""
+        self.thought_total = 0
+        self.full_text_offset = 0
+        self._thought_prefix_detected = False
 
     def __post_init__(self) -> None:
         if not self.current_intent:
@@ -210,15 +221,21 @@ class ActiveTurn:
         if not self.thought_total or not self.full_text:
             return False
         if self.thought_total <= MAX_THOUGHT_TEXT_CHARS:
-            return self.full_text.startswith(self.thought_text)
+            matched = self.full_text.startswith(self.thought_text)
+            if matched:
+                self._thought_prefix_detected = True
+            return matched
         prefix_start = self.full_text_offset
         prefix_end = min(MAX_THOUGHT_TEXT_CHARS, prefix_start + len(self.full_text))
         if prefix_end <= prefix_start:
-            return False
-        return (
+            return self._thought_prefix_detected
+        matched = (
             self.full_text[: prefix_end - prefix_start]
             == self.thought_prefix[prefix_start:prefix_end]
         )
+        if matched:
+            self._thought_prefix_detected = True
+        return matched
 
     def recompute_message_text(self) -> None:
         """Keep message_text as the part of full_text after the thought prefix.
@@ -232,7 +249,9 @@ class ActiveTurn:
         if not self.full_text:
             self.message_text = ""
             return
-        if self.thought_total > 0 and self.full_text_has_thought_prefix():
+        if self.thought_total > 0 and (
+            self.full_text_has_thought_prefix() or self._thought_prefix_detected
+        ):
             start = max(0, self.thought_total - self.full_text_offset)
             self.message_text = self.full_text[start:]
         else:
@@ -360,7 +379,7 @@ class PartialTurn:
             current_intent=active.current_intent,
             last_side_effect=active.last_side_effect,
             last_side_effect_at=active.last_side_effect_at,
-            side_effects=active.side_effects,
+            side_effects=list(active.side_effects),
         )
 
     @classmethod
@@ -383,9 +402,11 @@ class PartialTurn:
         }
         if any(v is not None and not isinstance(v, str) for v in text_fields.values()):
             return None
-        side_effects = data.get("side_effects") or []
-        if not isinstance(side_effects, list):
-            side_effects = []
+        raw_side_effects = data.get("side_effects") or []
+        if not isinstance(raw_side_effects, list):
+            side_effects: list[dict[str, Any]] = []
+        else:
+            side_effects = [e for e in raw_side_effects if isinstance(e, dict)]
         try:
             return cls(
                 chat_id=chat_id,

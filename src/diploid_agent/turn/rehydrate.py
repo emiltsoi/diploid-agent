@@ -19,6 +19,31 @@ logger = logging.getLogger(__name__)
 class TurnRehydrate(TurnComponent):
     """Recover from stale ACP sessions by resuming or re-creating them."""
 
+    def _mark_record_error(self, record: SessionRecord | None) -> None:
+        """Persist ``last_stop_reason = 'error'`` under the runtime lock."""
+        if record is None:
+            return
+        with self._lock:
+            record.last_stop_reason = "error"
+            append_record = getattr(self.runtime, "append_record", None)
+            if callable(append_record):
+                append_record(record)
+
+    def _is_fatal_error(self, exc: Exception) -> bool:
+        return self.runtime.engine.is_fatal_acp_error(exc) or (
+            not isinstance(exc, TimeoutError)
+            and self.runtime.engine.is_acp_error(exc)
+            and not self.runtime.engine.is_stale_session_error(exc)
+            and not self.runtime.engine.is_transport_error(exc)
+        )
+
+    def _reset_active_stream_buffers(self, chat_id: str) -> None:
+        """Clear partial stream buffers before retrying a turn attempt."""
+        with self._lock:
+            active = self.runtime._active_turns.get(chat_id)
+            if active is not None:
+                active.reset_stream_buffers()
+
     def _active_partial(self, chat_id: str) -> PartialTurn | None:
         """Return a PartialTurn snapshot of the in-flight turn, if any."""
         active: ActiveTurn | None = self.runtime._active_turns.get(chat_id)
@@ -135,11 +160,13 @@ class TurnRehydrate(TurnComponent):
                 )
 
         resumed_id: str | None = None
+        resume_attempted = False
         can_resume = allow_resume and self.controller.session._can_resume_record(
             chat_id, old_record
         )
         if self.runtime.config.engine.acp_resume_enabled and can_resume:
             assert old_record is not None  # can_resume implies a record with session_id
+            resume_attempted = True
             self.runtime._restore_plugin_states(chat_id)
             # After a transport restart the old session is likely gone from the
             # fresh child; give session/load a short budget instead of stalling
@@ -164,6 +191,18 @@ class TurnRehydrate(TurnComponent):
                     mcp_servers=self.runtime._mcp_skills._active_mcp_servers(chat_id),
                     timeout=resume_timeout,
                 )
+            except (RuntimeError, TimeoutError) as exc:
+                resumed_id = None
+                logger.warning("%s: ACP session resume failed for %s: %s", log_prefix, chat_id, exc)
+                if self.runtime.lifecycle_log is not None:
+                    self.runtime.lifecycle_log.write(
+                        "rehydrate.resume.failure",
+                        chat_id=chat_id,
+                        session_id=old_record.session_id,
+                        reason=rehydration_reason.value,
+                        detail={"error": str(exc), "resume_timeout": resume_timeout},
+                    )
+            else:
                 logger.warning("Resumed ACP session %s for %s", resumed_id, chat_id)
                 if self.runtime.lifecycle_log is not None:
                     self.runtime.lifecycle_log.write(
@@ -208,31 +247,56 @@ class TurnRehydrate(TurnComponent):
                     timeout=self.runtime.config.engine.timeout,
                     chat_id=chat_id,
                 )
-                result = self.runtime.call_engine_unlocked(
-                    self.runtime.engine.prompt,
-                    request,
-                    session_id=resumed_id,
-                    on_chunk=on_chunk,
-                    on_update=on_update,
-                )
-                return result, resumed_id, pctx
-            except (RuntimeError, TimeoutError) as exc:
-                logger.warning("%s: ACP session resume failed for %s: %s", log_prefix, chat_id, exc)
-                if self.runtime.lifecycle_log is not None:
-                    self.runtime.lifecycle_log.write(
-                        "rehydrate.resume.failure",
-                        chat_id=chat_id,
-                        session_id=old_record.session_id,
-                        reason=rehydration_reason.value,
-                        detail={"error": str(exc), "resume_timeout": resume_timeout},
+                self._reset_active_stream_buffers(chat_id)
+                try:
+                    result = self.runtime.call_engine_unlocked(
+                        self.runtime.engine.prompt,
+                        request,
+                        session_id=resumed_id,
+                        on_chunk=on_chunk,
+                        on_update=on_update,
                     )
+                    return result, resumed_id, pctx
+                except (RuntimeError, TimeoutError) as exc:
+                    if self._is_fatal_error(exc):
+                        logger.exception(
+                            "Unrecoverable ACP error prompting resumed session for %s", chat_id
+                        )
+                        self._mark_record_error(old_record)
+                        if self.runtime.lifecycle_log is not None:
+                            self.runtime.lifecycle_log.write(
+                                "rehydrate.resume.prompt_error",
+                                chat_id=chat_id,
+                                session_id=resumed_id,
+                                reason=rehydration_reason.value,
+                                detail={"error": str(exc)},
+                            )
+                        return ChatResult(
+                            reply=f"Could not continue: {exc}",
+                            notice="An ACP configuration error prevented the turn from completing.",
+                        )
+                    logger.warning(
+                        "%s: prompt failed on resumed session %s for %s: %s",
+                        log_prefix,
+                        resumed_id,
+                        chat_id,
+                        exc,
+                    )
+                    if self.runtime.lifecycle_log is not None:
+                        self.runtime.lifecycle_log.write(
+                            "rehydrate.resume.prompt_failure",
+                            chat_id=chat_id,
+                            session_id=resumed_id,
+                            reason=rehydration_reason.value,
+                            detail={"error": str(exc)},
+                        )
 
-        # If resume failed or was skipped, probe the old ACP session directly.
-        # A live session can be reused without running prompt rehydration —
-        # but only when the record passed consistency checks; a session that
-        # failed them (e.g. skills drift, prior timeout) must not be revived.
+        # If resume was not attempted and we did not just restart the transport,
+        # probe the old ACP session directly. Skip session_alive when the
+        # transport was just restarted for a stall or when resume_session
+        # already failed — the fresh/unreachable child won't have it live.
         # can_resume implies old_record carries a session_id.
-        if can_resume and not resumed_id:
+        if can_resume and not resumed_id and not restart_first and not resume_attempted:
             try:
                 logger.warning(
                     "%s; probing ACP session %s for %s",
@@ -290,14 +354,49 @@ class TurnRehydrate(TurnComponent):
                     timeout=self.runtime.config.engine.timeout,
                     chat_id=chat_id,
                 )
-                result = self.runtime.call_engine_unlocked(
-                    self.runtime.engine.prompt,
-                    request,
-                    session_id=old_record.session_id,
-                    on_chunk=on_chunk,
-                    on_update=on_update,
-                )
-                return result, old_record.session_id, pctx
+                self._reset_active_stream_buffers(chat_id)
+                try:
+                    result = self.runtime.call_engine_unlocked(
+                        self.runtime.engine.prompt,
+                        request,
+                        session_id=old_record.session_id,
+                        on_chunk=on_chunk,
+                        on_update=on_update,
+                    )
+                    return result, old_record.session_id, pctx
+                except (RuntimeError, TimeoutError) as exc:
+                    if self._is_fatal_error(exc):
+                        logger.exception(
+                            "Unrecoverable ACP error prompting live session for %s", chat_id
+                        )
+                        self._mark_record_error(old_record)
+                        if self.runtime.lifecycle_log is not None:
+                            self.runtime.lifecycle_log.write(
+                                "rehydrate.session_alive.error",
+                                chat_id=chat_id,
+                                session_id=old_record.session_id,
+                                reason=rehydration_reason.value,
+                                detail={"error": str(exc)},
+                            )
+                        return ChatResult(
+                            reply=f"Could not continue: {exc}",
+                            notice="An ACP configuration error prevented the turn from completing.",
+                        )
+                    logger.warning(
+                        "%s: prompt failed on live session %s for %s: %s",
+                        log_prefix,
+                        old_record.session_id,
+                        chat_id,
+                        exc,
+                    )
+                    if self.runtime.lifecycle_log is not None:
+                        self.runtime.lifecycle_log.write(
+                            "rehydrate.session_alive.failure",
+                            chat_id=chat_id,
+                            session_id=old_record.session_id,
+                            reason=rehydration_reason.value,
+                            detail={"error": str(exc)},
+                        )
 
         self.runtime._restore_plugin_states(chat_id)
         pctx = self.runtime.context_builder.build_first(
@@ -318,6 +417,7 @@ class TurnRehydrate(TurnComponent):
         model = pctx.model or use_model
 
         for attempt in range(2):
+            self._reset_active_stream_buffers(chat_id)
             try:
                 result, session_id = self.runtime.call_engine_unlocked(
                     self.runtime._prompts._start_new_session,
@@ -336,17 +436,11 @@ class TurnRehydrate(TurnComponent):
                     )
                 return result, session_id, pctx
             except (RuntimeError, TimeoutError) as exc:
-                if self.runtime.engine.is_fatal_acp_error(exc) or (
-                    not isinstance(exc, TimeoutError)
-                    and self.runtime.engine.is_acp_error(exc)
-                    and not self.runtime.engine.is_stale_session_error(exc)
-                    and not self.runtime.engine.is_transport_error(exc)
-                ):
+                if self._is_fatal_error(exc):
                     logger.exception(
                         "Unrecoverable ACP error during %s for %s", log_prefix, chat_id
                     )
-                    if old_record is not None:
-                        old_record.last_stop_reason = "error"
+                    self._mark_record_error(old_record)
                     if self.runtime.lifecycle_log is not None:
                         self.runtime.lifecycle_log.write(
                             "rehydrate.new_session.error",
@@ -374,8 +468,7 @@ class TurnRehydrate(TurnComponent):
                         self.runtime._record_restart_memory(chat_id, reason=log_prefix)
                     except Exception:
                         logger.exception("Failed to restart ACP transport for %s", chat_id)
-                        if old_record is not None:
-                            old_record.last_stop_reason = "error"
+                        self._mark_record_error(old_record)
                         if self.runtime.lifecycle_log is not None:
                             self.runtime.lifecycle_log.write(
                                 "rehydrate.transport_restart_failure",
@@ -392,8 +485,14 @@ class TurnRehydrate(TurnComponent):
                 logger.error(
                     "%s: ACP transport still unresponsive for %s after retry", log_prefix, chat_id
                 )
-                if old_record is not None:
-                    old_record.last_stop_reason = "error"
+                self._mark_record_error(old_record)
+                if self.runtime.lifecycle_log is not None:
+                    self.runtime.lifecycle_log.write(
+                        "rehydrate.new_session.exhausted",
+                        chat_id=chat_id,
+                        reason=rehydration_reason.value,
+                        detail={"error": str(exc), "attempts": attempt + 1},
+                    )
                 return ChatResult(
                     reply="The ACP transport is not responding after multiple attempts.",
                     notice="Please check the agent configuration and try again.",

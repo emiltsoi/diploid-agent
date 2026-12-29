@@ -1477,7 +1477,7 @@ def test_new_session_uses_enabled_mcp_servers(monkeypatch, tmp_path: Path) -> No
             "name": "github",
             "command": "npx",
             "args": ["-y", "@modelcontextprotocol/server-github"],
-            "env": ["HARNESS_URL=http://127.0.0.1:4003"],
+            "env": ["HARNESS_URL=http://localhost:4003"],
         }
     ]
 
@@ -2268,3 +2268,338 @@ def test_first_prompt_includes_chat_memory_block(monkeypatch, tmp_path: Path) ->
     assert "## Chat memory" in prompts[0]
     assert "### On disk" in prompts[0]
     assert "Postgres" in prompts[0]
+
+
+def _make_portable_runtime(tmp_path: Path):
+    import sys
+
+    from diploid_agent.engine import TurnResult
+    from diploid_agent.runtime.agent_runtime import AgentRuntime
+
+    fixture_root = Path(__file__).parent / "fixtures" / "test-pilot"
+    config = Config(
+        diploid=DiploidConfig(bin=sys.executable, model="swe-1-7"),
+        persona=PersonaConfig(
+            name="test-pilot",
+            profile_root=fixture_root,
+            fleet_root=tmp_path / "fleet",
+        ),
+        harness=HarnessConfig(
+            sessions_root=tmp_path / "sessions",
+            session_store_path=tmp_path / "sessions.jsonl",
+            memory={"backend": "file"},  # type: ignore[arg-type]
+        ),
+        secrets=Secrets(WINDSURF_API_KEY="test-key"),
+    )
+    runtime = AgentRuntime(config)
+
+    class _FakeEngine:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str | None]] = []
+            self.restarts: int = 0
+            self.alive_calls: int = 0
+            self.resume_calls: int = 0
+            self.context_usage: dict[str, Any] | None = None
+
+        def prompt(self, request, *, session_id=None, on_chunk=None, on_update=None):
+            self.calls.append(("prompt", session_id))
+            return TurnResult(reply="ok", session_id=session_id or "s-new")
+
+        def resume_session(self, session_id, **kwargs):
+            self.resume_calls += 1
+            self.calls.append(("resume", session_id))
+            return session_id
+
+        def session_alive(self, session_id):
+            self.alive_calls += 1
+            return False
+
+        def restart(self, reason=None, chat_id=None):
+            self.restarts += 1
+
+        def drain_session_replay(self, session_id):
+            return []
+
+        def latest_context_usage(self, session_id):
+            return self.context_usage
+
+        def list_models(self):
+            return ["swe-1-7", "swe-2-high"]
+
+        def is_stale_session_error(self, exc):
+            return isinstance(exc, AcpSessionStaleError)
+
+        def is_transport_error(self, exc):
+            return False
+
+        def is_acp_error(self, exc):
+            return isinstance(exc, AcpModelError)
+
+        def is_fatal_acp_error(self, exc):
+            return isinstance(exc, AcpModelError)
+
+        def close(self):
+            pass
+
+    fake = _FakeEngine()
+    runtime.engine = fake
+    return runtime, fake
+
+
+def test_process_cleans_active_turns_on_append_and_notifier_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    runtime, _fake = _make_portable_runtime(tmp_path)
+    try:
+        runtime.process("chat-wedge", "first")
+
+        # Failure inside append_record must not wedge _active_turns.
+        orig_append = runtime.append_record
+        monkeypatch.setattr(
+            runtime,
+            "append_record",
+            lambda rec: (_ for _ in ()).throw(OSError("disk full")),
+        )
+        with pytest.raises(OSError, match="disk full"):
+            runtime.process("chat-wedge", "second")
+        assert "chat-wedge" not in runtime._active_turns
+
+        # Failure inside notifier_stream.start must not wedge _active_turns.
+        monkeypatch.setattr(runtime, "append_record", orig_append)
+        from diploid_agent.turn.notifier import _NotifyStream
+
+        monkeypatch.setattr(
+            _NotifyStream,
+            "start",
+            lambda self: (_ for _ in ()).throw(RuntimeError("telegram boom")),
+        )
+        with pytest.raises(RuntimeError, match="telegram boom"):
+            runtime.process("chat-wedge", "third")
+        assert "chat-wedge" not in runtime._active_turns
+    finally:
+        runtime.shutdown()
+
+
+def test_process_delivers_early_error_chat_result(tmp_path: Path, monkeypatch) -> None:
+    runtime, fake = _make_portable_runtime(tmp_path)
+    try:
+        runtime.process("chat-early", "hello")
+        monkeypatch.setattr(type(runtime), "_outbox_delivery_enabled", property(lambda self: True))
+        delivered: list[ChatResult] = []
+        finished: list[ChatResult] = []
+        monkeypatch.setattr(runtime, "_deliver_chat_result", lambda cid, cr: delivered.append(cr))
+        from diploid_agent.turn.notifier import _NotifyStream
+
+        monkeypatch.setattr(_NotifyStream, "finish", lambda self, cr: finished.append(cr) or [])
+        monkeypatch.setattr(
+            fake,
+            "prompt",
+            lambda *a, **k: (_ for _ in ()).throw(
+                AcpModelError("session/prompt", {"code": -32002, "message": "model gone"})
+            ),
+        )
+
+        res = runtime.process("chat-early", "follow-up", notify=True)
+        assert "Could not continue" in res.reply
+        assert len(finished) == 1 and finished[0].reply == res.reply
+        assert len(delivered) == 1 and delivered[0].reply == res.reply
+        rec = runtime.active_record("chat-early")
+        assert rec is not None and rec.last_stop_reason == "error"
+    finally:
+        runtime.shutdown()
+
+
+def test_implicit_new_session_does_not_leak_pending_turn_number(tmp_path: Path) -> None:
+    runtime, _fake = _make_portable_runtime(tmp_path)
+    try:
+        r1 = runtime.process("chat-boundary", "first")
+        assert r1.session_number == 1 and r1.turn_number == 1
+        old_rec = runtime.active_record("chat-boundary")
+        assert old_rec is not None
+
+        r2 = runtime.process("chat-boundary", "switch", model="swe-2-high")
+        assert r2.session_number == 2
+        assert r2.turn_number == 1
+        assert old_rec.pending_turn_number is None
+    finally:
+        runtime.shutdown()
+
+
+def test_pipeline_rehydrate_propagates_prompt_chars_and_runs_after_hook(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from diploid_agent.engine import TurnResult
+
+    runtime, fake = _make_portable_runtime(tmp_path)
+    try:
+        runtime.process("chat-rehy", "hello")
+        after_calls: list[str] = []
+        monkeypatch.setattr(
+            runtime._plugins,
+            "after_engine_call",
+            lambda cid, ctx: after_calls.append(ctx.reply) or ctx,
+        )
+        call_n = [0]
+
+        def flaky_prompt(request, *, session_id=None, on_chunk=None, on_update=None):
+            call_n[0] += 1
+            if call_n[0] == 1:
+                raise AcpSessionStaleError("session/prompt", {"code": -32002, "message": "stale"})
+            return TurnResult(reply="recovered", session_id="s-2")
+
+        monkeypatch.setattr(fake, "prompt", flaky_prompt)
+        res = runtime.process("chat-rehy", "follow-up")
+        assert res.reply == "recovered"
+        assert after_calls == ["recovered"]
+        rec = runtime.active_record("chat-rehy")
+        assert rec is not None
+        assert rec.first_turn_metrics is not None
+        assert rec.first_turn_metrics["prompt_chars"] > 0
+    finally:
+        runtime.shutdown()
+
+
+def test_rehydrate_separates_resume_prompt_fatal_error_and_skips_alive_after_restart(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from diploid_agent.models import ActiveTurn
+
+    runtime, fake = _make_portable_runtime(tmp_path)
+    try:
+        runtime.config.engine.acp_resume_enabled = True
+        runtime.process("chat-rehy2", "hello")
+        rec = runtime.active_record("chat-rehy2")
+        assert rec is not None
+        events: list[tuple[str, dict[str, Any]]] = []
+        runtime.lifecycle_log = type(
+            "LC", (), {"write": lambda self, ev, **kw: events.append((ev, kw))}
+        )()
+
+        # 1) Resume succeeds, prompt raises fatal AcpModelError -> NOT resume.failure.
+        monkeypatch.setattr(
+            fake,
+            "prompt",
+            lambda *a, **k: (_ for _ in ()).throw(
+                AcpModelError("session/prompt", {"code": -32002, "message": "bad model"})
+            ),
+        )
+        runtime._active_turns["chat-rehy2"] = ActiveTurn("chat-rehy2", rec.session_id, "hi", 0.0)
+        ret = runtime.turn_controller.rehydrate._rehydrate(
+            "chat-rehy2",
+            "hi",
+            rec,
+            rec.model,
+            on_chunk=lambda t: None,
+            on_update=lambda u: None,
+        )
+        assert isinstance(ret, ChatResult)
+        assert "Could not continue" in ret.reply
+        names = [e[0] for e in events]
+        assert "rehydrate.resume.prompt_error" in names
+        assert "rehydrate.resume.failure" not in names
+        assert rec.last_stop_reason == "error"
+
+        # 2) restart_first=True with acp_resume_enabled=False skips session_alive.
+        runtime.config.engine.acp_resume_enabled = False
+        fake.alive_calls = 0
+        monkeypatch.setattr(
+            fake,
+            "prompt",
+            lambda *a, **k: (_ for _ in ()).throw(TimeoutError("stuck")),
+        )
+        events.clear()
+        ret2 = runtime.turn_controller.rehydrate._rehydrate(
+            "chat-rehy2",
+            "hi",
+            rec,
+            rec.model,
+            on_chunk=lambda t: None,
+            on_update=lambda u: None,
+            restart_first=True,
+        )
+        assert isinstance(ret2, ChatResult)
+        assert fake.alive_calls == 0
+        assert "rehydrate.new_session.exhausted" in [e[0] for e in events]
+    finally:
+        runtime._active_turns.pop("chat-rehy2", None)
+        runtime.shutdown()
+
+
+def test_pipeline_persists_context_usage_without_monotonic_field(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from diploid_agent.acp_client.types import ACP_CONTEXT_USAGE_SOURCE
+
+    runtime, fake = _make_portable_runtime(tmp_path)
+    try:
+        fake.context_usage = {
+            "session_id": "s-new",
+            "size": 100000,
+            "used": 12000,
+            "observed_at_wall": 1000.0,
+            "observed_at_monotonic": 42.5,
+            "transport_generation": 3,
+            "freshness": "fresh",
+            "staleness_reason": None,
+            "source": ACP_CONTEXT_USAGE_SOURCE,
+        }
+        monkeypatch.setattr(runtime, "_latest_server_context_usage", lambda sid: fake.context_usage)
+        runtime.process("chat-ctx", "hello")
+        rec = runtime.active_record("chat-ctx")
+        assert rec is not None
+        assert rec.server_context_usage is not None
+        assert "observed_at_monotonic" not in rec.server_context_usage
+        assert "transport_generation" not in rec.server_context_usage
+        assert rec.server_context_usage["used"] == 12000
+    finally:
+        runtime.shutdown()
+
+
+def test_pipeline_skips_manual_fold_consume_on_empty_partial_result(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import diploid_agent.turn.pipeline as pipeline_module
+    from diploid_agent.engine import TurnResult
+    from diploid_agent.manual_fold import pending_path
+
+    runtime, fake = _make_portable_runtime(tmp_path)
+    try:
+        runtime.process("chat-mf", "hello", model="swe-2-high")
+        parent = runtime.active_record("chat-mf")
+        assert parent is not None
+        assert parent.model == "swe-2-high"
+
+        chat_dir = runtime.chat_dir("chat-mf")
+        chat_dir.mkdir(parents=True, exist_ok=True)
+        (chat_dir / "chat_self_state.md").write_text("# self state\n\nsynthetic state\n")
+        (chat_dir / "chat_MEMORY.md").write_text("# chat memory\n\nsynthetic memory\n")
+        (chat_dir / "chat_PROMOTED.md").write_text("synthetic promoted\n")
+        (chat_dir / "chat_open_items.jsonl").write_text(
+            '{"status":"open","summary":"synthetic open item"}\n'
+        )
+        assert "Manual fold complete" in runtime.manual_fold("chat-mf").reply
+        assert pending_path(chat_dir).exists()
+
+        consume_calls: list[str] = []
+        orig_consume = pipeline_module.consume_pending_restoration
+        monkeypatch.setattr(
+            pipeline_module,
+            "consume_pending_restoration",
+            lambda d, fid: consume_calls.append(fid) or orig_consume(d, fid),
+        )
+        used_models: list[str | None] = []
+
+        def partial_prompt(request, *, session_id=None, on_chunk=None, on_update=None):
+            used_models.append(request.model)
+            return TurnResult(reply="", session_id="s-post", partial=True, stop_reason="timeout")
+
+        monkeypatch.setattr(fake, "prompt", partial_prompt)
+        res = runtime.process("chat-mf", "wake")
+        assert used_models == ["swe-2-high"]  # inherited model from control_plane_parent
+        assert consume_calls == []  # empty partial must NOT consume marker
+        assert pending_path(chat_dir).exists()
+        rec = runtime.active_record("chat-mf")
+        assert rec is not None and rec.parent == parent.session_number
+        assert "not marked completed" in (res.notice or "")
+    finally:
+        runtime.shutdown()

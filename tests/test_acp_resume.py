@@ -253,15 +253,18 @@ def test_resume_command_uses_acp_resume(monkeypatch, tmp_path: Path) -> None:
 
 
 def test_branch_command_uses_acp_resume(monkeypatch, tmp_path: Path) -> None:
-    """`/branch` resumes the source ACP session and sends a follow-up."""
+    """`/branch` starts a fresh isolated ACP session rather than mutating parent history."""
     fixture_root = Path(__file__).parent / "fixtures" / "test-pilot"
     config = _make_config(tmp_path, fixture_root, acp_resume_enabled=True)
     harness = ConversationHarness(config)
 
     resume_calls: list[tuple[str, str | None]] = []
+    create_seq = 0
 
     def fake_create_session(prompt: str, *, cwd=None, model=None, **kwargs):
-        return AcpPromptResult(reply="Ready.", session_id=f"session-{model}")
+        nonlocal create_seq
+        create_seq += 1
+        return AcpPromptResult(reply="Ready.", session_id=f"session-{create_seq}-{model}")
 
     def fake_resume(session_id: str, *, cwd=None, model=None, **kwargs):
         resume_calls.append((session_id, model))
@@ -275,13 +278,13 @@ def test_branch_command_uses_acp_resume(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(harness.client, "resume_session", fake_resume)
 
     try:
-        harness.process("chat-r2", "hello")
+        first = harness.process("chat-r2", "hello")
         harness.new_session("chat-r2")
 
         result = harness.branch_session("chat-r2", 1)
         assert result.session_number == 3
-        assert resume_calls
-        assert result.session_id == resume_calls[0][0]
+        assert not resume_calls
+        assert result.session_id != first.session_id
     finally:
         harness.client.close()
 

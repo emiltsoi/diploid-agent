@@ -136,9 +136,10 @@ def test_turn_stream_dedups_identical_tool_updates() -> None:
     stream.on_update(update)
     # Identical title+status composes the same line: no stamp, no notify.
     assert active.last_side_effect_at == first_at
-    # Breadcrumbs still record every event.
-    assert len(active.side_effects) == 2
+    # Updates with the same toolCallId are coalesced into one entry.
+    assert len(active.side_effects) == 1
 
+    time.sleep(0.02)
     stream.on_update(
         {
             "sessionUpdate": "tool_call_update",
@@ -263,21 +264,20 @@ def _attach_stop_fakes(
     runtime.active_record = lambda chat_id: record  # type: ignore[attr-defined,method-assign]
 
 
-def test_stop_cancels_live_session_when_recorded_id_is_stale() -> None:
-    """A mid-turn session swap (force_new_session) leaves ActiveTurn.session_id
-    stale while the in-flight prompt is registered under the new id. /stop must
-    cancel the live session, not the recorded one."""
+def test_stop_does_not_cancel_global_engine_active_session() -> None:
+    """stop(chat_id) must only cancel session IDs belonging to chat_id — never
+    the global engine.active_session_id(), which may belong to another chat."""
     runtime = _FakeRuntime()
-    engine = _FakeEngine(live_session_id="new-session")
+    engine = _FakeEngine(live_session_id="other-chat-session")
     _attach_stop_fakes(runtime, engine, record_session_id="old-session")
-    runtime._active_turns["chat-1"] = ActiveTurn("chat-1", "old-session", "hello", time.time())
+    runtime._active_turns["chat-1"] = ActiveTurn("chat-1", "chat-1-live", "hello", time.time())
     controller = TurnController(runtime)
 
     result = controller.stop("chat-1")
 
     assert "stopping" in result.reply.lower()
-    assert engine.cancelled[0] == "new-session"
-    assert set(engine.cancelled) == {"new-session", "old-session"}
+    assert "other-chat-session" not in engine.cancelled
+    assert engine.cancelled == ["chat-1-live", "old-session"]
     assert runtime._active_turns["chat-1"].stopped is True
 
 
@@ -305,3 +305,125 @@ def test_turn_status_includes_side_effects_list() -> None:
     status = controller.turn_status("chat-1")
     assert status["side_effects"][0]["title"] == "exec: ls"
     assert status["status"] == "running"
+
+
+def test_turn_stream_caps_side_effects_and_truncates_nested_raw_input() -> None:
+    runtime = _FakeRuntime()
+    active = ActiveTurn("chat-1", "session-1", "hi", time.time())
+    runtime._active_turns["chat-1"] = active
+    stream = TurnStream(runtime, "chat-1")
+
+    for i in range(45):
+        stream.on_update(
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": f"call-{i}",
+                "title": f"tool-{i}",
+                "status": "running",
+                "rawInput": {"nested": {"long": "x" * 200}, "items": ["y" * 150]},
+            }
+        )
+
+    assert len(active.side_effects) == 32
+    assert active.side_effects[0]["call_id"] == "call-13"
+    assert active.side_effects[-1]["call_id"] == "call-44"
+    inp = active.side_effects[-1]["input"]
+    assert len(inp["nested"]["long"]) == 80
+    assert len(inp["items"][0]) == 80
+
+
+def test_turn_stream_guards_malformed_thought_content() -> None:
+    runtime = _FakeRuntime()
+    active = ActiveTurn("chat-1", "session-1", "hi", time.time())
+    runtime._active_turns["chat-1"] = active
+    stream = TurnStream(runtime, "chat-1")
+
+    stream.on_update({"sessionUpdate": "agent_thought", "content": None})
+    stream.on_update(
+        {"sessionUpdate": "agent_thought", "content": ["bad", {"type": "text", "text": None}]}
+    )
+    stream.on_update(
+        {"sessionUpdate": "agent_thought", "content": [{"type": "text", "text": "ok"}]}
+    )
+
+    assert active.thought_text == "ok"
+
+
+def test_turn_stream_maybe_emit_partial_copies_under_lock() -> None:
+    runtime = _FakeRuntime()
+    active = ActiveTurn("chat-1", "session-1", "hi", time.time())
+    runtime._active_turns["chat-1"] = active
+    seen: list[list[dict]] = []
+    runtime._plugins = SimpleNamespace(
+        on_partial=lambda cid, partial: seen.append(partial.side_effects)
+    )
+    stream = TurnStream(runtime, "chat-1")
+
+    stream.on_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "c1",
+            "title": "exec",
+            "status": "running",
+        }
+    )
+    assert len(seen) == 1
+    assert seen[0] is not active.side_effects
+
+
+def test_controller_restart_releases_lock_during_engine_restart() -> None:
+    runtime = _FakeRuntime()
+    runtime.wake_queue = None  # type: ignore[attr-defined]
+    runtime._snapshot_plugin_states = lambda chat_id: None  # type: ignore[attr-defined]
+    runtime._record_restart_memory = lambda chat_id, reason=None: None  # type: ignore[attr-defined]
+
+    def call_unlocked(fn, *args, **kwargs):
+        released = 0
+        while True:
+            try:
+                runtime._lock.release()
+                released += 1
+            except RuntimeError:
+                break
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            for _ in range(released):
+                runtime._lock.acquire()
+
+    runtime._call_unlocked = call_unlocked  # type: ignore[attr-defined]
+    lock_acquired_in_other_thread = threading.Event()
+
+    def slow_restart(reason=None, chat_id=None):
+        def probe() -> None:
+            if runtime._lock.acquire(timeout=0.5):
+                try:
+                    lock_acquired_in_other_thread.set()
+                finally:
+                    runtime._lock.release()
+
+        t = threading.Thread(target=probe)
+        t.start()
+        t.join(timeout=1.0)
+
+    runtime.engine = SimpleNamespace(restart=slow_restart)  # type: ignore[attr-defined]
+    controller = TurnController(runtime)
+
+    result = controller.restart("chat-1")
+    assert "restarted" in result.reply.lower()
+    assert lock_acquired_in_other_thread.is_set()
+
+
+def test_run_session_op_treats_draining_reply_as_retryable() -> None:
+    from diploid_agent.models import ChatResult
+
+    runtime = _FakeRuntime()
+    runtime._restart_draining = threading.Event()  # type: ignore[attr-defined]
+    runtime._session_ops = set()  # type: ignore[attr-defined]
+    controller = TurnController(runtime)
+    controller.session.switch_model = lambda *a, **k: ChatResult(  # type: ignore[method-assign]
+        reply="The service is draining for a restart; please retry in a moment."
+    )
+
+    result = controller.run_session_op("chat-1", {"op": "switch_model", "model": "m2"})
+    assert result.reply == "Chat is busy; wake re-enqueued."

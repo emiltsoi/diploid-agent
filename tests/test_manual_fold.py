@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -36,7 +37,7 @@ from diploid_agent.runtime import AgentRuntime
 def _make_config(tmp_path: Path) -> Config:
     fixture_root = Path(__file__).parent / "fixtures" / "test-pilot"
     return Config(
-        diploid=DiploidConfig(bin="/bin/echo", model="swe-1-7", context_window=100_000),
+        diploid=DiploidConfig(bin=sys.executable, model="swe-1-7", context_window=100_000),
         persona=PersonaConfig(
             name="test-pilot",
             profile_root=fixture_root,
@@ -867,7 +868,470 @@ def test_manual_fold_completion_bookkeeping_failure_is_dedicated_and_fail_closed
         assert "delivery evidence could not be completed safely" in result.reply
         assert "completion bookkeeping failed" in (result.notice or "")
         assert len(_prompt_entries(fake)) == prompts_before + 1
-        assert runtime.active_record(chat_id) is None
+        # The post-fold SessionRecord is durably persisted before consumption so
+        # a bookkeeping failure cannot lose the live session, while pending stays
+        # uncertain for explicit operator inspection/recovery.
+        assert runtime.active_record(chat_id) is not None
         assert manual_fold_status(chat_dir)["pending"]["lifecycle_state"] == "uncertain"
+    finally:
+        runtime.shutdown()
+
+
+# ------------------------------------------------------------------ Wave 5B tests
+
+
+def test_manual_fold_records_current_turn_number_not_next(tmp_path: Path) -> None:
+    chat_dir = tmp_path / "sessions" / "chat-turn-num"
+    _write_fold_inputs(chat_dir)
+    record = SessionRecord(
+        chat_id="chat-turn-num",
+        session_number=7,
+        session_id="sid-7",
+        model="swe-1-7",
+        persona="test-pilot",
+        cwd=str(chat_dir),
+        created_at=1.0,
+        updated_at=2.0,
+        turn_number=3,
+    )
+    artifact = write_manual_fold(
+        chat_id="chat-turn-num",
+        chat_dir=chat_dir,
+        record=record,
+        self_state_path=chat_dir / "chat_self_state.md",
+        chat_memory_path=chat_dir / "chat_MEMORY.md",
+        promoted_memory_path=chat_dir / "chat_PROMOTED.md",
+        open_items_path=chat_dir / "chat_open_items.jsonl",
+        persona_memory_path=tmp_path / "persona_MEMORY.md",
+        config=ManualFoldConfig(nominal_window_tokens=100_000),
+        context_window=100_000,
+        chars_per_token=4.0,
+        now=1_700_000_000.0,
+    )
+    assert artifact.fold_id.startswith("s7-t3-")
+    assert artifact.manifest["session"]["turn_number"] == 3
+    assert "- source_turn_number: 3" in artifact.restoration_text
+
+
+def test_manual_fold_artifact_path_and_source_hardening(tmp_path: Path) -> None:
+    from diploid_agent.manual_fold import _artifact_path, _load_source, read_pending_restoration
+
+    chat_dir = tmp_path / "sessions" / "chat-sec"
+    chat_dir.mkdir(parents=True)
+    outside = tmp_path / "secret.txt"
+    outside.write_text("top-secret", encoding="utf-8")
+
+    # Reject absolute paths, traversal, backslash separators, and paths outside manual-folds/.
+    for bad in (
+        str(outside.resolve()),
+        "../secret.txt",
+        "manual-folds/../../secret.txt",
+        "manual-folds\\fold\\manifest.json",
+        "chat_MEMORY.md",
+        "manual-folds",
+        "",
+    ):
+        with pytest.raises(ManualFoldError):
+            _artifact_path(chat_dir, bad, "test path")
+
+    # Reject non-regular files (directories).
+    non_regular = chat_dir / "dir_source"
+    non_regular.mkdir()
+    with pytest.raises(ManualFoldError, match="regular file"):
+        _load_source(non_regular, "self_state", "compressible")
+
+    # Reject symlinks when the OS permits creating them.
+    folds_root = chat_dir / "manual-folds"
+    folds_root.mkdir()
+    source_link = chat_dir / "chat_self_state.md"
+    pending_link = pending_path(chat_dir)
+    try:
+        source_link.symlink_to(outside)
+        pending_link.symlink_to(outside)
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable in this environment: {exc}")
+
+    with pytest.raises(ManualFoldError, match="symlink"):
+        _load_source(source_link, "self_state", "compressible")
+    with pytest.raises(ManualFoldError, match="symlink"):
+        read_pending_restoration(chat_dir)
+
+
+def test_manual_fold_recover_refuses_completed_receipt_and_clears_stale_pending(
+    tmp_path: Path,
+) -> None:
+    from diploid_agent.manual_fold import (
+        DELIVERY_NAME,
+        DELIVERY_SCHEMA,
+        recover_pending_restoration,
+        transition_pending_restoration,
+        write_pending_marker,
+    )
+
+    chat_dir = tmp_path / "sessions" / "chat-double-inject"
+    _write_fold_inputs(chat_dir)
+    record = SessionRecord(
+        chat_id="chat-double-inject",
+        session_number=1,
+        session_id="sid-1",
+        model="swe-1-7",
+        persona="test-pilot",
+        cwd=str(chat_dir),
+        created_at=1.0,
+        updated_at=2.0,
+        turn_number=1,
+    )
+    artifact = write_manual_fold(
+        chat_id="chat-double-inject",
+        chat_dir=chat_dir,
+        record=record,
+        self_state_path=chat_dir / "chat_self_state.md",
+        chat_memory_path=chat_dir / "chat_MEMORY.md",
+        promoted_memory_path=chat_dir / "chat_PROMOTED.md",
+        open_items_path=chat_dir / "chat_open_items.jsonl",
+        persona_memory_path=tmp_path / "persona_MEMORY.md",
+        config=ManualFoldConfig(nominal_window_tokens=100_000),
+        context_window=100_000,
+        chars_per_token=4.0,
+        now=1_700_000_000.0,
+    )
+    write_pending_marker(chat_dir, artifact)
+    transition_pending_restoration(chat_dir, artifact.fold_id, "uncertain", failure="crash")
+    receipt = {
+        "schema": DELIVERY_SCHEMA,
+        "chat_id": "chat-double-inject",
+        "fold_id": artifact.fold_id,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "state": "completed",
+        "failure": "",
+        "rearm_count": 0,
+        "manifest_sha256": artifact.manifest_sha256,
+        "restoration_sha256": artifact.restoration_sha256,
+    }
+    (artifact.artifact_dir / DELIVERY_NAME).write_text(json.dumps(receipt), encoding="utf-8")
+
+    with pytest.raises(ManualFoldError, match="already completed"):
+        recover_pending_restoration(chat_dir)
+    assert not pending_path(chat_dir).exists()
+
+
+def test_manual_fold_status_deterministic_order_and_non_dict_receipt(tmp_path: Path) -> None:
+    import os
+
+    from diploid_agent.manual_fold import DELIVERY_NAME
+
+    chat_dir = tmp_path / "sessions" / "chat-status-order"
+    _write_fold_inputs(chat_dir)
+    record = SessionRecord(
+        chat_id="chat-status-order",
+        session_number=1,
+        session_id="sid-1",
+        model="swe-1-7",
+        persona="test-pilot",
+        cwd=str(chat_dir),
+        created_at=1.0,
+        updated_at=2.0,
+        turn_number=1,
+    )
+    older = write_manual_fold(
+        chat_id="chat-status-order",
+        chat_dir=chat_dir,
+        record=record,
+        self_state_path=chat_dir / "chat_self_state.md",
+        chat_memory_path=chat_dir / "chat_MEMORY.md",
+        promoted_memory_path=chat_dir / "chat_PROMOTED.md",
+        open_items_path=chat_dir / "chat_open_items.jsonl",
+        persona_memory_path=tmp_path / "persona_MEMORY.md",
+        config=ManualFoldConfig(nominal_window_tokens=100_000),
+        context_window=100_000,
+        chars_per_token=4.0,
+        now=1_700_000_000.0,
+    )
+    record.turn_number = 2
+    newer = write_manual_fold(
+        chat_id="chat-status-order",
+        chat_dir=chat_dir,
+        record=record,
+        self_state_path=chat_dir / "chat_self_state.md",
+        chat_memory_path=chat_dir / "chat_MEMORY.md",
+        promoted_memory_path=chat_dir / "chat_PROMOTED.md",
+        open_items_path=chat_dir / "chat_open_items.jsonl",
+        persona_memory_path=tmp_path / "persona_MEMORY.md",
+        config=ManualFoldConfig(nominal_window_tokens=100_000),
+        context_window=100_000,
+        chars_per_token=4.0,
+        now=1_700_000_100.0,
+    )
+    # Invert mtimes: status must still select `newer` by (created_at, fold_id).
+    os.utime(older.manifest_path, (2_000_000_000, 2_000_000_000))
+    os.utime(newer.manifest_path, (1_000_000_000, 1_000_000_000))
+    (newer.artifact_dir / DELIVERY_NAME).write_text("[]", encoding="utf-8")
+
+    status = manual_fold_status(chat_dir)
+    assert status["last_fold"]["fold_id"] == newer.fold_id
+    assert any("not a JSON object" in err for err in status["errors"])
+
+
+def test_session_ops_refuse_on_pending_fold_and_restart_drain(tmp_path: Path) -> None:
+    runtime, _fake = _runtime(tmp_path)
+    chat_id = "chat-guards"
+    try:
+        runtime.process(chat_id, "hello")
+        chat_dir = runtime.chat_dir(chat_id)
+        _write_fold_inputs(chat_dir)
+        assert "Manual fold complete" in runtime.manual_fold(chat_id).reply
+        assert pending_path(chat_dir).exists()
+
+        for res in (
+            runtime.new_session(chat_id),
+            runtime.switch_model(chat_id, "swe-1-7"),
+            runtime.resume_session(chat_id, 1),
+            runtime.branch_session(chat_id, 1),
+        ):
+            assert "manual-fold restoration is pending" in res.reply
+            assert "/fold cancel" in (res.notice or "")
+
+        runtime.manual_fold(chat_id, action="cancel")
+        runtime._restart_draining.set()
+        for res in (
+            runtime.new_session(chat_id),
+            runtime.resume_session(chat_id, 1),
+            runtime.branch_session(chat_id, 1),
+        ):
+            assert "draining for a restart" in res.reply
+    finally:
+        runtime._restart_draining.clear()
+        runtime.shutdown()
+
+
+def test_manual_fold_append_and_pending_failure_ordering(tmp_path: Path, monkeypatch) -> None:
+    import diploid_agent.turn.session as session_module
+
+    runtime, _fake = _runtime(tmp_path)
+    chat_id = "chat-fold-order"
+    try:
+        runtime.process(chat_id, "hello")
+        record = runtime.active_record(chat_id)
+        assert record is not None
+        chat_dir = runtime.chat_dir(chat_id)
+        _write_fold_inputs(chat_dir)
+
+        original_append = runtime.append_record
+
+        def failing_append(rec):
+            if rec.manual_folded:
+                raise RuntimeError("simulated store write failure")
+            return original_append(rec)
+
+        monkeypatch.setattr(runtime, "append_record", failing_append)
+        res = runtime.manual_fold(chat_id)
+        assert "failed while archiving" in res.reply
+        assert not pending_path(chat_dir).exists()
+        assert record.manual_folded is False
+
+        # Restore append_record, make write_pending_marker fail after fold committed.
+        monkeypatch.setattr(runtime, "append_record", original_append)
+
+        def failing_marker(*args, **kwargs):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(session_module, "write_pending_marker", failing_marker)
+        res2 = runtime.manual_fold(chat_id)
+        assert "pending restoration could not be armed" in res2.reply
+        assert record.manual_folded is True
+        assert not pending_path(chat_dir).exists()
+    finally:
+        runtime.shutdown()
+
+
+def test_switch_model_in_place_effort_failure_and_clear_stale_effort(
+    tmp_path: Path, monkeypatch
+) -> None:
+    runtime, fake = _runtime(tmp_path)
+    chat_id = "chat-in-place-effort"
+    try:
+        runtime.process(chat_id, "hello")
+        record = runtime.active_record(chat_id)
+        assert record is not None
+        record.applied_effort = "high"
+
+        def ok_set_model(session_id: str, model: str) -> str:
+            return model
+
+        def failing_effort(*args, **kwargs):
+            raise RuntimeError("effort unsupported")
+
+        monkeypatch.setattr(fake, "set_session_model", ok_set_model)
+        monkeypatch.setattr(fake, "set_session_config_option", failing_effort)
+        res = runtime.switch_model(chat_id, "claude-opus-4-6", in_place=True, effort="max")
+        assert "could not pin effort" in res.reply
+        assert record.model == "claude-opus-4-6"
+
+        # Now succeed with applied_effort=None and verify stale effort is cleared.
+        monkeypatch.setattr(fake, "set_session_config_option", lambda *a, **k: None)
+        res2 = runtime.switch_model(chat_id, "claude-opus-4-6", in_place=True, effort="medium")
+        assert "same session" in res2.reply
+        assert record.applied_effort is None
+    finally:
+        runtime.shutdown()
+
+
+def test_start_fresh_session_veto_preserves_active_and_stamps_hook_overrides(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from diploid_agent.models import ChatResult
+
+    runtime, _fake = _runtime(tmp_path)
+    chat_id = "chat-start-veto"
+    try:
+        runtime.process(chat_id, "hello")
+        active_before = runtime.active_record(chat_id)
+        assert active_before is not None
+        sentinel = runtime.chat_dir(chat_id) / "working.txt"
+        sentinel.write_text("keep-me", encoding="utf-8")
+
+        # Vetoed before_session_start must not archive or clear working files.
+        monkeypatch.setattr(
+            runtime._plugins,
+            "before_session_start",
+            lambda _cid, _ctx: ChatResult(reply="vetoed"),
+        )
+        res = runtime.new_session(chat_id)
+        assert res.reply == "vetoed"
+        assert runtime.active_record(chat_id) is active_before
+        assert sentinel.exists()
+
+        # Hook-modified empty mcp_servers and skill_names must be stamped.
+        def override_start(_cid, ctx):
+            ctx.mcp_servers = []
+            ctx.skill_names = set()
+            return ctx
+
+        monkeypatch.setattr(runtime._plugins, "before_session_start", override_start)
+        res2 = runtime.new_session(chat_id)
+        assert "New session started." in res2.reply
+        new_rec = runtime.active_record(chat_id)
+        assert new_rec is not None
+        assert new_rec.enabled_mcp_servers == []
+        assert new_rec.enabled_skills == []
+    finally:
+        runtime.shutdown()
+
+
+def test_resume_and_branch_missing_archive_preserve_active(tmp_path: Path) -> None:
+    import shutil
+
+    runtime, _fake = _runtime(tmp_path)
+    chat_id = "chat-missing-archive"
+    try:
+        runtime.process(chat_id, "hello")
+        runtime.new_session(chat_id)
+        active = runtime.active_record(chat_id)
+        assert active is not None
+        sentinel = runtime.chat_dir(chat_id) / "live.txt"
+        sentinel.write_text("alive", encoding="utf-8")
+        shutil.rmtree(runtime.archive_dir(chat_id, 1))
+
+        res_resume = runtime.resume_session(chat_id, 1)
+        assert "missing" in res_resume.reply
+        assert runtime.active_record(chat_id) is active
+        assert sentinel.exists()
+
+        res_branch = runtime.branch_session(chat_id, 1)
+        assert "missing" in res_branch.reply
+        assert runtime.active_record(chat_id) is active
+        assert sentinel.exists()
+    finally:
+        runtime.shutdown()
+
+
+def test_branch_session_is_isolated_and_copies_disabled_skills(tmp_path: Path, monkeypatch) -> None:
+    runtime, fake = _runtime(tmp_path)
+    chat_id = "chat-branch-iso"
+    try:
+        runtime.process(chat_id, "hello")
+        parent = runtime.active_record(chat_id)
+        assert parent is not None
+        parent.disabled_skills = ["blocked-skill"]
+        parent.disabled_mcp_servers = ["blocked-mcp"]
+        runtime.new_session(chat_id)
+
+        resume_calls: list[str] = []
+        monkeypatch.setattr(fake, "resume_session", lambda sid, **k: resume_calls.append(sid))
+        captured_records: list[SessionRecord | None] = []
+        orig_build_first = runtime.context_builder.build_first
+
+        def spy_build_first(cid, msg, rec, *args, **kwargs):
+            captured_records.append(rec)
+            return orig_build_first(cid, msg, rec, *args, **kwargs)
+
+        monkeypatch.setattr(runtime.context_builder, "build_first", spy_build_first)
+
+        res = runtime.branch_session(chat_id, 1)
+        branched = runtime.active_record(chat_id)
+        assert branched is not None
+        assert not resume_calls
+        assert branched.session_id != parent.session_id
+        assert res.session_id == branched.session_id
+        assert captured_records and captured_records[-1] is parent
+        assert branched.disabled_skills == ["blocked-skill"]
+        assert branched.disabled_mcp_servers == ["blocked-mcp"]
+    finally:
+        runtime.shutdown()
+
+
+def test_resume_session_timeout_guard_and_request_timeout(tmp_path: Path, monkeypatch) -> None:
+    from diploid_agent.engine import TurnResult
+
+    runtime, fake = _runtime(tmp_path)
+    runtime.config.engine.acp_resume_enabled = True
+    chat_id = "chat-resume-timeout"
+    try:
+        runtime.process(chat_id, "hello")
+        parent = runtime.active_record(chat_id)
+        assert parent is not None
+        runtime.new_session(chat_id)
+
+        # Case 1: timeout-flagged source must not call engine.resume_session.
+        parent.last_stop_reason = "timeout"
+        resume_calls: list[str] = []
+        monkeypatch.setattr(
+            fake, "resume_session", lambda sid, **k: resume_calls.append(sid) or sid
+        )
+        monkeypatch.setattr(fake, "drain_session_replay", lambda _sid: [], raising=False)
+        captured_records: list[SessionRecord | None] = []
+        orig_build_first = runtime.context_builder.build_first
+
+        def spy_build_first(cid, msg, rec, *args, **kwargs):
+            captured_records.append(rec)
+            return orig_build_first(cid, msg, rec, *args, **kwargs)
+
+        monkeypatch.setattr(runtime.context_builder, "build_first", spy_build_first)
+        runtime.resume_session(chat_id, 1)
+        assert not resume_calls
+        assert captured_records and captured_records[-1] is parent
+        assert parent.last_stop_reason == "completed"
+
+        # Case 2: successful resume forwards timeout and updates model/effort/stop_reason.
+        runtime.new_session(chat_id)
+        seen_requests: list = []
+
+        def fake_prompt(req, *, session_id=None, **kwargs):
+            seen_requests.append(req)
+            return TurnResult(
+                reply="resumed",
+                model="actual-model",
+                applied_effort="low",
+                stop_reason="end_turn",
+            )
+
+        monkeypatch.setattr(fake, "prompt", fake_prompt)
+        runtime.resume_session(chat_id, 1)
+        assert resume_calls
+        assert seen_requests
+        assert seen_requests[-1].timeout == runtime.config.engine.timeout
+        assert parent.model == "actual-model"
+        assert parent.applied_effort == "low"
+        assert parent.last_stop_reason == "end_turn"
     finally:
         runtime.shutdown()

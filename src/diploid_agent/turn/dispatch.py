@@ -79,23 +79,6 @@ class TurnDispatch(TurnPipeline):
             if dispatch.status == DispatchStatus.COMPLETED:
                 return ChatResult(reply="Dispatch already completed.")
 
-            dispatch.result = result
-
-            continue_ctx = self.runtime._plugins.before_dispatch_continue(
-                dispatch.chat_id,
-                DispatchContinueContext(
-                    chat_id=dispatch.chat_id,
-                    dispatch=dispatch,
-                    result=result,
-                ),
-            )
-            dispatch.result = continue_ctx.result
-            result = continue_ctx.result
-
-            # Persist the full result and a short summary so the continuation prompt
-            # can reference a clean file path even for manually-continued dispatches.
-            self.runtime._persist_subagent_result(dispatch, result)
-
             chat_id = dispatch.chat_id
             if self.runtime._restart_draining.is_set():
                 return ChatResult(
@@ -138,6 +121,21 @@ class TurnDispatch(TurnPipeline):
             user_message = start_ctx.user_message
             use_model = start_ctx.model or use_model
 
+            prev_dispatch_result = dispatch.result
+            continue_ctx = self.runtime._plugins.before_dispatch_continue(
+                chat_id,
+                DispatchContinueContext(
+                    chat_id=chat_id,
+                    dispatch=dispatch,
+                    result=result,
+                ),
+            )
+            result = continue_ctx.result
+
+            # Persist the full result and a short summary so the continuation prompt
+            # can reference a clean file path even for manually-continued dispatches.
+            self.runtime._persist_subagent_result(dispatch, result)
+
             continuation_anchor = self._planning._build_dispatch_continuation(dispatch)
             memory_flags: dict[str, bool] = {}
             turn_start = time.perf_counter()
@@ -168,14 +166,20 @@ class TurnDispatch(TurnPipeline):
                 and record.last_stop_reason != "timeout"
             )
 
-            # Reserve a turn number up front and persist it.
-            previous_updated_at = record.updated_at if record.turn_number > 0 else 0.0
-            turn_number = record.reserve_turn_number()
-            self.runtime.append_record(record)
-
-        stream = TurnStream(self.runtime, chat_id)
+            # Reserve a turn number up front and persist it. Wrap immediately
+            # so any append_record failure still cleans up _active_turns.
+            try:
+                previous_updated_at = record.updated_at if record.turn_number > 0 else 0.0
+                turn_number = record.reserve_turn_number()
+                self.runtime.append_record(record)
+            except Exception as exc:
+                dispatch.result = prev_dispatch_result
+                self._cleanup_turn(chat_id, record)
+                self._emit_turn_error(chat_id, record, user_message, exc)
+                raise
 
         try:
+            stream = TurnStream(self.runtime, chat_id)
             # Inside the try so _cleanup_turn always drains the count.
             # A user-typed /continue can double-type with the poller — harmless.
             self.runtime._events.append(
@@ -211,6 +215,7 @@ class TurnDispatch(TurnPipeline):
                 rehydrate_kwargs={"continuation_anchor": continuation_anchor},
             )
             if isinstance(outcome, ChatResult):
+                dispatch.result = prev_dispatch_result
                 return outcome
 
             def _retain_dispatch() -> None:
@@ -258,6 +263,7 @@ class TurnDispatch(TurnPipeline):
                 after_result=_after_result,
             )
         except Exception as exc:
+            dispatch.result = prev_dispatch_result
             self._emit_turn_error(chat_id, record, user_message, exc)
             raise
         finally:
@@ -267,8 +273,8 @@ class TurnDispatch(TurnPipeline):
             chat_id,
             "result",
             {
-                "session_number": session_number,
-                "turn_number": turn_number,
+                "session_number": record.session_number,
+                "turn_number": record.turn_number,
                 "reply": chat_result.reply,
                 "notice": chat_result.notice,
             },
