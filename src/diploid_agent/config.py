@@ -625,11 +625,23 @@ class SubstrateConfig(BaseModel):
     writable_roots: list[Literal["seat", "operator-gemini"]] | None = None
     auth_method: Literal["operator-existing", "unmanaged"] | None = None
     mcp_policy: AgyMcpPolicyConfig | None = None
+    read_file_allowlist: list[Path] = Field(default_factory=list)
 
     @field_validator("seat_root", "home_root")
     @classmethod
     def expand_seat_root(cls, v: Path | None) -> Path | None:
         return v.expanduser() if v is not None else None
+
+    @field_validator("read_file_allowlist")
+    @classmethod
+    def validate_read_file_allowlist(cls, v: list[Path]) -> list[Path]:
+        expanded = [path.expanduser() for path in v]
+        if len(set(expanded)) != len(expanded):
+            raise ValueError("substrate.read_file_allowlist must not contain duplicates")
+        for path in expanded:
+            if not path.is_absolute():
+                raise ValueError("substrate.read_file_allowlist paths must be absolute")
+        return expanded
 
     @model_validator(mode="after")
     def agy_fields_are_explicit_and_consistent(self) -> SubstrateConfig:
@@ -646,6 +658,7 @@ class SubstrateConfig(BaseModel):
             "writable_roots",
             "auth_method",
             "mcp_policy",
+            "read_file_allowlist",
         }.intersection(self.model_fields_set)
         if self.kind != "agy" and agy_fields:
             raise ValueError(

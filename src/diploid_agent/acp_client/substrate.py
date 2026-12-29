@@ -103,6 +103,9 @@ _REJECT_OPTION_ID_RE = re.compile(
     r"^(?:reject|deny)(?:[_-]?(?:once|always|all))?$",
     re.IGNORECASE,
 )
+_ALLOW_ONCE_OPTION_ID_RE = re.compile(r"^allow[_-]?once$", re.IGNORECASE)
+_READ_FILE_RAW_INPUT_KEYS = ("file_path", "path", "absolute_path", "Path")
+_READ_FILE_TOOL_NAMES = {"read", "read_file", "view_file"}
 
 
 class AgyHttpMcpDelivery:
@@ -722,6 +725,7 @@ class AgySubstrateProfile:
         writable_roots: list[AgyWritableRoot] | tuple[AgyWritableRoot, ...] | None = None,
         auth_method: str | None = None,
         mcp_policy: AgyMcpPolicyConfig | dict[str, Any] | None = None,
+        read_file_allowlist: list[str | Path] | tuple[str | Path, ...] | None = None,
     ) -> None:
         if state_layout is None:
             raise ValueError("agy state_layout is required; there is no implicit default")
@@ -752,6 +756,15 @@ class AgySubstrateProfile:
                 seat_root=self.substrate_home.root
             ),
         )
+        resolved_read_paths: list[Path] = []
+        for raw_path in read_file_allowlist or []:
+            candidate = Path(raw_path).expanduser()
+            if not candidate.is_absolute():
+                raise ValueError("agy read_file_allowlist paths must be absolute")
+            resolved_read_paths.append(candidate.resolve())
+        if len(set(resolved_read_paths)) != len(resolved_read_paths):
+            raise ValueError("agy read_file_allowlist paths must resolve distinctly")
+        self.read_file_allowlist = frozenset(resolved_read_paths)
 
     def prepare_substrate_home(self, sandbox: Any) -> None:
         """Prepare the explicitly configured durable agy seat layout."""
@@ -928,9 +941,113 @@ class AgySubstrateProfile:
             raise ValueError(f"agy model {candidate!r} is not server-advertised")
         return candidate, None
 
+    @staticmethod
+    def _canonical_permission_path(value: Any) -> Path | None:
+        if not isinstance(value, str) or not value.strip():
+            return None
+        text = value.strip()
+        if len(text) >= 2 and text.startswith('"') and text.endswith('"'):
+            try:
+                decoded = json.loads(text)
+            except json.JSONDecodeError:
+                decoded = None
+            if isinstance(decoded, str):
+                text = decoded.strip()
+        candidate = Path(text).expanduser()
+        if not candidate.is_absolute():
+            return None
+        try:
+            return candidate.resolve()
+        except (OSError, RuntimeError):
+            return None
+
+    @classmethod
+    def _read_permission_path(cls, tool_call: dict[str, Any]) -> Path | None:
+        paths: set[Path] = set()
+        raw_input = tool_call.get("rawInput")
+        if isinstance(raw_input, dict):
+            for key in _READ_FILE_RAW_INPUT_KEYS:
+                path = cls._canonical_permission_path(raw_input.get(key))
+                if path is not None:
+                    paths.add(path)
+        locations = tool_call.get("locations")
+        if isinstance(locations, list):
+            for location in locations:
+                if not isinstance(location, dict):
+                    continue
+                path = cls._canonical_permission_path(location.get("path"))
+                if path is not None:
+                    paths.add(path)
+        if len(paths) != 1:
+            return None
+        return next(iter(paths))
+
+    @staticmethod
+    def _allow_once_option_id(options: Any) -> str | None:
+        if not isinstance(options, list):
+            return None
+        fallback_allow: str | None = None
+        for opt in options:
+            if not isinstance(opt, dict):
+                continue
+            opt_id = opt.get("optionId")
+            if not isinstance(opt_id, str) or not opt_id:
+                continue
+            if opt.get("kind") == "allow_once":
+                return opt_id
+            if fallback_allow is None and _ALLOW_ONCE_OPTION_ID_RE.match(opt_id):
+                fallback_allow = opt_id
+        return fallback_allow
+
+    def _scoped_read_permission_path(self, params: dict[str, Any]) -> Path | None:
+        if not self.read_file_allowlist or not isinstance(params, dict):
+            return None
+        tool_call = params.get("toolCall")
+        if not isinstance(tool_call, dict):
+            return None
+        tool_name = tool_call.get("name")
+        if tool_name is not None and tool_name not in _READ_FILE_TOOL_NAMES:
+            return None
+        if tool_call.get("kind") != "read":
+            return None
+        return self._read_permission_path(tool_call)
+
+    @staticmethod
+    def _log_scoped_permission_request(params: dict[str, Any]) -> None:
+        tool_call = params.get("toolCall") if isinstance(params, dict) else None
+        if not isinstance(tool_call, dict):
+            logger.warning("agy permission request malformed_toolCall=true")
+            return
+        locations = tool_call.get("locations")
+        logger.warning(
+            "agy permission request kind=%r name=%r rawInput=%s locations=%s",
+            tool_call.get("kind"),
+            tool_call.get("name"),
+            "present" if "rawInput" in tool_call else "absent",
+            len(locations) if isinstance(locations, list) else "absent",
+        )
+
     def permission_decision(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Fail closed on agy permission requests; never auto-approve."""
+        """Allow only exact scoped reads; otherwise fail closed."""
         options = params.get("options") if isinstance(params, dict) else None
+        if self.read_file_allowlist:
+            self._log_scoped_permission_request(params)
+        read_path = self._scoped_read_permission_path(params)
+        if read_path is not None:
+            if read_path in self.read_file_allowlist:
+                allow_id = self._allow_once_option_id(options)
+                if allow_id is not None:
+                    logger.warning("agy permission allow_once read_file path=%s", read_path)
+                    return {"outcome": {"outcome": "selected", "optionId": allow_id}}
+                logger.warning(
+                    "agy permission cancelled scoped read_file without allow_once path=%s",
+                    read_path,
+                )
+                return {"outcome": {"outcome": "cancelled"}}
+            logger.warning(
+                "agy permission denied read_file outside scoped allowlist path=%s", read_path
+            )
+
         if isinstance(options, list):
             fallback_reject: str | None = None
             for opt in options:

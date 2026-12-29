@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import threading
 from datetime import UTC, datetime, timedelta
@@ -1058,6 +1059,119 @@ def test_agy_permission_decision_fails_closed(tmp_path: Path) -> None:
         "outcome": {"outcome": "cancelled"}
     }
     assert profile.permission_decision({}) == {"outcome": {"outcome": "cancelled"}}
+
+
+def _read_permission_params(
+    path: Path,
+    *,
+    kind: str = "read",
+    name: str | None = "read_file",
+    location: Path | None = None,
+    options: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    tool_call: dict[str, Any] = {
+        "toolCallId": "call-1",
+        "kind": kind,
+        "rawInput": {"Path": json.dumps(str(path))},
+        "locations": [{"path": str(location if location is not None else path)}],
+    }
+    if name is not None:
+        tool_call["name"] = name
+    return {
+        "sessionId": "s-1",
+        "toolCall": tool_call,
+        "options": options
+        or [
+            {"optionId": "allow-once", "kind": "allow_once"},
+            {"optionId": "reject-once", "kind": "reject_once"},
+        ],
+    }
+
+
+def test_agy_scoped_read_allowlist_allows_exact_read_once(tmp_path: Path) -> None:
+    allowed = tmp_path / "persona" / "SOUL.md"
+    allowed.parent.mkdir()
+    allowed.write_text("soul\n", encoding="utf-8")
+    profile = _agy_test_profile(tmp_path, read_file_allowlist=[allowed])
+
+    decision = profile.permission_decision(_read_permission_params(allowed))
+
+    assert decision == {"outcome": {"outcome": "selected", "optionId": "allow-once"}}
+
+
+def test_agy_scoped_read_allowlist_resolves_lexical_alias_but_not_sibling(tmp_path: Path) -> None:
+    persona = tmp_path / "persona"
+    persona.mkdir()
+    allowed = persona / "SOUL.md"
+    allowed.write_text("soul\n", encoding="utf-8")
+    outside = persona / "AGENTS.md"
+    outside.write_text("rules\n", encoding="utf-8")
+    profile = _agy_test_profile(tmp_path, read_file_allowlist=[allowed])
+    alias = persona / ".." / "persona" / "SOUL.md"
+
+    assert profile.permission_decision(_read_permission_params(alias)) == {
+        "outcome": {"outcome": "selected", "optionId": "allow-once"}
+    }
+    assert profile.permission_decision(_read_permission_params(outside)) == {
+        "outcome": {"outcome": "selected", "optionId": "reject-once"}
+    }
+
+
+def test_agy_scoped_read_allowlist_never_implies_write_or_ambiguous_read(tmp_path: Path) -> None:
+    allowed = tmp_path / "persona" / "SOUL.md"
+    allowed.parent.mkdir()
+    allowed.write_text("soul\n", encoding="utf-8")
+    other = tmp_path / "persona" / "OTHER.md"
+    profile = _agy_test_profile(tmp_path, read_file_allowlist=[allowed])
+
+    assert profile.permission_decision(_read_permission_params(allowed, kind="edit")) == {
+        "outcome": {"outcome": "selected", "optionId": "reject-once"}
+    }
+    assert profile.permission_decision(_read_permission_params(allowed, location=other)) == {
+        "outcome": {"outcome": "selected", "optionId": "reject-once"}
+    }
+    assert profile.permission_decision(_read_permission_params(allowed, name="run_command")) == {
+        "outcome": {"outcome": "selected", "optionId": "reject-once"}
+    }
+
+
+def test_agy_scoped_read_allowlist_requires_allow_once_not_allow_always(tmp_path: Path) -> None:
+    allowed = tmp_path / "persona" / "SOUL.md"
+    allowed.parent.mkdir()
+    allowed.write_text("soul\n", encoding="utf-8")
+    profile = _agy_test_profile(tmp_path, read_file_allowlist=[allowed])
+    options = [
+        {"optionId": "allow-always", "kind": "allow_always"},
+        {"optionId": "reject-once", "kind": "reject_once"},
+    ]
+
+    assert profile.permission_decision(_read_permission_params(allowed, options=options)) == {
+        "outcome": {"outcome": "cancelled"}
+    }
+
+
+def test_acp_engine_wires_agy_read_file_allowlist(tmp_path: Path) -> None:
+    agent_bin = tmp_path / "agy"
+    agent_bin.write_text("#!/bin/sh\n")
+    agent_bin.chmod(0o755)
+    allowed = tmp_path / "persona" / "SOUL.md"
+    config = EngineConfig(
+        kind="acp",
+        bin=str(agent_bin),
+        model="gemini-4-neon",
+        permission_mode="default",
+        substrate={
+            "kind": "agy",
+            "seat_root": tmp_path / "seat",
+            "state_layout": "isolated-seat",
+            "read_file_allowlist": [allowed],
+        },
+    )
+
+    engine = AcpEngine(config)
+
+    assert engine.substrate.read_file_allowlist == frozenset({allowed.resolve()})
+    engine.substrate.mcp_delivery.close()
 
 
 def test_reconcile_bridges_and_update_policy_log_warning_on_error(

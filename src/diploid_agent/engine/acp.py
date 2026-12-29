@@ -86,6 +86,7 @@ class AcpEngine(AgentEngine):
                 writable_roots=config.substrate.writable_roots,
                 auth_method=config.substrate.auth_method,
                 mcp_policy=config.substrate.mcp_policy,
+                read_file_allowlist=config.substrate.read_file_allowlist,
             )
             if config.substrate.kind == "agy"
             else default_substrate_profile()

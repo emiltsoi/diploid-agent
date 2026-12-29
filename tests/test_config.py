@@ -326,6 +326,34 @@ def test_agy_mcp_substrate_policy_defaults_empty_and_devin_rejects_explicit(tmp_
         SubstrateConfig(mcp_policy=None)
 
 
+def test_agy_read_file_allowlist_validation_and_devin_rejects_explicit(tmp_path: Path) -> None:
+    allowed = tmp_path / "SOUL.md"
+    agy = SubstrateConfig(
+        kind="agy",
+        seat_root=tmp_path / "seat",
+        state_layout="isolated-seat",
+        read_file_allowlist=[allowed],
+    )
+    assert agy.read_file_allowlist == [allowed]
+
+    with pytest.raises(ValueError, match="read_file_allowlist paths must be absolute"):
+        SubstrateConfig(
+            kind="agy",
+            seat_root=tmp_path / "seat",
+            state_layout="isolated-seat",
+            read_file_allowlist=[Path("SOUL.md")],
+        )
+    with pytest.raises(ValueError, match="read_file_allowlist must not contain duplicates"):
+        SubstrateConfig(
+            kind="agy",
+            seat_root=tmp_path / "seat",
+            state_layout="isolated-seat",
+            read_file_allowlist=[allowed, allowed],
+        )
+    with pytest.raises(ValueError, match="require substrate.kind='agy'"):
+        SubstrateConfig(read_file_allowlist=[allowed])
+
+
 def test_agy_mcp_policy_rejects_duplicate_grant_names() -> None:
     grant = _stdio_grant_kwargs()
     with pytest.raises(ValueError, match="grant names must not contain duplicates"):
