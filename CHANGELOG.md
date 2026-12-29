@@ -1,8 +1,58 @@
 # Changelog
 
-## Unreleased
+## 0.6.21 — 2026-12-30
+
+### Changed
+
+- **Environment-over-secrets precedence**: ambient environment variables now
+  deliberately override `secrets.env` values (previously the file won).
+- **Cron quiet-task semantics**: standing `__cron__` plans suppress
+  `plan_completed` ceremony — a quiet clean success enqueues no wake; a
+  failure enqueues exactly one `plan_task_update`.
+- **Per-session turn numbering**: implicit new sessions restart turn
+  numbering, so wake markers land at turn 1.
+- **Plugin dry-run containment**: HTTP plugin add/update dry-runs now
+  validate via subprocess sandbox instantiation rather than importing the
+  candidate module inside the harness process.
+
+### Fixed
+
+- **agy containment, permission, and MCP bridge hardening**: permission
+  decisions fail closed on malformed wire shapes while preserving valid
+  legacy positional allow; bridged-child admission, transport lifecycle,
+  and shared-operator hardening residuals from the containment review arc.
+- **Telegram edit/summarize storms and redaction**: stopped
+  `editMessageText` and summarizer churn, hardened log redaction, and cut
+  log/UI noise on steady-state chats.
+- **Restart/cron escape paths**: hardened skills/config/routes
+  boundaries, blocked restart and cron escape surfaces, and fixed the
+  macOS launchd wrapper.
+- **Task-engine dependent start**: completions now auto-start only tasks
+  that actually depend on the finished task — independent READY tasks
+  require an explicit start, fixing a race where fast completions claimed
+  cron-materialized tasks and the cron service misread its own start as
+  failure.
+- **Turn/fold integrity**: reconcile alignment, rehydrate boundaries,
+  active-turn leaks, session isolation, and manual-fold atomicity.
+- **`on_turn_error` visibility**: handled engine `ValueError`/`KeyError`
+  paths still return the user-safe `ChatResult`, but the plugin hook now
+  fires before return so cleanup and observability are preserved.
+- **Plugin hot-swap persistence**: runtime plugin add/remove/toggle/
+  rollback mutations set the overrides flag so they persist to
+  `runtime-overrides.yaml` again.
+- **Idle fsyncs and drain wakes**: cut idle-directory fsync work,
+  preserved drain wakes, aggregated plugin health reporting, and hardened
+  plugins/metrics paths. Windows directory fsync is a `_compat.fsync_dir`
+  no-op; `safe_dir_name` hardened.
+- **Watchdog/waker/probes and CI**: hardened watchdog/waker/probe paths,
+  redacted privacy-scan stderr, and gated PyPI publish on CI success.
+
+## 0.6.20 — 2026-12-25
 
 ### Added
+
+- **Append-only turn-metrics ledger**: durable per-turn metrics rows in
+  `turns.jsonl`.
 
 - **Scoped read-only file-memory MCP machinery**: offline scoped-memory routing
   now has a network-free stdio server bound to one exact pre-existing memory
