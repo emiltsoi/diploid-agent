@@ -172,7 +172,7 @@ class TaskEngine:
                         },
                     )
                 )
-                self._start_ready_dependents(plan_id)
+                self._start_ready_dependents(plan_id, task_id)
         else:
             if self._on_task_start is not None:
                 try:
@@ -200,7 +200,7 @@ class TaskEngine:
                                 },
                             )
                         )
-                        self._start_ready_dependents(plan_id)
+                        self._start_ready_dependents(plan_id, task_id)
                 else:
                     failed = self.plan_manager.fail_task(
                         plan_id, task_id, log=log or result, **extra_kwargs
@@ -217,7 +217,7 @@ class TaskEngine:
                                 },
                             )
                         )
-                        self._start_ready_dependents(plan_id)
+                        self._start_ready_dependents(plan_id, task_id)
             except Exception as exc:
                 logger.exception("Task %s failed", task_id)
                 result = ""
@@ -426,9 +426,11 @@ class TaskEngine:
 
         return turn_result.reply, log, 0, extra
 
-    def _start_ready_dependents(self, plan_id: str) -> None:
-        """Auto-start any tasks that became ready after the last state change."""
+    def _start_ready_dependents(self, plan_id: str, completed_task_id: str) -> None:
+        """Auto-start tasks unblocked by the task that just finished."""
         for task in self.plan_manager.get_ready_tasks(plan_id):
+            if completed_task_id not in task.depends_on:
+                continue
             if not self._pool.running(task.id):
                 try:
                     self.start_task(plan_id, task.id)

@@ -120,6 +120,24 @@ def test_task_chain_starts_dependent_tasks(tmp_path: Path) -> None:
     bus.stop()
 
 
+def test_unrelated_ready_task_is_not_auto_started(tmp_path: Path) -> None:
+    engine, mgr, bus = _fixture_engine(tmp_path)
+    first = Task(name="first", command="echo first", cwd=tmp_path)
+    independent = Task(name="independent", command="echo independent", cwd=tmp_path)
+    plan = mgr.create_plan("independent-ready", tasks=[first, independent])
+
+    engine.start_task(plan.id, first.id)
+    finished = _wait_for_task(mgr, plan.id, first.id, timeout=5.0)
+    assert finished.status == TaskStatus.DONE
+    time.sleep(0.1)
+
+    unrelated = mgr.get_task(plan.id, independent.id)
+    assert unrelated is not None
+    assert unrelated.status == TaskStatus.READY
+    engine.shutdown()
+    bus.stop()
+
+
 def test_event_bus_emits_completion(tmp_path: Path) -> None:
     engine, mgr, bus = _fixture_engine(tmp_path)
     captured: list[Event] = []

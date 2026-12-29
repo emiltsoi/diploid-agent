@@ -1586,12 +1586,20 @@ def test_persona_cron_permission_revoked_at_runtime(tmp_path: Path) -> None:
 def test_script_job_wires_timeout_and_caps_at_max(tmp_path: Path) -> None:
     jobs = [
         _script_job(
-            id="bounded", call={"type": "script", "command": "echo hi", "timeout_seconds": 12.0}
+            id="bounded",
+            schedule={"every_seconds": 60.0},
+            call={"type": "script", "command": "echo hi", "timeout_seconds": 12.0},
         ),
         _script_job(
-            id="capped", call={"type": "script", "command": "echo hi", "timeout_seconds": 999.0}
+            id="capped",
+            schedule={"every_seconds": 60.0},
+            call={"type": "script", "command": "echo hi", "timeout_seconds": 999.0},
         ),
-        _script_job(id="defaulted", call={"type": "script", "command": "echo hi"}),
+        _script_job(
+            id="defaulted",
+            schedule={"every_seconds": 60.0},
+            call={"type": "script", "command": "echo hi"},
+        ),
     ]
     config = _make_config(
         tmp_path,
