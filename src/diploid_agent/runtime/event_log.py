@@ -20,10 +20,33 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from diploid_agent._compat import fsync_dir
+from diploid_agent._compat import atomic_replace, fsync_dir
+from diploid_agent.sanitize import sanitize_json_value
 
 # Events are turn-granular, not chunk-granular — a few KB per day.
 _RING_MAX = 500
+_TAIL_READ_BYTES = 256 * 1024
+_MAX_FILE_BYTES = 5 * 1024 * 1024
+
+
+def _read_tail_lines(path: Path, max_bytes: int | None = None) -> list[str]:
+    """Read lines from the last ``max_bytes`` of ``path`` without loading from byte 0."""
+    limit = _TAIL_READ_BYTES if max_bytes is None else max_bytes
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            start = max(0, size - limit)
+            f.seek(start, os.SEEK_SET)
+            raw = f.read()
+    except OSError:
+        return []
+    if start > 0:
+        nl = raw.find(b"\n")
+        if nl == -1:
+            return []
+        raw = raw[nl + 1 :]
+    return raw.decode("utf-8", errors="replace").splitlines()
 
 
 class EventLog:
@@ -39,16 +62,22 @@ class EventLog:
     def _events_path(self, chat_id: str) -> Path:
         return self._chat_dir_fn(chat_id) / "chat_events.jsonl"
 
+    def _maybe_rotate(self, path: Path) -> None:
+        """Rotate ``chat_events.jsonl`` to ``.1`` when it exceeds the size cap."""
+        try:
+            if path.exists() and path.stat().st_size >= _MAX_FILE_BYTES:
+                rotated = path.with_suffix(path.suffix + ".1")
+                atomic_replace(path, rotated)
+        except OSError:
+            pass
+
     def _ring(self, chat_id: str) -> deque[dict[str, Any]]:
         if chat_id in self._loaded:
             return self._rings[chat_id]
         ring: deque[dict[str, Any]] = deque(maxlen=_RING_MAX)
         path = self._events_path(chat_id)
         if path.exists():
-            try:
-                lines = path.read_text(encoding="utf-8").splitlines()
-            except OSError:
-                lines = []
+            lines = _read_tail_lines(path)
             for line in lines[-_RING_MAX:]:
                 if not line.strip():
                     continue
@@ -72,17 +101,19 @@ class EventLog:
         """Append an event to the chat's log; returns the stored event."""
         with self._cond:
             ring = self._ring(chat_id)
+            clean_payload = sanitize_json_value(payload)
             event = {
                 "seq": (ring[-1]["seq"] + 1) if ring else 1,
                 "ts": time.time(),
-                "kind": kind,
+                "kind": sanitize_json_value(kind),
                 "chat_id": chat_id,
-                "payload": payload,
+                "payload": clean_payload,
             }
             ring.append(event)
             path = self._events_path(chat_id)
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
+                self._maybe_rotate(path)
                 with open(path, "a", encoding="utf-8") as f:
                     f.write(json.dumps(event, ensure_ascii=False) + "\n")
             except OSError:
@@ -112,17 +143,18 @@ class EventLog:
         with self._cond:
             ring = self._ring(chat_id)
             seq = (ring[-1]["seq"] + 1) if ring else 1
-            payload = dict(payload)
-            payload.setdefault("event_seq", seq)
+            clean_payload = sanitize_json_value(dict(payload))
+            clean_payload.setdefault("event_seq", seq)
             event = {
                 "seq": seq,
                 "ts": time.time(),
-                "kind": kind,
+                "kind": sanitize_json_value(kind),
                 "chat_id": chat_id,
-                "payload": payload,
+                "payload": clean_payload,
             }
             path = self._events_path(chat_id)
             path.parent.mkdir(parents=True, exist_ok=True)
+            self._maybe_rotate(path)
             with open(path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(event, ensure_ascii=False) + "\n")
                 f.flush()

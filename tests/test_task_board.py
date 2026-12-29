@@ -243,3 +243,20 @@ def test_board_selects_terminal_plan_when_all_done(tmp_path: Path) -> None:
     selected = board._select("123")
     assert selected is not None
     assert selected.status == PlanStatus.COMPLETED
+
+
+def test_board_excludes_internal_cron_plans(tmp_path: Path) -> None:
+    mgr, notifier, board = _make_board(tmp_path)
+    try:
+        mgr.create_plan("__cron__", chat_id="123", tasks=[Task(name="tick")])
+        time.sleep(0.15)
+        assert notifier.calls == []
+        assert board._select("123") is None
+
+        user_plan = mgr.create_plan("user-work", chat_id="123", tasks=[Task(name="task")])
+        mgr.create_plan("__cron__", chat_id="123", tasks=[Task(name="later-tick")])
+        selected = board._select("123")
+        assert selected is not None
+        assert selected.id == user_plan.id
+    finally:
+        board.stop()

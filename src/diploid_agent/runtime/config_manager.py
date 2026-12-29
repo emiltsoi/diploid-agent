@@ -15,6 +15,7 @@ from pydantic import BaseModel
 from diploid_agent._compat import atomic_replace
 from diploid_agent.config import (
     ConfigPersistenceError,
+    MeshConfig,
     NotificationsConfig,
     PluginConfig,
     TaskConfig,
@@ -47,15 +48,51 @@ _T = TypeVar("_T", bound=BaseModel)
 # Credential field-name suffixes masked by ``get_config`` — a new secret field
 # named ``*_token`` / ``*_api_key`` / ``*_key`` / ``*_secret`` / ``*_password``
 # is redacted structurally instead of requiring a list update.
-_SECRET_FIELD_SUFFIXES: tuple[str, ...] = ("token", "api_key", "_key", "secret", "password")
+_SECRET_FIELD_SUFFIXES: tuple[str, ...] = (
+    "token",
+    "api_key",
+    "_key",
+    "secret",
+    "password",
+    "webhook_url",
+)
+_SECRET_KV_LIST_KEYS: frozenset[str] = frozenset({"env", "headers"})
+_SUPPORTED_UPDATE_CONFIG_KEYS: frozenset[str] = frozenset({"telegram", "plugins"})
+
+
+def _redact_kv_list(items: list[Any]) -> list[Any]:
+    """Redact values in ``KEY=VALUE`` / ``Name: Value`` lists while keeping names."""
+    redacted: list[Any] = []
+    for item in items:
+        if not isinstance(item, str):
+            redacted.append(item)
+            continue
+        if "=" in item:
+            name, _ = item.split("=", 1)
+            redacted.append(f"{name}=***")
+        elif ":" in item:
+            name, _ = item.split(":", 1)
+            redacted.append(f"{name}: ***")
+        else:
+            redacted.append("***")
+    return redacted
 
 
 def _redact_secret_fields(node: Any) -> None:
     """Mask dict values whose key names look like credential fields."""
     if isinstance(node, dict):
         for key, value in node.items():
-            if isinstance(key, str) and key.lower().endswith(_SECRET_FIELD_SUFFIXES):
+            if not isinstance(key, str):
+                _redact_secret_fields(value)
+                continue
+            lower_key = key.lower()
+            if lower_key.endswith(_SECRET_FIELD_SUFFIXES):
                 node[key] = "***"
+            elif lower_key in _SECRET_KV_LIST_KEYS:
+                if isinstance(value, list):
+                    node[key] = _redact_kv_list(value)
+                elif isinstance(value, dict):
+                    node[key] = {k: "***" for k in value}
             else:
                 _redact_secret_fields(value)
     elif isinstance(node, list):
@@ -112,6 +149,8 @@ class RuntimeConfigManager:
             Path(config.harness.session_store_path).expanduser().parent / "runtime-overrides.yaml"
         )
         self._loaded_overrides: dict[str, Any] | None = None
+        self._plugins_overridden: bool = False
+        self._mesh_overridden: bool = False
 
     @property
     def _plan_manager(self) -> Any:
@@ -179,10 +218,20 @@ class RuntimeConfigManager:
     ) -> str:
         """Apply a partial update to a config section and persist overrides."""
         with self._lock:
+            merged = current.model_dump()
             for field in new.model_fields_set:
-                setattr(current, field, getattr(new, field))
+                merged[field] = getattr(new, field)
+            validated = type(current).model_validate(merged)
+            previous = {field: getattr(current, field) for field in new.model_fields_set}
+            for field in new.model_fields_set:
+                setattr(current, field, getattr(validated, field))
             if post is not None:
-                post()
+                try:
+                    post()
+                except Exception:
+                    for field, value in previous.items():
+                        setattr(current, field, value)
+                    raise
             if not self._save_overrides_fn():
                 raise ConfigPersistenceError(error)
             return success
@@ -230,7 +279,35 @@ class RuntimeConfigManager:
         self._load_override("timer", TimerConfig)
         self._load_override("notifications", NotificationsConfig)
         self._load_override("telegram", TelegramConfig)
+        self._load_mesh_override(data.get("mesh"))
         self._load_plugins_override(data.get("plugins"))
+
+    def _load_mesh_override(self, section: Any) -> None:
+        """Load persisted mesh routing overrides (chat_map, chat_mapping, fallback_chat_id)."""
+        if section is None:
+            return
+        if not isinstance(section, dict):
+            logger.warning("Runtime overrides 'mesh' entry is not a dict; skipping")
+            return
+        allowed = {"chat_map", "chat_mapping", "fallback_chat_id"}
+        filtered = {k: v for k, v in section.items() if k in allowed}
+        if not filtered:
+            return
+        try:
+            existing = self.config.harness.mesh
+            merged = existing.model_dump()
+            if "chat_map" in filtered:
+                if not isinstance(filtered["chat_map"], dict):
+                    raise TypeError("mesh.chat_map override must be a dict")
+                merged["chat_map"] = {**merged.get("chat_map", {}), **filtered["chat_map"]}
+            if "chat_mapping" in filtered:
+                merged["chat_mapping"] = filtered["chat_mapping"]
+            if "fallback_chat_id" in filtered:
+                merged["fallback_chat_id"] = filtered["fallback_chat_id"]
+            self.config.harness.mesh = MeshConfig(**merged)
+            self._mesh_overridden = True
+        except (ValueError, TypeError):
+            logger.exception("Invalid mesh override in %s", self._runtime_overrides_path)
 
     def _load_override(self, key: str, model_cls: type) -> None:
         """Load one top-level override section if it is a valid mapping."""
@@ -258,7 +335,7 @@ class RuntimeConfigManager:
             logger.exception("Invalid %s override in %s", key, self._runtime_overrides_path)
 
     def _load_plugins_override(self, section: Any) -> None:
-        """Load the plugins override list, if it is a valid list of mappings."""
+        """Load the plugins override list, distinguishing ``None`` from ``[]``."""
         if section is None:
             return
         if not isinstance(section, list):
@@ -273,9 +350,10 @@ class RuntimeConfigManager:
                 plugins.append(PluginConfig(**item))
             except (ValueError, TypeError):
                 logger.exception("Invalid plugin override in %s", self._runtime_overrides_path)
-        if plugins:
+        if not section or plugins:
             self._warn_shadowed_plugins(plugins)
             self.config.harness.plugins = plugins
+            self._plugins_overridden = True
 
     def _warn_shadowed_plugins(self, override_plugins: list[PluginConfig]) -> None:
         """Warn when the overrides snapshot shadows harness.yaml plugin config.
@@ -316,7 +394,7 @@ class RuntimeConfigManager:
         with self._lock:
             try:
                 self._runtime_overrides_path.parent.mkdir(parents=True, exist_ok=True)
-                overrides = {
+                overrides: dict[str, Any] = {
                     "task": self.config.harness.task.model_dump(exclude_none=True, mode="json"),
                     "waker": self.config.harness.waker.model_dump(exclude_none=True, mode="json"),
                     "timer": self.config.harness.timer.model_dump(exclude_none=True, mode="json"),
@@ -326,11 +404,23 @@ class RuntimeConfigManager:
                     "telegram": self.config.harness.telegram.model_dump(
                         exclude_none=True, mode="json", exclude={"token"}
                     ),
-                    "plugins": [
+                }
+                if self._mesh_overridden or (
+                    isinstance(self._loaded_overrides, dict) and "mesh" in self._loaded_overrides
+                ):
+                    mesh = self.config.harness.mesh
+                    overrides["mesh"] = {
+                        "chat_map": dict(mesh.chat_map),
+                        "chat_mapping": mesh.chat_mapping,
+                        "fallback_chat_id": mesh.fallback_chat_id,
+                    }
+                if self._plugins_overridden or (
+                    isinstance(self._loaded_overrides, dict) and "plugins" in self._loaded_overrides
+                ):
+                    overrides["plugins"] = [
                         p.model_dump(exclude_none=True, mode="json")
                         for p in self.config.harness.plugins
-                    ],
-                }
+                    ]
                 tmp_path = self._runtime_overrides_path.with_suffix(".yaml.tmp")
                 tmp_path.write_text(
                     yaml.safe_dump(overrides, sort_keys=False, default_flow_style=False),
@@ -458,6 +548,7 @@ class RuntimeConfigManager:
                     by_name[plugin.name] = plugin
             merged = list(by_name.values())
             self.config.harness.plugins = merged
+            self._plugins_overridden = True
             self._plugins.reconfigure(merged)
             self._runtime_plugins._register_plugin_mcp_servers()
             self._context_builder.plugin_manager = self._plugins
@@ -482,6 +573,7 @@ class RuntimeConfigManager:
                 mesh.chat_mapping = chat_mapping
             if fallback_chat_id is not None:
                 mesh.fallback_chat_id = fallback_chat_id
+            self._mesh_overridden = True
             if not self._save_overrides_fn():
                 raise ConfigPersistenceError(
                     "Mesh chat map updated in memory but persistence failed"
@@ -498,16 +590,26 @@ class RuntimeConfigManager:
     def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
         """Apply a partial runtime configuration update.
 
-        Supported top-level keys: ``telegram`` and ``plugins``. Other keys are
-        ignored. The updated live configuration is returned.
+        Supported top-level keys: ``telegram`` and ``plugins``. Unknown
+        top-level keys raise ``ValueError``. The updated live configuration is
+        returned.
 
         Raises:
+            ValueError: If ``patch`` contains unsupported top-level keys or
+                invalid section values.
             ConfigPersistenceError: If the in-memory update succeeds but the
                 runtime-overrides file cannot be written.
         """
+        unknown = sorted(set(patch.keys()) - _SUPPORTED_UPDATE_CONFIG_KEYS)
+        if unknown:
+            raise ValueError(f"Unknown config section(s): {', '.join(unknown)}")
         with self._lock:
-            if "telegram" in patch:
-                self.update_telegram_config(TelegramConfig(**patch["telegram"]))
-            if "plugins" in patch:
-                self.update_plugins_config([PluginConfig(**p) for p in patch["plugins"]])
+            telegram_cfg = TelegramConfig(**patch["telegram"]) if "telegram" in patch else None
+            plugins_cfg = (
+                [PluginConfig(**p) for p in patch["plugins"]] if "plugins" in patch else None
+            )
+            if telegram_cfg is not None:
+                self.update_telegram_config(telegram_cfg)
+            if plugins_cfg is not None:
+                self.update_plugins_config(plugins_cfg)
             return self.get_config()

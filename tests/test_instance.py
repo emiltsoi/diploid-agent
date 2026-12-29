@@ -125,8 +125,31 @@ def test_second_attempt_by_same_manager_is_reentrant(tmp_path: Path) -> None:
     assert im.acquire("chat-1") is True
     assert im.acquire("chat-1") is True
     assert im.is_ours("chat-1") is True
+    # First release decrements reentrancy depth without dropping the lock.
+    im.release("chat-1")
+    assert im.is_held("chat-1") is True
+    assert im.is_ours("chat-1") is True
+    # Second release drops depth to 0 and unlocks.
     im.release("chat-1")
     assert im.is_held("chat-1") is False
+
+
+def test_release_and_reacquire_keeps_heartbeat_alive(tmp_path: Path) -> None:
+    im = InstanceManager(tmp_path, "i-1", ttl_seconds=0.3, heartbeat_interval=0.05)
+    try:
+        for _ in range(25):
+            assert im.acquire("chat-1") is True
+            im.release("chat-1")
+            assert im.acquire("chat-1") is True
+            im.release("chat-1")
+        assert im.acquire("chat-1") is True
+        time.sleep(0.4)
+        assert im.is_held("chat-1") is True
+        assert im._heartbeat_thread is not None
+        assert im._heartbeat_thread.is_alive()
+    finally:
+        im.release("chat-1")
+        im.stop_heartbeat()
 
 
 def test_different_thread_in_same_process_cannot_reenter(tmp_path: Path) -> None:

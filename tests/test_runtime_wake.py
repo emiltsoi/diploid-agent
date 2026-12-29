@@ -94,3 +94,44 @@ def test_record_mesh_message_runs_under_actions_lock() -> None:
     from diploid_agent.runtime.actions import RuntimeActions
 
     assert hasattr(RuntimeActions.record_mesh_message, "__wrapped__")
+
+
+def test_recall_enforces_chat_scope_and_releases_lock(tmp_path: Path) -> None:
+    runtime = AgentRuntime(_make_config(tmp_path))
+    seen: dict = {}
+
+    class _FakeBackend:
+        def recall(self, query, *, tags=None, kind=None, max_tokens=None):
+            seen["query"] = query
+            seen["tags"] = tags
+            seen["lock_held"] = runtime._lock._is_owned()
+            return "scoped memory"
+
+    mm = runtime._memory_manager("chat-a")
+    mm.backend = _FakeBackend()  # type: ignore[assignment]
+
+    res = runtime.recall(
+        "chat-a",
+        "secret?",
+        tags=["topic:work", "chat:chat-b", " CHAT:chat-c ", "topic:work"],
+    )
+    assert res.reply == "scoped memory"
+    assert seen["tags"] == ["topic:work", "chat:chat-a"]
+    assert seen["lock_held"] is False
+
+
+def test_retain_runs_memory_write_outside_lock(tmp_path: Path) -> None:
+    runtime = AgentRuntime(_make_config(tmp_path))
+    seen: dict = {}
+
+    mm = runtime._memory_manager("chat-a")
+
+    def fake_retain(content, *, tags=None, context=None):
+        seen["content"] = content
+        seen["lock_held"] = runtime._lock._is_owned()
+
+    mm.retain = fake_retain  # type: ignore[method-assign]
+    res = runtime.retain("chat-a", "hello")
+    assert res.reply == "Retained."
+    assert seen["content"] == "hello"
+    assert seen["lock_held"] is False

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -11,7 +12,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Any
 
-from diploid_agent._compat import atomic_replace
+from diploid_agent._compat import atomic_replace, fcntl, fsync_dir
 
 
 class DispatchStatus(Enum):
@@ -92,6 +93,7 @@ class DispatchStore:
         self._dispatches: dict[str, Dispatch] = {}
         self._lock = Lock()
         self._path = path
+        self._lock_path = path.with_suffix(path.suffix + ".lock") if path is not None else None
         if path is not None:
             self.load()
 
@@ -112,40 +114,57 @@ class DispatchStore:
                 except (json.JSONDecodeError, KeyError, ValueError):
                     continue
                 self._dispatches[dispatch.id] = dispatch
-            # Persist the eviction sweep so a stale file shrinks at boot.
-            self._save()
+            # Persist the eviction sweep so a stale file shrinks at boot without
+            # rewriting clean files unnecessarily.
+            if self._evict_terminal():
+                self._save()
 
-    def _evict_terminal(self) -> None:
+    def _evict_terminal(self) -> bool:
         """Drop terminal dispatches past the retention window or count cap.
 
         Pending dispatches are never evicted — they are load-bearing for
         continuations. An evicted dispatch can no longer be continued:
         ``get``/``set_result`` return ``None`` as for any unknown id.
+        Returns True if any dispatch was evicted.
         """
+        evicted = False
         now = time.time()
         terminal = [d for d in self._dispatches.values() if d.status in _TERMINAL_STATUSES]
         for d in terminal:
             stamp = _age_key(d)
             if stamp and now - stamp > _TERMINAL_RETENTION_SECONDS:
                 del self._dispatches[d.id]
+                evicted = True
         remaining = [d for d in self._dispatches.values() if d.status in _TERMINAL_STATUSES]
         if len(remaining) > _TERMINAL_MAX_KEPT:
             remaining.sort(key=_age_key)
             for d in remaining[: len(remaining) - _TERMINAL_MAX_KEPT]:
                 del self._dispatches[d.id]
+                evicted = True
+        return evicted
 
     def _save(self) -> None:
         if self._path is None:
             return
         self._evict_terminal()
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        lines = [
-            json.dumps(dispatch.to_dict(), default=str) + "\n"
-            for dispatch in self._dispatches.values()
-        ]
-        tmp_path = self._path.with_suffix(self._path.suffix + ".new")
-        tmp_path.write_text("".join(lines), encoding="utf-8")
-        atomic_replace(tmp_path, self._path)
+        lock_path = self._lock_path or self._path.with_suffix(self._path.suffix + ".lock")
+        with open(lock_path, "a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                lines = [
+                    json.dumps(dispatch.to_dict(), default=str) + "\n"
+                    for dispatch in self._dispatches.values()
+                ]
+                tmp_path = self._path.with_suffix(self._path.suffix + ".new")
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    f.write("".join(lines))
+                    f.flush()
+                    os.fsync(f.fileno())
+                atomic_replace(tmp_path, self._path)
+                fsync_dir(self._path.parent)
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     def add(
         self,

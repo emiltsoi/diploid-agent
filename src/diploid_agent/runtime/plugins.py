@@ -3,16 +3,62 @@
 from __future__ import annotations
 
 import json as _json
+import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from diploid_agent._compat import subprocess_hidden_kwargs
+from diploid_agent._compat import (
+    atomic_replace,
+    kill_process_tree,
+    subprocess_session_kwargs,
+)
 from diploid_agent.config import Config, PluginConfig
 from diploid_agent.locking import locked
 from diploid_agent.models import ChatResult
+
+_SANDBOX_SCRUBBED_ENV = frozenset(
+    {
+        "WINDSURF_API_KEY",
+        "ACP_API_KEY",
+        "HARNESS_API_KEY",
+        "TELEGRAM_BOT_TOKEN",
+        "HINDSIGHT_API_KEY",
+    }
+)
+
+
+def _is_safe_state_filename(filename: str) -> bool:
+    return bool(
+        filename
+        and filename != "."
+        and "\x00" not in filename
+        and "/" not in filename
+        and "\\" not in filename
+        and ".." not in filename
+        and not Path(filename).is_absolute()
+    )
+
+
+def _atomic_copy2(src: Path, dst: Path) -> None:
+    """Atomically copy ``src`` to ``dst`` while preserving metadata/mtime."""
+    fd, tmp_name = tempfile.mkstemp(dir=dst.parent, prefix=f".{dst.name}.", suffix=".tmp")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        shutil.copy2(src, tmp_path)
+        atomic_replace(tmp_path, dst)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -57,21 +103,31 @@ class RuntimePlugins:
 
     _BODY_STATE_FILES = ("chat_body_state.json", "body_state.json", "body.json")
 
+    @locked
     def _snapshot_plugin_states(self, chat_id: str) -> None:
         """Snapshot durable plugin and body state files before a transport restart."""
         chat_dir = self._chat_store.chat_dir(chat_id)
         snapshot_dir = chat_dir / ".snapshots"
         snapshot_dir.mkdir(parents=True, exist_ok=True)
+        resolved_chat = chat_dir.resolve()
+        resolved_snap = snapshot_dir.resolve()
 
         files = set(self._plugins.durable_files())
         files.update(self._BODY_STATE_FILES)
 
         for filename in files:
+            if not _is_safe_state_filename(filename):
+                continue
             src = chat_dir / filename
+            if not src.resolve().is_relative_to(resolved_chat):
+                continue
             if src.exists():
                 dst = snapshot_dir / f"{filename}.snapshot"
-                shutil.copy2(src, dst)
+                if not dst.resolve().is_relative_to(resolved_snap):
+                    continue
+                _atomic_copy2(src, dst)
 
+    @locked
     def _restore_plugin_states(self, chat_id: str) -> None:
         """Restore durable plugin and body state files after a transport wake.
 
@@ -91,6 +147,8 @@ class RuntimePlugins:
         snapshot_dir = chat_dir / ".snapshots"
         if not snapshot_dir.exists():
             return
+        resolved_chat = chat_dir.resolve()
+        resolved_snap = snapshot_dir.resolve()
 
         durable = set(self._plugins.durable_files())
         durable.update(self._BODY_STATE_FILES)
@@ -99,17 +157,26 @@ class RuntimePlugins:
         skipped: dict[str, str] = {}
         for snapshot in snapshot_dir.glob("*.snapshot"):
             filename = snapshot.stem
+            if not _is_safe_state_filename(filename):
+                skipped[filename] = "unsafe_path"
+                continue
             if filename not in durable:
                 skipped[filename] = "not_durable"
                 continue
+            if not snapshot.resolve().is_relative_to(resolved_snap):
+                skipped[filename] = "unsafe_path"
+                continue
             original = chat_dir / filename
+            if not original.resolve().is_relative_to(resolved_chat):
+                skipped[filename] = "unsafe_path"
+                continue
             if original.exists():
                 live_mtime = original.stat().st_mtime
                 snap_mtime = snapshot.stat().st_mtime
                 if live_mtime >= snap_mtime:
                     skipped[filename] = "live_newer"
                     continue
-            shutil.copy2(snapshot, original)
+            _atomic_copy2(snapshot, original)
             applied.append(filename)
 
         if self._lifecycle_log is not None and (applied or skipped):
@@ -152,6 +219,7 @@ class RuntimePlugins:
         self.config.harness.mcp.servers = kept
         self._plugin_mcp_server_names = active_names
 
+    @locked
     def plugin_event(
         self,
         chat_id: str,
@@ -216,11 +284,17 @@ class RuntimePlugins:
         self._config_manager._save_runtime_overrides()
         return ChatResult(reply=result)
 
-    @locked
     def plugin_sandbox(self, module: str, plugin: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Run a candidate plugin module through start/stop in a subprocess."""
+        """Run a candidate plugin module through start/stop in a subprocess.
+
+        Deliberately runs the subprocess outside ``self._lock`` so a slow or
+        hung candidate plugin never freezes the harness.
+        """
         data: dict[str, Any] = {"name": "sandbox", "module": module, **(plugin or {})}
         cfg = PluginConfig(**data)
+        with self._lock:
+            plugin_paths = [Path(p) for p in self.config.harness.plugin_paths]
+
         cmd = [
             sys.executable,
             "-m",
@@ -238,22 +312,40 @@ class RuntimePlugins:
             cmd.extend(["--state-file", cfg.state_file])
         if cfg.config:
             cmd.extend(["--config-json", _json.dumps(cfg.config, ensure_ascii=False)])
-        for p in self.config.harness.plugin_paths:
+        for p in plugin_paths:
             if p.exists():
                 cmd.extend(["--plugin-path", str(p)])
 
-        result = subprocess.run(
+        env = {k: v for k, v in os.environ.items() if k not in _SANDBOX_SCRUBBED_ENV}
+        proc = subprocess.Popen(
             cmd,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=30.0,
-            check=False,
-            **subprocess_hidden_kwargs(),
+            env=env,
+            **subprocess_session_kwargs(),
         )
         try:
-            output = _json.loads(result.stdout.splitlines()[-1])
-        except (IndexError, _json.JSONDecodeError) as exc:
-            output = {"ok": False, "error": f"Invalid sandbox output: {result.stdout!r} ({exc})"}
+            stdout, stderr = proc.communicate(timeout=30.0)
+        except subprocess.TimeoutExpired:
+            kill_process_tree(proc.pid)
+            proc.communicate()
+            output: dict[str, Any] = {"ok": False, "error": "Sandbox timed out after 30.0s"}
+            returncode = -1
+        else:
+            returncode = proc.returncode
+            try:
+                output = _json.loads(stdout.splitlines()[-1])
+            except (IndexError, _json.JSONDecodeError) as exc:
+                err_tail = (stderr or "").strip()
+                detail = f" ({err_tail})" if err_tail else ""
+                output = {
+                    "ok": False,
+                    "error": f"Invalid sandbox output: {stdout!r}{detail} ({exc})",
+                }
+        if returncode != 0 and output.get("ok"):
+            output["ok"] = False
+            output.setdefault("error", f"Sandbox exited with status {returncode}")
         if not output.get("ok") and self._incidents is not None:
             self._incidents.record(
                 plugin=cfg.name,
@@ -274,11 +366,13 @@ class RuntimePlugins:
         config: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Scaffold a new plugin module on disk, sandbox it, and return a ready config."""
+        if not name.isidentifier():
+            raise ValueError(f"Unsafe plugin name: {name}")
         target_module = module or name
-        if not target_module.replace("_", "").replace("-", "").isalnum():
+        if not target_module.isidentifier():
             raise ValueError(f"Unsafe plugin module name: {target_module}")
-        if target_module.count(".") or target_module.startswith("/"):
-            raise ValueError(f"Plugin module name must be a bare package name: {target_module}")
+        if not self.config.harness.plugin_paths:
+            raise ValueError("No plugin_paths configured")
 
         plugin_root = self.config.harness.plugin_paths[0].expanduser()
         plugin_root.mkdir(parents=True, exist_ok=True)

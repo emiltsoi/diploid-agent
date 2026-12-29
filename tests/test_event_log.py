@@ -137,3 +137,60 @@ def test_append_durable_failure_does_not_expose_ring_event(tmp_path: Path, monke
         raise AssertionError("durable append should raise")
 
     assert log.since("chat-1", since=0)["events"] == []
+
+
+def test_ring_reads_only_tail_bytes(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "chat-1" / "chat_events.jsonl"
+    path.parent.mkdir(parents=True)
+    # Build a file larger than the tail read window with a malformed-free tail.
+    monkeypatch.setattr("diploid_agent.runtime.event_log._TAIL_READ_BYTES", 512)
+    lines = [
+        json.dumps(
+            {
+                "seq": i,
+                "ts": float(i),
+                "kind": "result",
+                "chat_id": "chat-1",
+                "payload": {"pad": "x" * 80},
+            }
+        )
+        for i in range(1, 20)
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    log = _log(tmp_path)
+    out = log.since("chat-1", since=0)
+    assert out["next_seq"] == 20
+    assert out["truncated"] is True
+    assert out["events"][0]["seq"] > 1
+
+
+def test_append_and_durable_sanitize_surrogates(tmp_path: Path) -> None:
+    log = _log(tmp_path)
+    ev1 = log.append("chat-1", "result", {"text": "bad\ud800surrogate"})
+    ev2 = log.append_durable("chat-1", "result", {"text": "also\udfffbad"})
+    assert ev1["payload"]["text"] == "bad\ufffdsurrogate"
+    assert ev2["payload"]["text"] == "also\ufffdbad"
+
+    reloaded = _log(tmp_path).since("chat-1", since=0)["events"]
+    assert reloaded[0]["payload"]["text"] == "bad\ufffdsurrogate"
+    assert reloaded[1]["payload"]["text"] == "also\ufffdbad"
+
+
+def test_append_rotates_when_exceeding_max_bytes(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("diploid_agent.runtime.event_log._MAX_FILE_BYTES", 200)
+    log = _log(tmp_path)
+    log.append("chat-1", "result", {"data": "a" * 250})
+    log.append("chat-1", "result", {"data": "b" * 10})
+
+    path = tmp_path / "chat-1" / "chat_events.jsonl"
+    rotated = tmp_path / "chat-1" / "chat_events.jsonl.1"
+    assert rotated.exists()
+    assert path.exists()
+    assert json.loads(rotated.read_text(encoding="utf-8").splitlines()[0])["seq"] == 1
+    assert json.loads(path.read_text(encoding="utf-8").splitlines()[0])["seq"] == 2
+
+    # Ring stays intact across rotation.
+    out = log.since("chat-1", since=0)
+    assert [e["seq"] for e in out["events"]] == [1, 2]
+    assert out["next_seq"] == 3

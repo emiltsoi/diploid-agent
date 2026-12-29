@@ -73,7 +73,8 @@ def _install_plugin(harness: ConversationHarness, plugin: StatePlugin) -> None:
     """Replace the plugin manager's plugin list with a single test plugin."""
     monkeypatchable = harness._plugins
 
-    def _plugins_for(_chat_id: str) -> list[StatePlugin]:
+    def _plugins_for(chat_id: str) -> list[StatePlugin]:
+        monkeypatchable._instances[chat_id][plugin.name] = plugin
         return [plugin]
 
     monkeypatchable._plugins_for = _plugins_for  # type: ignore[assignment]
@@ -772,3 +773,172 @@ def test_plugin_list_shows_status(monkeypatch, tmp_path: Path) -> None:
     status = harness.plugin_list("chat-1")
     by_name = {s["name"]: s for s in status}
     assert by_name["ok"]["enabled"] is False
+
+
+def test_hooks_event_refuses_disabled_plugin(tmp_path: Path) -> None:
+    from diploid_agent.plugins.manager import PluginManager
+
+    created: list[str] = []
+    cfg = PluginConfig(name="off", enabled=False)
+    pm = PluginManager(
+        plugins=[cfg],
+        sessions_root=tmp_path,
+        instance_id="i1",
+        instance_started_at=0.0,
+    )
+    pm._load_plugin = lambda c, cid: created.append(c.name) or _BaseTestPlugin()  # type: ignore[method-assign]
+
+    with pytest.raises(KeyError, match="disabled"):
+        pm.event("chat-1", "off", event="ping")
+    assert created == []
+    assert "off" not in pm._instances.get("chat-1", {})
+
+
+def test_fill_prompt_slots_survives_prompt_block_changed_error(tmp_path: Path) -> None:
+    from diploid_agent.plugins.manager import PluginManager
+
+    class FlakyChangePlugin(StatePlugin):
+        def prompt_block_changed(self, since: float | None = None) -> bool | None:
+            raise RuntimeError("mtime exploded")
+
+        def prompt_block(self, max_chars: int | None = None, compact: bool = False) -> str | None:
+            return "recovered"
+
+    cfg = PluginConfig(name="flaky", enabled=True, prompt_slot="self_state")
+    pm = PluginManager(
+        plugins=[cfg],
+        sessions_root=tmp_path,
+        instance_id="i1",
+        instance_started_at=0.0,
+    )
+    pm._instances["chat-1"]["flaky"] = FlakyChangePlugin(cfg, "chat-1", tmp_path)
+
+    slots: dict[str, list[str]] = {}
+    pm.fill_prompt_slots(
+        "chat-1",
+        slots,
+        is_first=False,
+        last_blocks={},
+        last_prompt_time=1.0,
+    )
+    assert slots["self_state"] == ["recovered"]
+
+
+def test_on_shutdown_does_not_instantiate_dormant_chat(tmp_path: Path) -> None:
+    from diploid_agent.plugins.manager import PluginManager
+
+    started: list[str] = []
+    shutdown_calls: list[str] = []
+
+    class TrackPlugin(StatePlugin):
+        def start(self) -> None:
+            started.append(self.chat_id)
+
+        def on_shutdown(self, context: ShutdownContext) -> None:
+            shutdown_calls.append(self.chat_id)
+
+    cfg = PluginConfig(name="tracker", enabled=True)
+    pm = PluginManager(
+        plugins=[cfg],
+        sessions_root=tmp_path,
+        instance_id="i1",
+        instance_started_at=0.0,
+    )
+    pm._load_plugin = lambda c, cid: TrackPlugin(c, cid, tmp_path)  # type: ignore[method-assign]
+
+    pm._get_or_create("active-chat", cfg)
+    assert started == ["active-chat"]
+
+    ctx = ShutdownContext(
+        chat_id="dormant-chat",
+        record=None,
+        reason="shutdown",
+        now=0.0,
+        instance_id="i1",
+        instance_started_at=0.0,
+    )
+    pm.on_shutdown("dormant-chat", ctx)
+    assert started == ["active-chat"]
+    assert shutdown_calls == []
+
+    active_ctx = ShutdownContext(
+        chat_id="active-chat",
+        record=None,
+        reason="shutdown",
+        now=0.0,
+        instance_id="i1",
+        instance_started_at=0.0,
+    )
+    pm.on_shutdown("active-chat", active_ctx)
+    assert shutdown_calls == ["active-chat"]
+
+
+def test_apply_hook_ignores_wrong_return_type(tmp_path: Path) -> None:
+    from diploid_agent.plugins.manager import PluginManager
+
+    class BadReturnPlugin(StatePlugin):
+        def before_turn(self, context: TurnStartContext) -> Any:
+            return "not-a-context"
+
+    cfg = PluginConfig(name="bad_ret", enabled=True)
+    pm = PluginManager(
+        plugins=[cfg],
+        sessions_root=tmp_path,
+        instance_id="i1",
+        instance_started_at=0.0,
+    )
+    pm._instances["chat-1"]["bad_ret"] = BadReturnPlugin(cfg, "chat-1", tmp_path)
+
+    ctx = TurnStartContext(chat_id="chat-1", user_message="hi", model="m1", record=None, now=0.0)
+    result = pm.before_turn("chat-1", ctx)
+    assert result is ctx
+
+
+@pytest.mark.parametrize("bad_file", ["../evil.json", "sub/file.json", "sub\\file.json", "."])
+def test_state_plugin_state_path_rejects_traversal(tmp_path: Path, bad_file: str) -> None:
+    cfg = PluginConfig.model_construct(
+        name="p", enabled=True, state_file=bad_file, prompt_slot="self_state"
+    )
+    plugin = StatePlugin(cfg, "chat-1", tmp_path)
+    with pytest.raises(ValueError, match="Unsafe state_file|escapes"):
+        plugin.state_path()
+
+
+def test_json_state_plugin_safe_template_and_error_handling(tmp_path: Path) -> None:
+    import json
+
+    from diploid_agent.plugins.json_state import JsonStatePlugin
+
+    chat_dir = tmp_path / "chat-1"
+    chat_dir.mkdir(parents=True)
+    state_file = chat_dir / "state.json"
+
+    # Attribute/index traversal placeholders are never evaluated.
+    state_file.write_text(json.dumps({"mood": "calm"}), encoding="utf-8")
+    cfg = PluginConfig(
+        name="j",
+        enabled=True,
+        state_file="state.json",
+        prompt_template="Mood: {mood} {mood.__class__}",
+    )
+    plugin = JsonStatePlugin(cfg, "chat-1", tmp_path)
+    assert plugin.prompt_block() == "Mood: calm {mood.__class__}"
+
+    # Missing key returns None gracefully instead of raising KeyError.
+    cfg_missing = PluginConfig(
+        name="j2",
+        enabled=True,
+        state_file="state.json",
+        prompt_template="Mood: {mood} / {missing}",
+    )
+    assert JsonStatePlugin(cfg_missing, "chat-1", tmp_path).prompt_block() is None
+
+    # Non-dict JSON state is treated as empty without crashing.
+    state_file.write_text('["not", "a", "dict"]', encoding="utf-8")
+    cfg_simple = PluginConfig(
+        name="j3",
+        enabled=True,
+        state_file="state.json",
+        prompt_template="Mood: {mood}",
+    )
+    assert JsonStatePlugin(cfg_simple, "chat-1", tmp_path).prompt_block() is None

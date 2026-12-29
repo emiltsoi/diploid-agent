@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
 import importlib.util
 import json
@@ -59,13 +60,14 @@ def _build_config(args: argparse.Namespace) -> PluginConfig:
 
 def _exercise_plugin(plugin: StatePlugin, chat_id: str) -> None:
     """Run a candidate plugin through a synthetic, safe turn cycle."""
+    tmp_cwd = Path(tempfile.gettempdir())
     record = SessionRecord(
         chat_id=chat_id,
         session_number=1,
         session_id="sandbox-session",
         model="swe-1-7",
         persona="sandbox",
-        cwd=str(Path("/tmp")),
+        cwd=str(tmp_cwd),
         created_at=0.0,
         updated_at=0.0,
         turn_number=1,
@@ -73,6 +75,8 @@ def _exercise_plugin(plugin: StatePlugin, chat_id: str) -> None:
 
     plugin.start()
     plugin.health()
+    plugin.prompt_block_changed(None)
+    plugin.prompt_block(200)
 
     plugin.before_turn(
         TurnStartContext(
@@ -97,7 +101,7 @@ def _exercise_plugin(plugin: StatePlugin, chat_id: str) -> None:
     plugin.before_engine_call(
         EngineCallContext(
             chat_id=chat_id,
-            request=TurnRequest(prompt="hello", cwd=Path("/tmp")),
+            request=TurnRequest(prompt="hello", cwd=tmp_cwd),
             session_id="sandbox-session",
             record=None,
         )
@@ -153,48 +157,57 @@ def main(argv: list[str] | None = None) -> int:
         if p and str(p) not in sys.path:
             sys.path.append(str(p))
 
-    sessions_root = Path(args.sessions_root) if args.sessions_root else Path(tempfile.mkdtemp())
-    sessions_root.mkdir(parents=True, exist_ok=True)
-    chat_dir = sessions_root / safe_dir_name(args.chat_id)
-    chat_dir.mkdir(parents=True, exist_ok=True)
-
-    try:
-        _validate_module(args.module)
-        config = _build_config(args)
-        mod = importlib.import_module(args.module)
-        fake_runtime = FakePluginRuntime(sessions_root=sessions_root, chat_id=args.chat_id)
-        plugin: StatePlugin = mod.Plugin(config, args.chat_id, sessions_root, runtime=fake_runtime)
-
-        _exercise_plugin(plugin, args.chat_id)
-
-        _dump(
-            {
-                "ok": True,
-                "module": args.module,
-                "name": config.name,
-                "checks": [
-                    "start",
-                    "health",
-                    "before_turn",
-                    "before_build_prompt",
-                    "before_engine_call",
-                    "after_engine_call",
-                    "before_record_turn",
-                    "after_turn",
-                    "stop",
-                ],
-            }
+    with contextlib.ExitStack() as stack:
+        sessions_root = (
+            Path(args.sessions_root)
+            if args.sessions_root
+            else Path(stack.enter_context(tempfile.TemporaryDirectory()))
         )
-        return 0
-    except Exception:  # noqa: BLE001
-        _dump(
-            {
-                "ok": False,
-                "module": args.module,
-                "error": traceback.format_exc(),
-            }
-        )
-        return 1
+        sessions_root.mkdir(parents=True, exist_ok=True)
+        chat_dir = sessions_root / safe_dir_name(args.chat_id)
+        chat_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            _validate_module(args.module)
+            config = _build_config(args)
+            mod = importlib.import_module(args.module)
+            fake_runtime = FakePluginRuntime(sessions_root=sessions_root, chat_id=args.chat_id)
+            plugin: StatePlugin = mod.Plugin(
+                config, args.chat_id, sessions_root, runtime=fake_runtime
+            )
+
+            _exercise_plugin(plugin, args.chat_id)
+
+            _dump(
+                {
+                    "ok": True,
+                    "module": args.module,
+                    "name": config.name,
+                    "checks": [
+                        "start",
+                        "health",
+                        "prompt_block_changed",
+                        "prompt_block",
+                        "before_turn",
+                        "before_build_prompt",
+                        "before_engine_call",
+                        "after_engine_call",
+                        "before_record_turn",
+                        "after_turn",
+                        "stop",
+                    ],
+                }
+            )
+            return 0
+        except Exception:  # noqa: BLE001
+            _dump(
+                {
+                    "ok": False,
+                    "module": args.module,
+                    "error": traceback.format_exc(),
+                }
+            )
+            return 1
 
 
 if __name__ == "__main__":

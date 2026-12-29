@@ -159,3 +159,103 @@ def test_turn_ledger_write_failure_does_not_fail_turn(tmp_path: Path) -> None:
     result = metrics._record_turn_metrics("chat-1", 1, "swe-2-high", {"inputTokens": 10}, 0.1)
     assert result["input_tokens"] == 10
     assert metrics._per_chat_metrics["chat-1"]["turns"] == 1
+
+
+def test_metrics_collector_sanitizes_and_validates() -> None:
+    import math
+
+    collector = MetricsCollector(prefix="harness")
+    collector.inc("bad-metric.name", value=2, **{"label-key": "v"})
+    collector.set("special", math.nan, kind="nan")
+    collector.set("special", math.inf, kind="pos")
+    collector.set("special", -math.inf, kind="neg")
+    rendered = collector.render()
+    assert 'harness_bad_metric_name{label_key="v"} 2.0' in rendered
+    assert 'harness_special{kind="nan"} NaN' in rendered
+    assert 'harness_special{kind="pos"} +Inf' in rendered
+    assert 'harness_special{kind="neg"} -Inf' in rendered
+
+    with pytest.raises(ValueError, match="non-negative"):
+        collector.inc("bad-metric.name", value=-1)
+    with pytest.raises(ValueError, match="finite"):
+        collector.inc("bad-metric.name", value=math.nan)
+    with pytest.raises(ValueError, match="already registered as a counter"):
+        collector.set("bad-metric.name", value=1)
+    with pytest.raises(ValueError, match="already registered as a gauge"):
+        collector.inc("special", value=1)
+
+
+def test_record_turn_metrics_handles_none_tokens_and_deep_copy(tmp_path: Path) -> None:
+    metrics = _runtime_metrics(tmp_path)
+    result = metrics._record_turn_metrics(
+        "chat-1",
+        1,
+        "swe-2-high",
+        {
+            "inputTokens": None,
+            "input_tokens": None,
+            "outputTokens": None,
+            "totalTokens": None,
+            "cachedReadTokens": None,
+        },
+        0.2,
+    )
+    assert result["input_tokens"] == 0
+    assert result["output_tokens"] == 0
+    assert result["total_tokens"] == 0
+    assert result["cached_tokens"] == 0
+
+    snapshot = metrics.get_metrics("chat-1")
+    snapshot["cumulative"]["turns"] = 999
+    assert metrics.get_metrics("chat-1")["cumulative"]["turns"] == 1
+
+
+def test_rehydrate_metrics_skips_empty_post_new_session(tmp_path: Path) -> None:
+    from diploid_agent.models import ChatState, SessionRecord
+
+    metrics = _runtime_metrics(tmp_path)
+    old = SessionRecord(
+        chat_id="chat-1",
+        session_number=1,
+        session_id="s1",
+        model="m1",
+        persona="p",
+        cwd="/tmp",
+        created_at=1.0,
+        updated_at=10.0,
+        cumulative_metrics={
+            "turns": 5,
+            "input_tokens": 500,
+            "output_tokens": 50,
+            "total_tokens": 550,
+            "cached_tokens": 100,
+            "latency_seconds": 2.5,
+        },
+    )
+    fresh_empty = SessionRecord(
+        chat_id="chat-1",
+        session_number=2,
+        session_id="s2",
+        model="m1",
+        persona="p",
+        cwd="/tmp",
+        created_at=20.0,
+        updated_at=20.0,
+        cumulative_metrics={},
+    )
+    metrics._store["chat-1"] = ChatState(
+        sessions={1: old, 2: fresh_empty},
+        next_session_number=3,
+    )
+    metrics._rehydrate_metrics()
+    assert metrics.get_metrics("chat-1")["cumulative"]["turns"] == 5
+    assert metrics.get_metrics()["global"]["input_tokens"] == 500
+
+
+def test_turn_ledger_rotates_when_exceeding_max_bytes(tmp_path: Path) -> None:
+    metrics = _runtime_metrics(tmp_path)
+    metrics._turn_ledger_max_bytes = 200
+    for turn in range(1, 8):
+        metrics._record_turn_metrics("chat-1", turn, "swe-2-high", {"inputTokens": 10}, 0.1)
+    assert (tmp_path / "turns.jsonl.1").exists()
+    assert (tmp_path / "turns.jsonl").exists()

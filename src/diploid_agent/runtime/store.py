@@ -140,6 +140,10 @@ class ChatSessionStore:
 
     def chat_dir(self, chat_id: str) -> Path:
         safe = safe_dir_name(chat_id)
+        root = self.sessions_root.resolve()
+        candidate = (root / safe).resolve()
+        if not candidate.is_relative_to(root) or candidate == root:
+            raise ValueError(f"chat_id resolves outside sessions_root: {chat_id!r}")
         return self.sessions_root / safe
 
     def telegram_message_registry_path(self, chat_id: str) -> Path:
@@ -259,10 +263,11 @@ class ChatSessionStore:
         return self.manual_fold_control_plane_parent(chat_id)
 
     def next_session_number(self, chat_id: str) -> int:
-        state = self.chat_state(chat_id)
-        number = state.next_session_number
-        state.next_session_number = number + 1
-        return number
+        with self._lock:
+            state = self.chat_state(chat_id)
+            number = state.next_session_number
+            state.next_session_number = number + 1
+            return number
 
     def generate_label(self, chat_id: str, user_message: str) -> str:
         """Auto-generate a short label from the first user message."""
@@ -270,25 +275,58 @@ class ChatSessionStore:
 
     # ---------------------------------------------------------------- pruning
 
+    def _protected_manual_fold_session_numbers(self, chat_id: str) -> tuple[set[int], bool]:
+        """Return ``(protected_session_numbers, protect_all_manual_folded)`` for a chat.
+
+        A valid ``pending.json`` protects its source session number; an
+        unreadable/corrupt ``pending.json`` protects all ``manual_folded``
+        records so operator recovery is never broken by premature pruning.
+        """
+        from diploid_agent.manual_fold import (
+            ManualFoldError,
+            pending_path,
+            read_pending_restoration,
+        )
+
+        marker = pending_path(self.chat_dir(chat_id))
+        if not marker.exists():
+            return set(), False
+        try:
+            pending = read_pending_restoration(self.chat_dir(chat_id))
+        except (ManualFoldError, OSError, ValueError):
+            return set(), True
+        if pending is None:
+            return set(), False
+        return {pending.source_session_number}, False
+
     def prune_chat(self, chat_id: str) -> None:
         """Delete archived sessions older than the prune window."""
         if not self.config.harness.session_prune_enabled:
             return
-        state = self.chat_state(chat_id)
-        active = self.active_record(chat_id)
+        protected_manual_folds, protect_all_manual_folded = (
+            self._protected_manual_fold_session_numbers(chat_id)
+        )
         cutoff = time.time() - (self.config.harness.session_prune_days * 86400)
-        to_remove: list[int] = []
-        for number, record in state.sessions.items():
-            if active and number == active.session_number:
-                continue
-            if record.updated_at >= cutoff:
-                continue
-            to_remove.append(number)
+        with self._lock:
+            state = self.chat_state(chat_id)
+            active = self.active_record(chat_id)
+            to_remove: list[int] = []
+            for number, record in state.sessions.items():
+                if active and number == active.session_number:
+                    continue
+                if record.manual_folded and (
+                    protect_all_manual_folded or number in protected_manual_folds
+                ):
+                    continue
+                if record.updated_at >= cutoff:
+                    continue
+                to_remove.append(number)
+            for number in to_remove:
+                del state.sessions[number]
         for number in to_remove:
             archive = self.archive_dir(chat_id, number)
             if archive.exists():
                 shutil.rmtree(archive)
-            del state.sessions[number]
 
     def prune_and_compact(self, chat_id: str) -> None:
         if self.config.harness.session_prune_enabled:
@@ -298,6 +336,8 @@ class ChatSessionStore:
     def prune_all(self) -> None:
         if not self.config.harness.session_prune_enabled:
             return
-        for chat_id in list(self._store.keys()):
+        with self._lock:
+            chat_ids = list(self._store.keys())
+        for chat_id in chat_ids:
             self.prune_chat(chat_id)
         self.compact_store()

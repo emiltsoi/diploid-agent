@@ -724,3 +724,65 @@ def test_supersede_create_if_absent_never_overwrites_same_id(tmp_path: Path) -> 
     assert superseded == []
     assert stored.payload["restart_nonce"] == original.payload["restart_nonce"]
     assert q.get("rc-old") is not None
+
+
+def test_reads_and_noops_skip_save(tmp_path: Path, monkeypatch) -> None:
+    q = WakeQueue(tmp_path / "wake.jsonl")
+    _seed_event(q, "w1")
+    saves = 0
+    orig_save = q._save
+
+    def counting_save() -> None:
+        nonlocal saves
+        saves += 1
+        orig_save()
+
+    monkeypatch.setattr(q, "_save", counting_save)
+
+    # Pure read methods never rewrite the file.
+    assert q.get("w1") is not None
+    assert len(q.pending()) == 1
+    assert q.pending_count() == 1
+    assert q.due_count(now=10.0) == 1
+    assert saves == 0
+
+    # No-op pop_due (nothing due before scheduled_at).
+    assert q.pop_due(now=-10.0, lease_seconds=60.0) == []
+    assert saves == 0
+
+    # No-op mutations skip _save.
+    assert q.complete("missing") is None
+    assert q.defer("missing", retry_after=1.0, now=1.0) is None
+    assert q.fail("missing", retry_after=1.0, now=1.0) is None
+    assert q.cancel(chat_id="other") == 0
+    assert q.cancel_event("missing") is None
+    assert q.cancel_older_than(-1.0) == 0
+    assert q.cancel_dormant("w1") is None
+    assert q.ready("w1") is not None
+    assert saves == 0
+
+
+def test_ready_persists_payload_updates_and_sanitizes(tmp_path: Path) -> None:
+    path = tmp_path / "wake.jsonl"
+    q = WakeQueue(path)
+    q.enqueue(
+        WakeEvent(
+            id="w-sub",
+            chat_id="c1",
+            reason="dispatch",
+            priority=1,
+            scheduled_at=0.0,
+            created_at=0.0,
+            payload={"dispatch_id": "d1"},
+            ready=False,
+        )
+    )
+    updated = q.ready("w-sub", now=5.0, payload_updates={"result": "ok\ud800!"})
+    assert updated is not None
+    assert updated.ready is True
+
+    reloaded = WakeQueue(path).get("w-sub")
+    assert reloaded is not None
+    assert reloaded.ready is True
+    assert reloaded.payload["dispatch_id"] == "d1"
+    assert reloaded.payload["result"] == "ok\ufffd!"

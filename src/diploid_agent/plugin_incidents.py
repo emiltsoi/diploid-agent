@@ -11,7 +11,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from diploid_agent._compat import fcntl, fsync_dir
+from diploid_agent._compat import atomic_replace, fcntl, fsync_dir
+
+_DEFAULT_MAX_BYTES = 5 * 1024 * 1024
 
 
 @dataclass
@@ -26,11 +28,54 @@ class PluginIncident:
 
 
 class PluginIncidentStore:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, max_bytes: int = _DEFAULT_MAX_BYTES) -> None:
         self.path = path
+        self._max_bytes = max_bytes
         self._lock_path = path.with_suffix(path.suffix + ".lock")
         self._lock = threading.Lock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _rotate_if_needed(self) -> None:
+        """Rotate the incident log to ``.1`` when it reaches ``_max_bytes``.
+
+        Caller must hold ``self._lock`` and the cross-process flock.
+        """
+        if self._max_bytes <= 0 or not self.path.exists():
+            return
+        try:
+            size = self.path.stat().st_size
+        except OSError:
+            return
+        if size >= self._max_bytes:
+            rotated = self.path.with_name(self.path.name + ".1")
+            atomic_replace(self.path, rotated)
+            fsync_dir(self.path.parent)
+
+    def _append_locked(self, incident: PluginIncident) -> None:
+        """Append one incident row durably. Caller holds both locks."""
+        self._rotate_if_needed()
+        created = not self.path.exists()
+        with self.path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(asdict(incident), ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        if created:
+            fsync_dir(self.path.parent)
+
+    def _read_all(self) -> list[dict[str, Any]]:
+        if not self.path.exists():
+            return []
+        rows: list[dict[str, Any]] = []
+        for line in self.path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(row, dict):
+                rows.append(row)
+        return rows
 
     def record(
         self,
@@ -50,13 +95,12 @@ class PluginIncidentStore:
             error=error,
             action=action,
         )
-        created = not self.path.exists()
-        with self.path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(asdict(incident), ensure_ascii=False) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
-        if created:
-            fsync_dir(self.path.parent)
+        with self._lock, open(self._lock_path, "a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                self._append_locked(incident)
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
         return incident
 
     def record_if_absent(
@@ -79,14 +123,9 @@ class PluginIncidentStore:
         with self._lock, open(self._lock_path, "a+", encoding="utf-8") as lock_file:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             try:
-                if self.path.exists():
-                    for line in self.path.read_text(encoding="utf-8").splitlines():
-                        try:
-                            row = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-                        if row.get("id") == incident_id:
-                            return PluginIncident(**row), False
+                for row in self._read_all():
+                    if row.get("id") == incident_id:
+                        return PluginIncident(**row), False
                 incident = PluginIncident(
                     id=incident_id,
                     ts=time.time(),
@@ -96,22 +135,18 @@ class PluginIncidentStore:
                     error=error,
                     action=action,
                 )
-                created_file = not self.path.exists()
-                with self.path.open("a", encoding="utf-8") as f:
-                    f.write(json.dumps(asdict(incident), ensure_ascii=False) + "\n")
-                    f.flush()
-                    os.fsync(f.fileno())
-                if created_file:
-                    fsync_dir(self.path.parent)
+                self._append_locked(incident)
                 return incident, True
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     def recent(self, limit: int = 100) -> list[dict[str, Any]]:
-        if not self.path.exists():
+        if limit <= 0:
             return []
-        lines = self.path.read_text(encoding="utf-8").strip().splitlines()
-        return [json.loads(line) for line in lines[-limit:]]
+        return self._read_all()[-limit:]
 
     def for_plugin(self, name: str, limit: int = 100) -> list[dict[str, Any]]:
-        return [i for i in self.recent(limit) if i["plugin"] == name]
+        if limit <= 0:
+            return []
+        matches = [row for row in self._read_all() if row.get("plugin") == name]
+        return matches[-limit:]

@@ -128,3 +128,29 @@ def test_dispatch_store_caps_terminal_count(tmp_path: Path, monkeypatch) -> None
     kept = [store.get(i) for i in ids]
     assert kept[:3] == [None, None, None]
     assert all(k is not None for k in kept[3:])
+
+
+def test_dispatch_store_save_uses_flock_and_fsync(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "dispatches.jsonl"
+    store = DispatchStore(path)
+    flock_ops: list[int] = []
+    fsync_calls: list[int] = []
+    dir_fsync_calls: list[Path] = []
+
+    from diploid_agent.dispatch import fcntl as dispatch_fcntl
+
+    orig_flock = dispatch_fcntl.flock
+
+    def recording_flock(fd: int, op: int) -> None:
+        flock_ops.append(op)
+        orig_flock(fd, op)
+
+    monkeypatch.setattr(dispatch_fcntl, "flock", recording_flock)
+    monkeypatch.setattr("diploid_agent.dispatch.os.fsync", lambda fd: fsync_calls.append(fd))
+    monkeypatch.setattr("diploid_agent.dispatch.fsync_dir", lambda p: dir_fsync_calls.append(p))
+
+    store.add("chat-1", "session-1")
+    assert dispatch_fcntl.LOCK_EX in flock_ops
+    assert dispatch_fcntl.LOCK_UN in flock_ops
+    assert len(fsync_calls) == 1
+    assert dir_fsync_calls == [tmp_path]

@@ -1194,6 +1194,7 @@ class RuntimeRestart:
         cause: str,
         *,
         generation: int | None = None,
+        is_self: bool | None = None,
     ) -> None:
         """A scheduled restart will not fire: reopen the gate, record, notify.
 
@@ -1202,7 +1203,8 @@ class RuntimeRestart:
         instead of the service refusing work while still alive, and resets the
         cooldown so a retry is not blocked.
         """
-        is_self = self._is_self_unit(service)
+        if is_self is None:
+            is_self = self._is_self_unit(service)
         pending: dict[str, Any] = {}
         with self._lock:
             if generation is not None and generation != self._restart_generation:
@@ -1278,6 +1280,7 @@ class RuntimeRestart:
                 chat_id,
                 "scheduled restart never fired",
                 generation=generation,
+                is_self=True,
             )
 
         threading.Thread(target=_reaper, daemon=True, name="restart-watchdog").start()

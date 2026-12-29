@@ -120,7 +120,7 @@ class RuntimeTaskBoard:
     def handle(self, plan: Plan) -> None:
         """``PlanManager.on_change`` entry point — never blocks, never raises."""
         chat_id = plan.chat_id
-        if chat_id is None or self._stop.is_set():
+        if chat_id is None or plan.name == "__cron__" or self._stop.is_set():
             return
         with self._cv:
             self._dirty.add(chat_id)
@@ -146,7 +146,7 @@ class RuntimeTaskBoard:
 
     def _select(self, chat_id: str) -> Plan | None:
         """Newest non-terminal plan wins; else the newest terminal (frozen)."""
-        plans = self._plans.list_plans(chat_id)
+        plans = [p for p in self._plans.list_plans(chat_id) if p.name != "__cron__"]
         for plan in plans:
             if plan.status not in _TERMINAL_PLAN_STATUSES:
                 return plan

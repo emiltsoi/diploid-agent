@@ -358,3 +358,75 @@ def test_overrides_silent_when_plugin_env_matches(
 
     assert "shadow" not in caplog.text
     assert "drop mcp_server env" not in caplog.text
+
+
+def test_generation_bumps_on_add_remove_toggle_and_cache_clears(tmp_path: Path) -> None:
+    from diploid_agent.plugins.manager import PluginManager
+
+    pm = PluginManager(
+        plugins=[],
+        sessions_root=tmp_path,
+        instance_id="i1",
+        instance_started_at=0.0,
+    )
+    gen0 = pm._generation
+    pm.add_plugin(PluginConfig(name="p1", enabled=True))
+    gen1 = pm._generation
+    assert gen1 > gen0
+
+    pm._plugins_for("c1")
+    assert "c1" in pm._hooks._enabled_cache
+
+    pm.toggle_plugin("p1", False)
+    gen2 = pm._generation
+    assert gen2 > gen1
+
+    pm.remove_plugin("p1")
+    gen3 = pm._generation
+    assert gen3 > gen2
+
+    pm.stop_all()
+    assert pm._hooks._enabled_cache == {}
+
+
+def test_rollback_recycles_instance_on_config_change(tmp_path: Path) -> None:
+    from diploid_agent.plugins.manager import PluginManager
+
+    cfg_v1 = PluginConfig(name="p1", enabled=True, state_file="v1.json")
+    cfg_v2 = PluginConfig(name="p1", enabled=True, state_file="v2.json")
+    pm = PluginManager(
+        plugins=[cfg_v1],
+        sessions_root=tmp_path,
+        instance_id="i1",
+        instance_started_at=0.0,
+    )
+    fake = MagicMock()
+    pm._instances["c1"]["p1"] = fake
+    pm.reconfigure([cfg_v2])
+    fake_v2 = MagicMock()
+    pm._instances["c1"]["p1"] = fake_v2
+
+    pm.rollback(1)
+    assert fake_v2.stop.called
+    assert "p1" not in pm._instances.get("c1", {})
+
+
+def test_get_or_create_calls_stop_when_start_fails(tmp_path: Path) -> None:
+    from diploid_agent.plugins.broken import FailedPlugin
+    from diploid_agent.plugins.manager import PluginManager
+
+    cfg = PluginConfig(name="flaky", enabled=True)
+    pm = PluginManager(
+        plugins=[cfg],
+        sessions_root=tmp_path,
+        instance_id="i1",
+        instance_started_at=0.0,
+    )
+    fake = MagicMock()
+    fake.start.side_effect = RuntimeError("partial start failure")
+    pm._load_plugin = lambda _cfg, _cid: fake  # type: ignore[method-assign]
+
+    instance = pm._get_or_create("c1", cfg)
+    assert isinstance(instance, FailedPlugin)
+    fake.stop.assert_called_once()
+    assert "partial start failure" in instance.error

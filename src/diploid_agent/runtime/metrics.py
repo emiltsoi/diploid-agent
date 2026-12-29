@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import time
@@ -10,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from diploid_agent._compat import atomic_replace
 from diploid_agent.context_window import (
     CONTEXT_WINDOW_SOURCE_SERVER,
     ContextWindowResolution,
@@ -32,6 +34,30 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_TURN_LEDGER_MAX_BYTES = 10 * 1024 * 1024
+_DEFAULT_HEALTH_CACHE_TTL = 10.0
+
+
+def _int_token(usage: dict[str, Any], *keys: str) -> int:
+    for key in keys:
+        value = usage.get(key)
+        if value is not None:
+            return int(value)
+    return 0
+
+
+def _strip_tracebacks(value: Any) -> Any:
+    if isinstance(value, str):
+        if "Traceback (most recent call last):" in value:
+            lines = [line.strip() for line in value.splitlines() if line.strip()]
+            return lines[-1] if lines else ""
+        return value
+    if isinstance(value, dict):
+        return {k: _strip_tracebacks(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_strip_tracebacks(v) for v in value]
+    return value
+
 
 class RuntimeMetrics:
     """Owns per-chat and global metrics, health probes, and prometheus formatting."""
@@ -49,6 +75,8 @@ class RuntimeMetrics:
         context_builder_fn: Callable[[], ContextBuilder],
         notifier_fn: Callable[[], Any],
         context_window_resolver: Callable[[SessionRecord], ContextWindowResolution] | None = None,
+        health_cache_ttl: float = _DEFAULT_HEALTH_CACHE_TTL,
+        turn_ledger_max_bytes: int = _TURN_LEDGER_MAX_BYTES,
     ) -> None:
         self.metrics = metrics
         self._store = store
@@ -63,6 +91,9 @@ class RuntimeMetrics:
         self._context_builder_fn = context_builder_fn
         self._notifier_fn = notifier_fn
         self._context_window_resolver = context_window_resolver
+        self._health_cache_ttl = health_cache_ttl
+        self._health_cache: tuple[float, tuple[int, int, int], dict[str, Any]] | None = None
+        self._turn_ledger_max_bytes = turn_ledger_max_bytes
         self._per_chat_metrics: dict[str, dict[str, Any]] = {}
         self._global_metrics: dict[str, Any] = {
             "turns": 0,
@@ -96,7 +127,11 @@ class RuntimeMetrics:
         """Seed per-chat and global metrics from the on-disk session store."""
         with self._lock:
             for chat_state in self._store.values():
-                record = max(chat_state.sessions.values(), key=lambda r: r.updated_at, default=None)
+                record = max(
+                    (r for r in chat_state.sessions.values() if r.cumulative_metrics),
+                    key=lambda r: r.updated_at,
+                    default=None,
+                )
                 if not record or not record.cumulative_metrics:
                     continue
                 cumulative = record.cumulative_metrics
@@ -141,14 +176,14 @@ class RuntimeMetrics:
             "chat_id": chat_id,
             "turn_number": turn_number,
             "model": model,
-            "input_tokens": usage.get("inputTokens") or usage.get("input_tokens", 0),
-            "output_tokens": usage.get("outputTokens") or usage.get("output_tokens", 0),
-            "total_tokens": usage.get("totalTokens") or usage.get("total_tokens", 0),
-            "cached_tokens": usage.get("cachedReadTokens") or usage.get("cached_tokens", 0),
+            "input_tokens": _int_token(usage, "inputTokens", "input_tokens"),
+            "output_tokens": _int_token(usage, "outputTokens", "output_tokens"),
+            "total_tokens": _int_token(usage, "totalTokens", "total_tokens"),
+            "cached_tokens": _int_token(usage, "cachedReadTokens", "cached_tokens"),
             "prompt_chars": prompt_chars,
             "latency_seconds": round(latency_seconds, 3),
         }
-        context_usage_payload_dict = context_usage_payload(context_usage)
+        context_usage_payload_dict = context_usage_payload(context_usage, persisted=True)
         if context_usage_payload_dict is not None:
             turn_metrics["server_context_usage"] = context_usage_payload_dict
             if context_usage_payload_dict["freshness"] == "fresh":
@@ -234,8 +269,16 @@ class RuntimeMetrics:
                 "session_id": session_id,
                 "flags": flags or [],
             }
-            with open(path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(row, default=str) + "\n")
+            with self._lock:
+                if (
+                    self._turn_ledger_max_bytes > 0
+                    and path.exists()
+                    and path.stat().st_size >= self._turn_ledger_max_bytes
+                ):
+                    rotated = path.with_name(path.name + ".1")
+                    atomic_replace(path, rotated)
+                with open(path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(row, default=str) + "\n")
         except Exception:
             logger.warning("turn ledger append failed", exc_info=True)
 
@@ -248,28 +291,40 @@ class RuntimeMetrics:
         with self._lock:
             if chat_id is None:
                 return {
-                    "global": dict(self._global_metrics),
-                    "recent_turns": list(self._recent_turns),
+                    "global": copy.deepcopy(self._global_metrics),
+                    "recent_turns": copy.deepcopy(list(self._recent_turns)),
                 }
             per_chat = self._per_chat_metrics.get(chat_id, {})
             return {
                 "chat_id": chat_id,
-                "cumulative": per_chat.get("cumulative", {}),
-                "last_turn": per_chat.get("last_turn"),
+                "cumulative": copy.deepcopy(per_chat.get("cumulative", {})),
+                "last_turn": copy.deepcopy(per_chat.get("last_turn")),
             }
 
     def get_prometheus_metrics(self) -> str:
         """Return metrics in Prometheus exposition format."""
         return self.metrics.render()
 
-    def health(self) -> dict[str, Any]:
+    def health(self, *, refresh: bool = False) -> dict[str, Any]:
         """Return the current health of the runtime and its dependencies."""
+        engine = self.engine
+        plugins = self._plugins
+        notifier = self.notifier
+        dep_ids = (id(engine), id(plugins), id(notifier))
+        now_mono = time.monotonic()
+
+        if not refresh and self._health_cache_ttl > 0 and self._health_cache is not None:
+            cached_at, cached_ids, cached_payload = self._health_cache
+            if cached_ids == dep_ids and (now_mono - cached_at) < self._health_cache_ttl:
+                result = copy.deepcopy(cached_payload)
+                result["uptime_seconds"] = round(time.time() - self.instance_started_at, 3)
+                return result
+
         components: dict[str, Any] = {}
 
         acp_healthy = False
         acp_status = "error"
         try:
-            engine = self.engine
             if engine.health():
                 acp_healthy = True
                 acp_status = "ok"
@@ -298,7 +353,7 @@ class RuntimeMetrics:
 
         telegram_healthy = False
         try:
-            telegram_healthy = bool(self.notifier.health())
+            telegram_healthy = bool(notifier.health())
         except Exception as exc:  # noqa: BLE001
             logger.debug("Telegram health check failed: %s", exc)
         components["telegram"] = {
@@ -306,7 +361,7 @@ class RuntimeMetrics:
             "healthy": telegram_healthy,
         }
 
-        plugin_health = self._plugins.plugin_health("0")
+        plugin_health = _strip_tracebacks(plugins.plugin_health_summary())
         plugins_healthy = all(p["healthy"] for p in plugin_health)
         components["plugins"] = {
             "status": "ok" if plugins_healthy else "error",
@@ -315,11 +370,14 @@ class RuntimeMetrics:
         }
 
         overall = "ok" if all(c["healthy"] for c in components.values()) else "degraded"
-        return {
+        payload = {
             "status": overall,
             "uptime_seconds": round(time.time() - self.instance_started_at, 3),
             "components": components,
         }
+        if self._health_cache_ttl > 0:
+            self._health_cache = (time.monotonic(), dep_ids, copy.deepcopy(payload))
+        return payload
 
     def _hindsight_health(self) -> bool:
         """Probe the Hindsight backend health endpoint."""
@@ -332,7 +390,7 @@ class RuntimeMetrics:
         try:
             import httpx
 
-            resp = httpx.get(url, timeout=5.0)
+            resp = httpx.get(url, timeout=2.5)
             return resp.status_code == 200
         except Exception as exc:  # noqa: BLE001
             logger.debug("Hindsight health check failed: %s", exc)

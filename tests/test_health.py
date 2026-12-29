@@ -129,3 +129,135 @@ def test_health_reports_pending_restart(tmp_path: Path) -> None:
     assert pending["chat_id"] == "chat-1"
     assert pending["active_turns"] == 0
     assert pending["session_ops_pending"] is False
+
+
+def test_plugin_health_exception_and_invalid_payload(tmp_path: Path) -> None:
+    from diploid_agent.plugin_incidents import PluginIncidentStore
+    from diploid_agent.plugins.base import StatePlugin
+    from diploid_agent.plugins.manager import PluginManager
+
+    class BoomHealthPlugin(StatePlugin):
+        def health(self):
+            raise RuntimeError("db exploded")
+
+    class WeirdHealthPlugin(StatePlugin):
+        def health(self):
+            return "not-a-dict"  # type: ignore[return-value]
+
+    incidents = PluginIncidentStore(tmp_path / "incidents.jsonl")
+    c_boom = PluginConfig(name="boom", enabled=True)
+    c_weird = PluginConfig(name="weird", enabled=True)
+    pm = PluginManager(
+        plugins=[c_boom, c_weird],
+        sessions_root=tmp_path,
+        instance_id="i1",
+        instance_started_at=0.0,
+        incident_store=incidents,
+    )
+    pm._instances["c1"]["boom"] = BoomHealthPlugin(c_boom, "c1", tmp_path)
+    pm._instances["c1"]["weird"] = WeirdHealthPlugin(c_weird, "c1", tmp_path)
+
+    rows = {r["name"]: r for r in pm.plugin_health("c1")}
+    assert rows["boom"]["healthy"] is False
+    assert rows["boom"]["details"]["error"] == "db exploded"
+    assert "Traceback" not in str(rows["boom"])
+    assert any("Traceback" in i["error"] for i in incidents.recent())
+
+    assert rows["weird"]["healthy"] is False
+    assert rows["weird"]["details"]["error"] == "invalid health payload"
+
+
+def test_plugin_health_summary_aggregates_all_chats(tmp_path: Path) -> None:
+    from diploid_agent.plugins.base import StatePlugin
+    from diploid_agent.plugins.broken import FailedPlugin
+    from diploid_agent.plugins.manager import PluginManager
+
+    class OkPlugin(StatePlugin):
+        def health(self):
+            return {"healthy": True}
+
+    c_ok = PluginConfig(name="ok", enabled=True)
+    c_mix = PluginConfig(name="mix", enabled=True)
+    c_idle = PluginConfig(name="idle", enabled=True)
+    pm = PluginManager(
+        plugins=[c_ok, c_mix, c_idle],
+        sessions_root=tmp_path,
+        instance_id="i1",
+        instance_started_at=0.0,
+    )
+    pm._instances["c1"]["ok"] = OkPlugin(c_ok, "c1", tmp_path)
+    pm._instances["c2"]["ok"] = OkPlugin(c_ok, "c2", tmp_path)
+    pm._instances["c1"]["mix"] = OkPlugin(c_mix, "c1", tmp_path)
+    pm._instances["c2"]["mix"] = FailedPlugin(
+        c_mix, "c2", tmp_path, error="Traceback (most recent call last):\nValueError: bad init"
+    )
+
+    summary = {r["name"]: r for r in pm.plugin_health_summary()}
+    assert summary["ok"] == {
+        "name": "ok",
+        "healthy": True,
+        "details": {"status": "running", "active_chats": 2},
+    }
+    assert summary["idle"]["healthy"] is True
+    assert summary["idle"]["details"]["status"] == "not_started"
+    assert summary["mix"]["healthy"] is False
+    assert summary["mix"]["details"]["active_chats"] == 2
+    assert summary["mix"]["details"]["unhealthy_chats"] == 1
+    assert summary["mix"]["details"]["failed_chats"] == 1
+    assert summary["mix"]["error"] == "ValueError: bad init"
+    assert "Traceback" not in str(summary["mix"])
+
+
+def test_runtime_metrics_health_uses_summary_and_caches(tmp_path: Path) -> None:
+    import threading
+
+    from diploid_agent.metrics import MetricsCollector
+    from diploid_agent.runtime.metrics import RuntimeMetrics
+
+    calls = 0
+
+    class _FakePlugins:
+        def plugin_health_summary(self):
+            nonlocal calls
+            calls += 1
+            return [
+                {
+                    "name": "p1",
+                    "healthy": False,
+                    "error": "Traceback (most recent call last):\nRuntimeError: boom",
+                    "details": {"status": "degraded"},
+                }
+            ]
+
+    class _FakeOk:
+        def health(self) -> bool:
+            return True
+
+    rm = RuntimeMetrics(
+        metrics=MetricsCollector(),
+        store={},
+        lock=threading.RLock(),
+        config=_test_config(tmp_path),
+        engine_fn=lambda: _FakeOk(),
+        instance_started_at=0.0,
+        plugins_fn=lambda: _FakePlugins(),
+        context_builder_fn=lambda: None,
+        notifier_fn=lambda: _FakeOk(),
+        health_cache_ttl=10.0,
+    )
+    fake_engine = _FakeOk()
+    fake_plugins = _FakePlugins()
+    fake_notifier = _FakeOk()
+    rm._engine_fn = lambda: fake_engine
+    rm._plugins_fn = lambda: fake_plugins
+    rm._notifier_fn = lambda: fake_notifier
+
+    first = rm.health()
+    second = rm.health()
+    assert calls == 1
+    assert first["status"] == "degraded"
+    assert first["components"]["plugins"]["details"][0]["error"] == "RuntimeError: boom"
+    assert "Traceback" not in str(second)
+
+    rm.health(refresh=True)
+    assert calls == 2

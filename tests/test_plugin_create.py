@@ -78,3 +78,24 @@ def test_plugin_create_rejects_unsafe_name(tmp_path: Path, monkeypatch):
 
     with pytest.raises(ValueError, match="Unsafe"):
         runtime.plugin_create(name="../bad")
+
+
+def test_plugin_create_rejects_empty_plugin_paths(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("WINDSURF_API_KEY", "test-key")
+    cfg = _make_config(tmp_path)
+    cfg.harness.plugin_paths = []
+    runtime = AgentRuntime(cfg)
+    runtime.engine = FakeEngine()
+
+    with pytest.raises(ValueError, match="No plugin_paths configured"):
+        runtime.plugin_create(name="valid_name")
+
+
+@pytest.mark.parametrize("bad_name", ["bad-name", "123abc", "has.dot"])
+def test_plugin_create_rejects_non_identifier(tmp_path: Path, monkeypatch, bad_name: str):
+    monkeypatch.setenv("WINDSURF_API_KEY", "test-key")
+    runtime = AgentRuntime(_make_config(tmp_path))
+    runtime.engine = FakeEngine()
+
+    with pytest.raises(ValueError, match="Unsafe"):
+        runtime.plugin_create(name=bad_name)

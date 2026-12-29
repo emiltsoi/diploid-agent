@@ -239,3 +239,42 @@ def test_plan_origin_defaults_to_system_and_roundtrips(tmp_path: Path) -> None:
     reloaded = PlanManager(tmp_path)
     assert reloaded.get_plan(plan.id).origin == "system"
     assert reloaded.get_plan(agent_plan.id).origin == "agent"
+
+
+def test_reads_and_failed_mutations_skip_save(tmp_path: Path, monkeypatch) -> None:
+    mgr = PlanManager(tmp_path)
+    plan = mgr.create_plan("quiet", tasks=[Task(name="a")])
+    saves = 0
+    orig_save = mgr._save
+
+    def counting_save() -> None:
+        nonlocal saves
+        saves += 1
+        orig_save()
+
+    monkeypatch.setattr(mgr, "_save", counting_save)
+
+    assert mgr.get_plan(plan.id) is not None
+    assert len(mgr.list_plans()) == 1
+    assert mgr.get_task(plan.id, plan.tasks[0].id) is not None
+    assert len(mgr.get_ready_tasks(plan.id)) == 1
+    assert mgr.add_task("missing", Task(name="b")) is None
+    assert mgr.add_task(plan.id, Task(id=plan.tasks[0].id, name="dup")) is None
+    assert mgr.start_task(plan.id, "missing") is None
+    assert mgr.complete_task(plan.id, "missing") is None
+    assert mgr.fail_task(plan.id, "missing") is None
+    assert saves == 0
+
+
+def test_save_fsyncs_file_and_dir(tmp_path: Path, monkeypatch) -> None:
+    mgr = PlanManager(tmp_path)
+    fsync_calls: list[int] = []
+    dir_fsync_calls: list[Path] = []
+    monkeypatch.setattr("diploid_agent.plan.manager.os.fsync", lambda fd: fsync_calls.append(fd))
+    monkeypatch.setattr(
+        "diploid_agent.plan.manager.fsync_dir", lambda path: dir_fsync_calls.append(path)
+    )
+
+    mgr.create_plan("durable", tasks=[Task(name="t")])
+    assert len(fsync_calls) == 1
+    assert dir_fsync_calls == [tmp_path]

@@ -312,7 +312,6 @@ class RuntimeActions:
 
         return ChatResult(reply="Summarization complete.", notice=notice)
 
-    @_actions_locked
     def recall(
         self,
         chat_id: str,
@@ -321,23 +320,44 @@ class RuntimeActions:
         kind: str | None = None,
         max_tokens: int | None = None,
     ) -> ChatResult:
-        """Recall relevant memories for a query."""
+        """Recall relevant memories for a query, scoped strictly to ``chat_id``."""
         if kind is not None and kind not in MEMORY_KINDS:
             return ChatResult(
                 reply=(
                     f"Unknown memory kind '{kind}'. Valid kinds: {', '.join(sorted(MEMORY_KINDS))}."
                 )
             )
+        chat_tag = f"chat:{chat_id}"
+        scoped_tags: list[str] = []
+        foreign_chat_tags: list[str] = []
+        for raw_tag in tags or []:
+            if not isinstance(raw_tag, str):
+                continue
+            normalized = raw_tag.strip()
+            if normalized.lower().startswith("chat:"):
+                if normalized != chat_tag:
+                    foreign_chat_tags.append(raw_tag)
+                continue
+            if raw_tag not in scoped_tags:
+                scoped_tags.append(raw_tag)
+        if foreign_chat_tags:
+            logger.warning(
+                "Stripping foreign chat tag(s) %s from recall for chat %s",
+                foreign_chat_tags,
+                chat_id,
+            )
+        scoped_tags.append(chat_tag)
         max_tokens = max_tokens or self.config.harness.memory.hindsight.max_recall_tokens
-        reply = self._memory_manager(chat_id).backend.recall(
+        backend = self._memory_manager(chat_id).backend
+        reply = self._call_unlocked(
+            backend.recall,
             query,
-            tags=tags,
+            tags=scoped_tags,
             kind=kind,
             max_tokens=max_tokens,
         )
         return ChatResult(reply=reply or "No relevant memory found.")
 
-    @_actions_locked
     def retain(
         self,
         chat_id: str,
@@ -346,17 +366,20 @@ class RuntimeActions:
         context: str | None = None,
     ) -> ChatResult:
         """Retain an observation in the chat's memory."""
-        ctx = self._plugins.before_retain(
-            chat_id,
-            RetainContext(
-                chat_id=chat_id,
-                content=content,
-                tags=tags or [],
-                context=context,
-            ),
-        )
-        self._memory_manager(chat_id).retain(ctx.content, tags=ctx.tags, context=ctx.context)
-        self._plugins.after_retain(chat_id, ctx)
+        with self._lock:
+            ctx = self._plugins.before_retain(
+                chat_id,
+                RetainContext(
+                    chat_id=chat_id,
+                    content=content,
+                    tags=tags or [],
+                    context=context,
+                ),
+            )
+            mgr = self._memory_manager(chat_id)
+        self._call_unlocked(mgr.retain, ctx.content, tags=ctx.tags, context=ctx.context)
+        with self._lock:
+            self._plugins.after_retain(chat_id, ctx)
         return ChatResult(reply="Retained.")
 
     @_actions_locked
@@ -419,8 +442,20 @@ class RuntimeActions:
         continuation: dict[str, Any] | None = None,
     ) -> ChatResult:
         """Public API for a graceful service restart (HTTP/Telegram/MCP)."""
+        from diploid_agent.runtime.restart import _is_safe_unit_name
+
         if service is None:
             service = f"{self.config.persona.name}.service"
+        if not _is_safe_unit_name(service):
+            return ChatResult(
+                reply=f"Could not restart {service}: invalid service name.",
+                notice="Check the service name and try again.",
+            )
+        if not self._restart._unit_exists(service):
+            return ChatResult(
+                reply=f"Could not restart {service}: no such service unit.",
+                notice="Check the service name and try again.",
+            )
         now = time.time()
         if now - self._state.last_service_restart_at < self._state.service_restart_cooldown_seconds:
             return ChatResult(

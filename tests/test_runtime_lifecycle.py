@@ -291,3 +291,214 @@ def test_timer_fired_non_cron_wake_does_not_bill(tmp_path: Path) -> None:
     )
 
     assert billed == []
+
+
+def test_wake_retry_replies_include_draining_refusals() -> None:
+    from diploid_agent.runtime.lifecycle import _WAKE_RETRY_REPLIES
+
+    assert (
+        "The service is draining for a restart; please send your message again in a moment."
+        in _WAKE_RETRY_REPLIES
+    )
+    assert "The service is draining for a restart; continuation deferred." in _WAKE_RETRY_REPLIES
+
+
+def test_timer_fired_defers_without_waking_during_restart_drain(tmp_path: Path) -> None:
+    runtime = AgentRuntime(_make_config(tmp_path))
+    called = False
+
+    def fail_if_called(*_a, **_k):
+        nonlocal called
+        called = True
+        raise AssertionError("wake must not run while draining")
+
+    runtime.wake = fail_if_called  # type: ignore[method-assign]
+    event = runtime.wake_queue.enqueue(
+        WakeEvent(
+            id="",
+            chat_id="chat-1",
+            reason="mesh",
+            priority=1,
+            scheduled_at=time.time() - 1,
+            payload={},
+            silent=False,
+            created_at=time.time(),
+            ready=True,
+        )
+    )
+    before = time.time()
+    runtime._restart_draining.set()
+    from diploid_agent.runtime.event_bus import Event
+
+    runtime._lifecycle._handle_timer_fired(
+        Event(
+            type="timer.fired",
+            payload={
+                "event_id": event.id,
+                "chat_id": "chat-1",
+                "reason": "mesh",
+                "silent": False,
+            },
+        )
+    )
+    try:
+        assert called is False
+        deferred = runtime.wake_queue.get(event.id)
+        assert deferred is not None
+        assert deferred.attempts == 0
+        assert deferred.scheduled_at >= before + 9.0
+    finally:
+        runtime.shutdown(drain_timeout=0.1)
+
+
+def test_event_bus_timer_fired_does_not_block_task_completed(tmp_path: Path) -> None:
+    import threading
+
+    runtime = AgentRuntime(_make_config(tmp_path))
+    wake_started = threading.Event()
+    wake_release = threading.Event()
+
+    def slow_wake(*_a, **_k):
+        from diploid_agent.models import ChatResult
+
+        wake_started.set()
+        wake_release.wait(timeout=5.0)
+        return ChatResult(reply="ok", turn_number=1)
+
+    runtime.wake = slow_wake  # type: ignore[method-assign]
+    wake_ev = runtime.wake_queue.enqueue(
+        WakeEvent(
+            id="",
+            chat_id="chat-1",
+            reason="timer",
+            priority=1,
+            scheduled_at=time.time() - 1,
+            payload={},
+            silent=True,
+            created_at=time.time(),
+            ready=True,
+        )
+    )
+    plan = runtime.plan_create("concurrent-plan", tasks=[Task(name="t", command="")])
+    task = plan.tasks[0]
+
+    runtime.start()
+    try:
+        from diploid_agent.runtime.event_bus import Event
+
+        runtime.event_bus.post(
+            Event(
+                type="timer.fired",
+                payload={
+                    "event_id": wake_ev.id,
+                    "chat_id": "chat-1",
+                    "reason": "timer",
+                    "silent": True,
+                },
+            )
+        )
+        assert wake_started.wait(timeout=2.0)
+
+        runtime.event_bus.post(
+            Event(
+                type="task.completed",
+                payload={
+                    "plan_id": plan.id,
+                    "task_id": task.id,
+                    "result": "fast-task",
+                    "log": "",
+                },
+            )
+        )
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            updated = runtime.plan_manager.get_task(plan.id, task.id)
+            if updated is not None and updated.result == "fast-task":
+                break
+            time.sleep(0.02)
+        updated = runtime.plan_manager.get_task(plan.id, task.id)
+        assert updated is not None
+        assert updated.result == "fast-task"
+        assert not wake_release.is_set()
+    finally:
+        wake_release.set()
+        runtime.shutdown(drain_timeout=1.0)
+
+
+def test_cron_plan_completion_does_not_enqueue_plan_completed_wake(tmp_path: Path) -> None:
+    runtime = AgentRuntime(_make_config(tmp_path))
+    plan = runtime.plan_create(
+        "__cron__",
+        chat_id="chat-1",
+        tasks=[Task(name="tick", command="", quiet=True)],
+    )
+    task = plan.tasks[0]
+
+    from diploid_agent.runtime.event_bus import Event
+
+    runtime._lifecycle._handle_task_completed(
+        Event(
+            type="task.completed",
+            payload={"plan_id": plan.id, "task_id": task.id, "result": "ok", "log": ""},
+        )
+    )
+    try:
+        assert [e for e in runtime.wake_queue.pending() if e.reason == "plan_completed"] == []
+    finally:
+        runtime.shutdown(drain_timeout=0.1)
+
+
+def test_duplicate_task_completed_and_failed_skip_plan_rewrite(tmp_path: Path, monkeypatch) -> None:
+    runtime = AgentRuntime(_make_config(tmp_path))
+    plan = runtime.plan_create("dup-plan", chat_id="chat-1", tasks=[Task(name="t", command="")])
+    task = plan.tasks[0]
+    runtime.plan_manager.complete_task(plan.id, task.id, result="initial")
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        runtime.plan_manager, "complete_task", lambda *a, **k: calls.append("complete")
+    )
+    monkeypatch.setattr(runtime.plan_manager, "fail_task", lambda *a, **k: calls.append("fail"))
+
+    from diploid_agent.runtime.event_bus import Event
+
+    runtime._lifecycle._handle_task_completed(
+        Event(type="task.completed", payload={"plan_id": plan.id, "task_id": task.id})
+    )
+    runtime._lifecycle._handle_task_failed(
+        Event(type="task.failed", payload={"plan_id": plan.id, "task_id": task.id})
+    )
+    try:
+        assert calls == []
+    finally:
+        runtime.shutdown(drain_timeout=0.1)
+
+
+def test_shutdown_closes_engine_and_notifier(tmp_path: Path) -> None:
+    runtime = AgentRuntime(_make_config(tmp_path))
+    closed: list[str] = []
+
+    class _ClosableEngine(FakeEngine):
+        def close(self):
+            closed.append("engine")
+
+    class _ClosableNotifier:
+        def send(self, *a, **k):
+            return None
+
+        def typing(self, *a, **k):
+            return None
+
+        def health(self):
+            return True
+
+        def close(self):
+            closed.append("notifier")
+
+    runtime.engine = _ClosableEngine()
+    runtime.notifier = _ClosableNotifier()  # type: ignore[assignment]
+    runtime.start()
+    runtime.shutdown(drain_timeout=0.1)
+    assert "notifier" in closed
+    assert "engine" in closed

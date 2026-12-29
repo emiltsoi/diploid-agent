@@ -201,7 +201,7 @@ def _write_text_atomic(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
@@ -799,7 +799,7 @@ def read_pending_restoration(chat_dir: Path) -> PendingRestoration | None:
     restoration_path = _artifact_path(chat_dir, str(data["restoration_path"]), "restoration path")
     manifest_path = _artifact_path(chat_dir, str(data["manifest_path"]), "manifest path")
     try:
-        restoration_text = restoration_path.read_text(encoding="utf-8")
+        restoration_text = restoration_path.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise ManualFoldError(f"cannot read pending restoration bundle: {exc}") from exc
     if _sha256_text(restoration_text) != data["restoration_sha256"]:

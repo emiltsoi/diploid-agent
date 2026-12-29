@@ -203,10 +203,7 @@ class RuntimeSubagent:
 
         wake_id = f"wake-{task.dispatch_id}"
         try:
-            wake = self.wake_queue.get(wake_id)
-            if wake is not None and wake.payload is not None:
-                wake.payload["result"] = result
-            self.wake_queue.ready(wake_id, now=time.time())
+            self.wake_queue.ready(wake_id, now=time.time(), payload_updates={"result": result})
         except Exception:
             logger.exception("Failed to mark subagent wake %s ready", wake_id)
 
