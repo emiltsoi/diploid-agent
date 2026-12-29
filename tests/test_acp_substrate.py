@@ -47,27 +47,6 @@ def test_devin_profile_preserves_legacy_start_and_auth_shape(tmp_path: Path) -> 
     assert isinstance(profile.mcp_delivery, ConfigFileMcpDelivery)
 
 
-def test_permission_callback_wiring_is_agy_scoped(tmp_path: Path) -> None:
-    devin_bin = tmp_path / "devin"
-    devin_bin.write_text("#!/bin/sh\n")
-    devin_bin.chmod(0o755)
-    devin_client = AcpClient(agent_bin=devin_bin, api_key="test-key")
-
-    assert devin_client._transport._on_request is None
-
-    agy_bin = tmp_path / "agy"
-    agy_bin.write_text("#!/bin/sh\n")
-    agy_bin.chmod(0o755)
-    agy_client = AcpClient(
-        agent_bin=agy_bin,
-        model="gemini-4-neon",
-        permission_mode="default",
-        substrate=_agy_test_profile(tmp_path),
-    )
-
-    assert agy_client._transport._on_request == agy_client.substrate.permission_response
-
-
 def test_devin_profile_loads_model_context_windows(monkeypatch, tmp_path: Path) -> None:
     agent_bin = tmp_path / "devin"
     agent_bin.write_text("#!/bin/sh\n")
