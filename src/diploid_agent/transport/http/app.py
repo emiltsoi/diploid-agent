@@ -127,7 +127,9 @@ def create_app(
         token = (config.secrets.harness_api_key if config.secrets else None) or None
         if token is None:
             return
-        if x_api_key is None or not hmac.compare_digest(x_api_key, token):
+        if x_api_key is None or not hmac.compare_digest(
+            x_api_key.encode("utf-8"), token.encode("utf-8")
+        ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Invalid or missing X-API-Key",
@@ -187,9 +189,16 @@ def main() -> int:
         type=Path,
         default=Path(__file__).parent.parent / "config" / "harness.yaml",
     )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+    )
     args = parser.parse_args()
 
     config = Config.load(args.config)
+    if args.port is not None:
+        config.harness.listen_port = args.port
     transport = HttpTransport(config)
     transport.start()
     return 0

@@ -136,9 +136,12 @@ class ShortTermMemory:
             transcript = self._load_transcript()
         recent = transcript[-n:] if n > 0 else transcript
         min_pairs = max(0, self._config.min_short_term_turns * 2)
-        if len(recent) <= min_pairs:
+        if min_pairs == 0:
+            fresh = []
+            older = recent
+        elif len(recent) <= min_pairs:
             fresh = recent
-            older: list[dict[str, Any]] = []
+            older = []
         else:
             fresh = recent[-min_pairs:]
             older = recent[:-min_pairs]

@@ -281,7 +281,19 @@ class TurnPipeline(TurnComponent):
                 result.stop_reason = result_ctx.stop_reason
                 session_id = result.session_id or session_id
             reply = active.final_reply_text(result.reply)
-        except (RuntimeError, TimeoutError) as exc:
+        except (RuntimeError, TimeoutError, ValueError, KeyError) as exc:
+            if isinstance(exc, (ValueError, KeyError)):
+                logger.exception(
+                    "Unexpected %s during ACP call for %s", type(exc).__name__, chat_id
+                )
+                if record is not None:
+                    with self._lock:
+                        record.last_stop_reason = "error"
+                        self.runtime.append_record(record)
+                return ChatResult(
+                    reply=f"Unexpected error: {exc}",
+                    notice="The turn stopped due to an unexpected error.",
+                )
             if isinstance(exc, TimeoutError) or self.runtime.engine.is_transport_error(exc):
                 log_prefix = "ACP transport unresponsive"
                 restart_first = True
@@ -302,6 +314,10 @@ class TurnPipeline(TurnComponent):
                 )
             else:
                 logger.exception("Unexpected RuntimeError during ACP call for %s", chat_id)
+                if record is not None:
+                    with self._lock:
+                        record.last_stop_reason = "error"
+                        self.runtime.append_record(record)
                 return ChatResult(
                     reply=f"Unexpected error: {exc}",
                     notice="The turn stopped due to an unexpected error.",

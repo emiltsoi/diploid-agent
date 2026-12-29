@@ -261,3 +261,113 @@ def test_runtime_metrics_health_uses_summary_and_caches(tmp_path: Path) -> None:
 
     rm.health(refresh=True)
     assert calls == 2
+
+
+def test_health_isolates_hindsight_and_plugin_exceptions(tmp_path: Path) -> None:
+    import threading
+
+    from diploid_agent.metrics import MetricsCollector
+    from diploid_agent.runtime.metrics import RuntimeMetrics
+
+    class _ExplodingPlugins:
+        def plugin_health_summary(self):
+            raise RuntimeError("plugin registry broken token=secret123")
+
+    class _FakeOk:
+        def health(self) -> bool:
+            return True
+
+    cfg = _test_config(tmp_path)
+    cfg.harness.memory.backend = "hindsight"
+    rm = RuntimeMetrics(
+        metrics=MetricsCollector(),
+        store={},
+        lock=threading.RLock(),
+        config=cfg,
+        engine_fn=lambda: _FakeOk(),
+        instance_started_at=0.0,
+        plugins_fn=lambda: _ExplodingPlugins(),
+        context_builder_fn=lambda: None,
+        notifier_fn=lambda: _FakeOk(),
+        health_cache_ttl=0.0,
+    )
+
+    def _boom_hindsight() -> bool:
+        raise RuntimeError("hindsight down Bearer abcdefgh")
+
+    rm._hindsight_health = _boom_hindsight  # type: ignore[method-assign]
+
+    data = rm.health()
+    assert data["status"] == "degraded"
+    assert data["components"]["acp"]["healthy"] is True
+    assert data["components"]["telegram"]["healthy"] is True
+    assert data["components"]["hindsight"]["healthy"] is False
+    assert data["components"]["hindsight"]["status"] == "error"
+    assert "abcdefgh" not in data["components"]["hindsight"]["error"]
+    assert "Bearer <REDACTED>" in data["components"]["hindsight"]["error"]
+    assert data["components"]["plugins"]["healthy"] is False
+    assert data["components"]["plugins"]["status"] == "error"
+    assert "secret123" not in data["components"]["plugins"]["error"]
+    assert "token=<REDACTED>" in data["components"]["plugins"]["error"]
+
+
+def test_health_acp_unhealthy_surfaces_redacted_error_detail(tmp_path: Path) -> None:
+    import threading
+
+    from diploid_agent.metrics import MetricsCollector
+    from diploid_agent.runtime.metrics import RuntimeMetrics
+
+    class _FakeOk:
+        def health(self) -> bool:
+            return True
+
+    class _FakeProc:
+        returncode = 137
+
+    class _FakeTransport:
+        _terminated = False
+        _proc = _FakeProc()
+        _transport_healthy = False
+        _initialized = True
+
+    class _FakeClient:
+        _transport = _FakeTransport()
+
+    class _ExitedEngine:
+        _client = _FakeClient()
+
+        def health(self) -> bool:
+            return False
+
+        def transport_started(self) -> bool:
+            return True
+
+    class _RaisingEngine:
+        def health(self) -> bool:
+            raise RuntimeError("boom api_key=supersecret")
+
+    class _EmptyPlugins:
+        def plugin_health_summary(self):
+            return []
+
+    rm = RuntimeMetrics(
+        metrics=MetricsCollector(),
+        store={},
+        lock=threading.RLock(),
+        config=_test_config(tmp_path),
+        engine_fn=lambda: _ExitedEngine(),
+        instance_started_at=0.0,
+        plugins_fn=lambda: _EmptyPlugins(),
+        context_builder_fn=lambda: None,
+        notifier_fn=lambda: _FakeOk(),
+        health_cache_ttl=0.0,
+    )
+    data = rm.health()
+    assert data["components"]["acp"]["healthy"] is False
+    assert data["components"]["acp"]["error"] == "transport exited with code 137"
+
+    rm._engine_fn = lambda: _RaisingEngine()
+    data2 = rm.health()
+    assert data2["components"]["acp"]["healthy"] is False
+    assert "supersecret" not in data2["components"]["acp"]["error"]
+    assert "api_key=<REDACTED>" in data2["components"]["acp"]["error"]

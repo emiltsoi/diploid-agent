@@ -583,6 +583,7 @@ class CronService:
                         state.queued_due = True
                     else:
                         state.last_status = "skipped"
+                        state.next_due_at = self._advance_next_due(spec, state, now)
                     self._state.update(state)
                     continue
                 self._materialize(resolved, state, now, catchup=job_id in self._catchup_pending)
@@ -625,6 +626,20 @@ class CronService:
                 self._finalize(state, task)
 
     # ------------------------------------------------------------ materialize
+
+    def _advance_next_due(self, spec: CronJobSpec, state: CronJobState, now: float) -> float:
+        """Advance ``next_due_at`` past ``now``, keeping ``every_seconds`` on its grid."""
+        assert spec.schedule is not None
+        if (
+            spec.schedule.every_seconds is not None
+            and state.next_due_at is not None
+            and state.next_due_at <= now
+        ):
+            every = spec.schedule.every_seconds
+            anchor = state.next_due_at
+            steps = math.floor((now - anchor) / every) + 1
+            return anchor + steps * every
+        return self._next_due(spec, now)
 
     def _next_due(self, spec: CronJobSpec, base: float) -> float:
         sched = spec.schedule
@@ -965,17 +980,7 @@ class CronService:
         state.fired_spec = spec.model_dump_json()
         state.fired_chat_id = resolved.chat_id
         if not manual and spec.schedule is not None:
-            if (
-                spec.schedule.every_seconds is not None
-                and state.next_due_at is not None
-                and state.next_due_at <= now
-            ):
-                every = spec.schedule.every_seconds
-                anchor = state.next_due_at
-                steps = math.floor((now - anchor) / every) + 1
-                state.next_due_at = anchor + steps * every
-            else:
-                state.next_due_at = self._next_due(spec, now)
+            state.next_due_at = self._advance_next_due(spec, state, now)
         if not manual and spec.trigger is not None:
             # Cooldown anchors on the fire itself, so a queued re-fire that
             # lands after a run still gets a full cooldown before the next.

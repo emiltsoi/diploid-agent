@@ -1069,3 +1069,40 @@ def test_all_http_routes_require_api_key_or_explicit_open_allowlist(tmp_path: Pa
         assert test_client.get("/models").status_code == 403
         assert test_client.get("/models", headers={"X-API-Key": "wrong"}).status_code == 403
         assert test_client.get("/models", headers={"X-API-Key": "test-api-key"}).status_code == 200
+
+
+def test_non_ascii_api_key_returns_403(tmp_path: Path) -> None:
+    import sys
+
+    config = _make_config(tmp_path)
+    config.engine.bin = sys.executable
+    config.secrets = Secrets(WINDSURF_API_KEY="test-key", HARNESS_API_KEY="test-api-key")
+    with TestClient(create_app(config, _StubAppRuntime())) as test_client:  # type: ignore[arg-type]
+        resp = test_client.get("/models", headers=[(b"x-api-key", b"caf\xe9")])
+        assert resp.status_code == 403
+
+
+def test_http_transport_main_port_override(tmp_path: Path, monkeypatch) -> None:
+    import sys
+
+    from diploid_agent.transport.http import app as http_app
+
+    cfg = _make_config(tmp_path)
+    cfg.harness.listen_port = 4003
+    captured: dict[str, Any] = {}
+
+    monkeypatch.setattr(http_app.Config, "load", classmethod(lambda cls, _p: cfg))
+
+    class _FakeTransport:
+        def __init__(self, config: Config) -> None:
+            captured["port"] = config.harness.listen_port
+
+        def start(self) -> None:
+            captured["started"] = True
+
+    monkeypatch.setattr(http_app, "HttpTransport", _FakeTransport)
+    monkeypatch.setattr(
+        sys, "argv", ["telegram_ingress", "--config", str(tmp_path / "h.yaml"), "--port", "4999"]
+    )
+    assert http_app.main() == 0
+    assert captured == {"port": 4999, "started": True}

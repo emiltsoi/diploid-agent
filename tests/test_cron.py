@@ -1755,3 +1755,56 @@ def test_every_seconds_anchors_to_grid_on_late_fire(tmp_path: Path) -> None:
     before = state.next_due_at
     svc._materialize(resolved, state, anchor + 190.0, manual=True)
     assert svc._state.get("tidy").next_due_at == pytest.approx(before)
+
+
+def test_overlap_skip_advances_next_due_at(tmp_path: Path, monkeypatch) -> None:
+    config = _make_config(
+        tmp_path,
+        persona_crons={
+            "jobs": [
+                _script_job(
+                    id="skipper",
+                    overlap="skip",
+                    schedule={"every_seconds": 60.0},
+                )
+            ]
+        },
+    )
+    svc = _make_service(config, tmp_path)
+    plan = svc._plan_manager.create_plan(name="p", chat_id="chat-1")
+    from diploid_agent.plan.models import Task
+
+    running = svc._plan_manager.add_task(plan.id, Task(name="r"))
+    assert running is not None
+    svc._plan_manager.start_task(plan.id, running.id)
+
+    anchor = 2_000_000.0
+    monkeypatch.setattr("diploid_agent.runtime.cron_service.time.time", lambda: anchor + 15.0)
+    state = svc._state.ensure("skipper")
+    state.next_due_at = anchor
+    state.running_task_id = running.id
+    state.running_plan_id = plan.id
+    state.schedule_key = svc._driver_key(svc._jobs["skipper"].spec)
+    svc._state.update(state)
+
+    svc._tick()
+    updated = svc._state.get("skipper")
+    assert updated is not None
+    assert updated.last_status == "skipped"
+    assert updated.next_due_at == pytest.approx(anchor + 60.0)
+
+
+def test_cron_state_save_fsyncs_atomically(tmp_path: Path, monkeypatch) -> None:
+    from diploid_agent.runtime import cron_state
+
+    fsync_calls: list[int] = []
+    dir_fsync_calls: list[Path] = []
+    monkeypatch.setattr(cron_state.os, "fsync", lambda fd: fsync_calls.append(fd))
+    monkeypatch.setattr(cron_state, "fsync_dir", lambda p: dir_fsync_calls.append(p))
+
+    store = cron_state.CronStateStore(tmp_path / "cron_state.jsonl")
+    store.ensure("job-1")
+
+    assert len(fsync_calls) == 1
+    assert dir_fsync_calls == [tmp_path]
+    assert not list(tmp_path.glob("*.tmp"))

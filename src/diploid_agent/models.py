@@ -178,9 +178,8 @@ class ActiveTurn:
 
     def __post_init__(self) -> None:
         if not self.current_intent:
-            first_line = (
-                (self.user_message or "").strip().splitlines()[0] if self.user_message else ""
-            )
+            lines = (self.user_message or "").strip().splitlines()
+            first_line = lines[0] if lines else ""
             self.current_intent = first_line[:200]
 
     def seed_from_wake(self, wake_event: WakeEvent | None) -> None:

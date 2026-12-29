@@ -1359,3 +1359,143 @@ def test_empty_model_options_not_permanently_cached(client: AcpClient, monkeypat
     assert client._state._model_options is None
     client._loop.run_until_complete(client._create_session("second"))
     assert client._state._model_options == ["swe-2-high"]
+
+
+def _make_portable_client() -> AcpClient:
+    import sys
+
+    c = AcpClient(agent_bin=sys.executable, api_key="test-key")
+    c._loop = asyncio.new_event_loop()
+    c._initialized = False
+    return c
+
+
+def test_send_message_skips_unadvertised_model_error_once_per_session(monkeypatch, caplog) -> None:
+    import logging
+
+    client = _make_portable_client()
+    try:
+        client._state._model_options = None
+        client._state._session_models.pop("s-unadv", None)
+        prompt_calls = 0
+
+        async def fake_set_model(session_id: str, model: str) -> str:
+            raise ValueError("agy model selection requires server-advertised configOptions")
+
+        async def fake_prompt(session_id: str, text: str, **kwargs: Any) -> AcpPromptResult:
+            nonlocal prompt_calls
+            prompt_calls += 1
+            return AcpPromptResult(reply=f"ok-{prompt_calls}", session_id=session_id)
+
+        monkeypatch.setattr(client, "_set_session_model", fake_set_model)
+        monkeypatch.setattr(client, "_prompt", fake_prompt)
+
+        with caplog.at_level(logging.WARNING, logger="diploid_agent.acp_client.sessions"):
+            r1 = client._loop.run_until_complete(client._send_message("s-unadv", "first"))
+            r2 = client._loop.run_until_complete(client._send_message("s-unadv", "second"))
+
+        assert r1.reply == "ok-1"
+        assert r2.reply == "ok-2"
+        assert prompt_calls == 2
+        warnings = [
+            rec for rec in caplog.records if "did not advertise configOptions" in rec.message
+        ]
+        assert len(warnings) == 1
+    finally:
+        client._loop.close()
+
+
+def test_prompt_rejects_concurrent_active_prompt_on_same_session() -> None:
+    from diploid_agent.acp_client.types import _Prompt
+
+    client = _make_portable_client()
+    try:
+        existing = _Prompt(
+            session_id="s-dup",
+            prompt_id=99,
+            text="first",
+            future=client._loop.create_future(),
+            cancel_done=client._loop.create_future(),
+        )
+        client._state._active_prompts["s-dup"] = existing
+
+        with pytest.raises(AcpTransportError, match="already has an active prompt"):
+            client._loop.run_until_complete(client._prompt("s-dup", "second"))
+
+        assert client._state._active_prompts["s-dup"] is existing
+    finally:
+        client._loop.close()
+
+
+def test_transport_send_wraps_broken_pipe_as_transport_error() -> None:
+    client = _make_portable_client()
+    try:
+
+        class BrokenStdin:
+            def write(self, data: bytes) -> None:
+                raise BrokenPipeError("pipe closed")
+
+            async def drain(self) -> None:
+                return None
+
+        class Proc:
+            returncode = None
+            stdin = BrokenStdin()
+
+        client._state._proc = Proc()
+        client._state._terminated = False
+        wire_written = False
+
+        def mark_written() -> None:
+            nonlocal wire_written
+            wire_written = True
+
+        with pytest.raises(AcpTransportError, match="ACP transport send failed"):
+            client._loop.run_until_complete(
+                client._transport._send(
+                    {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                    on_wire_written=mark_written,
+                )
+            )
+        assert wire_written is False
+    finally:
+        client._state._proc = None
+        client._loop.close()
+
+
+def test_watchdog_skips_kill_when_generation_changes_during_unblock(monkeypatch) -> None:
+    import time
+
+    client = _make_portable_client()
+    try:
+        killed: list[Any] = []
+
+        class FakeProc:
+            def __init__(self, pid: int) -> None:
+                self.pid = pid
+                self.returncode = None
+
+        old_proc = FakeProc(1001)
+        new_proc = FakeProc(2002)
+        client._state._proc = old_proc
+        client._state.generation = 1
+        client._state._transport_healthy = True
+        client._state._initialized = True
+        fut = client._loop.create_future()
+        client._state._inflight_future = fut
+        client._state._inflight_deadline = time.monotonic() - 10.0
+
+        def swap_on_unblock(_reason: str) -> None:
+            client._state.generation = 2
+            client._state._proc = new_proc
+
+        monkeypatch.setattr(client, "_unblock_inflight", swap_on_unblock)
+        monkeypatch.setattr(client, "_kill_process_group", lambda proc: killed.append(proc.pid))
+
+        client._watchdog._stall_recovery_inner("inflight_deadline", old_proc, 1)
+        assert killed == []
+        assert client._state._proc is new_proc
+        assert client._state._transport_healthy is True
+    finally:
+        client._state._proc = None
+        client._loop.close()

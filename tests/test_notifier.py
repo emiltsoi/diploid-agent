@@ -336,3 +336,39 @@ def test_telegram_notifier_api_error_scrubs_raw_payload(caplog) -> None:
     assert "do-not-log" not in caplog.text
     assert "parameters" not in caplog.text
     assert caplog.text.count("Telegram API error 400:") == 4
+
+
+def test_webhook_notifier_default_client_uses_30s_timeout(monkeypatch) -> None:
+    captured: dict = {}
+
+    def _fake_client(**kw):
+        captured.update(kw)
+        return MagicMock()
+
+    monkeypatch.setattr("diploid_agent.notifier.httpx.Client", _fake_client)
+    WebhookNotifier("http://example.com/webhook")
+    assert captured.get("timeout") == 30.0
+
+
+def test_telegram_notifier_board_state_path_uses_safe_dir_name(tmp_path) -> None:
+    notifier = TelegramNotifier("test-token", client=MagicMock(), state_dir=tmp_path)
+    path = notifier._board_state_path("../../escape")
+    assert path is not None
+    assert path.parent == tmp_path
+    assert "/" not in path.name
+    assert "\\" not in path.name
+
+
+def test_telegram_notifier_save_board_id_fsyncs_atomically(tmp_path, monkeypatch) -> None:
+    fsync_calls: list[int] = []
+    dir_fsync_calls: list = []
+    monkeypatch.setattr("diploid_agent.notifier.os.fsync", lambda fd: fsync_calls.append(fd))
+    monkeypatch.setattr("diploid_agent.notifier.fsync_dir", lambda p: dir_fsync_calls.append(p))
+
+    notifier = TelegramNotifier("test-token", client=MagicMock(), state_dir=tmp_path)
+    notifier._save_board_id("12345", 99)
+
+    assert len(fsync_calls) == 1
+    assert dir_fsync_calls == [tmp_path]
+    assert json.loads((tmp_path / "12345.board.json").read_text()) == {"message_id": 99}
+    assert not list(tmp_path.glob("*.tmp"))

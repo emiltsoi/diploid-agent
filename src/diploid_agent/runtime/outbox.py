@@ -22,6 +22,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_MAX_OUTBOX_PER_CHAT = 500
+
 
 def _is_telegram_chat_id(chat_id: str) -> bool:
     """Return True if ``chat_id`` looks like a real Telegram chat id."""
@@ -41,6 +43,7 @@ class RuntimeOutbox:
         lock: threading.RLock,
         notifier_fn: Callable[[], Notifier | None],
         event_log: EventLog | None = None,
+        max_outbox_per_chat: int = _MAX_OUTBOX_PER_CHAT,
     ) -> None:
         self.config = config
         self._metrics = metrics
@@ -49,8 +52,27 @@ class RuntimeOutbox:
         # Late-bound: the notifier is created after this component.
         self._notifier_fn = notifier_fn
         self._event_log = event_log
-        self._outbox: deque[tuple[str, Any]] = deque()
+        self._max_outbox_per_chat = max_outbox_per_chat
+        self._outbox_by_chat: dict[str, deque[tuple[int, Any]]] = {}
+        self._outbox_seq = 0
         self._outbox_condition = threading.Condition()
+
+    def _append_outbox_locked(self, chat_id: str, item: Any) -> None:
+        """Append ``item`` to ``chat_id``'s bounded deque. Caller holds condition."""
+        q = self._outbox_by_chat.get(chat_id)
+        if q is None:
+            q = deque(maxlen=self._max_outbox_per_chat)
+            self._outbox_by_chat[chat_id] = q
+        elif q.maxlen is not None and len(q) >= q.maxlen:
+            logger.warning(
+                "Outbox for chat %s full (%d items); dropping oldest item",
+                chat_id,
+                q.maxlen,
+            )
+        seq = self._outbox_seq
+        self._outbox_seq += 1
+        q.append((seq, item))
+        self._outbox_condition.notify_all()
 
     @property
     def notifier(self) -> Notifier | None:
@@ -83,8 +105,7 @@ class RuntimeOutbox:
         if self._event_log is not None and getattr(chat_result, "transient", False):
             self._event_log.append(chat_id, "system", {"text": chat_result.reply or ""})
         with self._outbox_condition:
-            self._outbox.append((chat_id, chat_result))
-            self._outbox_condition.notify_all()
+            self._append_outbox_locked(chat_id, chat_result)
 
     def emit_turn_started(
         self,
@@ -105,20 +126,17 @@ class RuntimeOutbox:
         if not self._outbox_delivery_enabled:
             return
         with self._outbox_condition:
-            self._outbox.append(
-                (
-                    chat_id,
-                    {
-                        "kind": "turn_started",
-                        "chat_id": chat_id,
-                        "session_number": session_number,
-                        "turn_number": turn_number,
-                        "user_message": user_message,
-                        "result": None,
-                    },
-                )
+            self._append_outbox_locked(
+                chat_id,
+                {
+                    "kind": "turn_started",
+                    "chat_id": chat_id,
+                    "session_number": session_number,
+                    "turn_number": turn_number,
+                    "user_message": user_message,
+                    "result": None,
+                },
             )
-            self._outbox_condition.notify_all()
 
     def _safe_notifier_send(
         self,
@@ -292,13 +310,26 @@ class RuntimeOutbox:
         deadline = time.monotonic() + wait if wait > 0 else 0.0
         with self._outbox_condition:
             while True:
-                for i, (cid, result) in enumerate(self._outbox):
-                    if chat_id is None or cid == chat_id:
-                        popped = self._outbox[i]
-                        del self._outbox[i]
-                        if return_chat_id:
-                            return popped
-                        return popped[1]
+                if chat_id is not None:
+                    q = self._outbox_by_chat.get(chat_id)
+                    if q:
+                        _seq, item = q.popleft()
+                        if not q:
+                            del self._outbox_by_chat[chat_id]
+                        return (chat_id, item) if return_chat_id else item
+                else:
+                    best_cid: str | None = None
+                    best_seq: int | None = None
+                    for cid, q in self._outbox_by_chat.items():
+                        if q and (best_seq is None or q[0][0] < best_seq):
+                            best_cid = cid
+                            best_seq = q[0][0]
+                    if best_cid is not None:
+                        q = self._outbox_by_chat[best_cid]
+                        _seq, item = q.popleft()
+                        if not q:
+                            del self._outbox_by_chat[best_cid]
+                        return (best_cid, item) if return_chat_id else item
                 if wait <= 0:
                     return None
                 remaining = deadline - time.monotonic()

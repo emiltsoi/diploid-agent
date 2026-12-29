@@ -1060,3 +1060,64 @@ def test_engine_config_timeout_ordering_validation() -> None:
     assert EngineConfig(timeout=10.0, soft_timeout=None).soft_timeout is None
     # Only timeout set below default soft_timeout keeps backward compatibility.
     assert EngineConfig(timeout=10.0).timeout == 10.0
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "../MEMORY.md",
+        "/abs/MEMORY.md",
+        "sub/MEMORY.md",
+        "sub\\MEMORY.md",
+        "a..b.md",
+        ".",
+        "",
+        "a\x00b",
+    ],
+)
+def test_persona_config_rejects_invalid_memory_filename(bad_name: str) -> None:
+    with pytest.raises(ValueError, match="bare filename"):
+        PersonaConfig(name="test", profile_root=Path("/tmp/profile"), memory_filename=bad_name)
+
+
+def test_load_dotenv_strips_keys_export_and_matching_quotes(tmp_path: Path) -> None:
+    env_file = tmp_path / "secrets.env"
+    env_file.write_text(
+        "  FOO  =  'bar'  \n"
+        'export BAZ = "qux"\n'
+        "exported_key=plain\n"
+        "MISMATCH=\"abc'\n"
+        "EMPTY_EXPORT_PREFIX=   \n"
+        "  =skip_empty_key\n"
+        "  # comment=ignored\n",
+        encoding="utf-8",
+    )
+    parsed = config_module._load_dotenv(env_file)
+    assert parsed["FOO"] == "bar"
+    assert parsed["BAZ"] == "qux"
+    assert parsed["exported_key"] == "plain"
+    assert parsed["MISMATCH"] == "\"abc'"
+    assert parsed["EMPTY_EXPORT_PREFIX"] == ""
+    assert "" not in parsed
+
+
+@pytest.mark.parametrize(
+    "payload,match",
+    [
+        ({"persona": {"name": "p", "profile_root": "/tmp/p"}, "harness": ["bad"]}, "harness"),
+        (
+            {
+                "persona": {"name": "p", "profile_root": "/tmp/p"},
+                "harness": {"telegram": "bad"},
+            },
+            "harness.telegram",
+        ),
+    ],
+)
+def test_config_load_rejects_non_dict_harness_or_telegram(
+    tmp_path: Path, payload: dict[str, Any], match: str
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match=match):
+        Config.load(config_path)

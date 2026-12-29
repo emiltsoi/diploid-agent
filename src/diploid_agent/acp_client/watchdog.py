@@ -282,6 +282,22 @@ class PromptWatchdog:
         client._unblock_inflight("ACP transport watchdog detected a stall")
 
         with self._state._lock:
+            transport = getattr(client, "_transport", None)
+            current_gen = getattr(
+                transport if transport is not None else client, "generation", None
+            )
+            if (observed_gen is not None and current_gen != observed_gen) or (
+                observed_proc is not None and self._state._proc is not observed_proc
+            ):
+                logger.warning(
+                    "Watchdog skipped killing replacement transport "
+                    "(observed gen %s pid %s -> current gen %s pid %s)",
+                    observed_gen,
+                    getattr(observed_proc, "pid", None),
+                    current_gen,
+                    getattr(self._state._proc, "pid", None),
+                )
+                return
             # Kill the process and stop the loop.
             self._state._transport_healthy = False
             self._state._initialized = False

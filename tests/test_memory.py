@@ -1737,3 +1737,85 @@ def test_memory_backends_trim_helpers_non_positive_limit() -> None:
     assert _trim_to_section("hello\n\nworld", -3) == ""
     assert _trim_to_last_section("## A\nhello\n## B\nworld", 0) == ""
     assert _trim_to_last_section("## A\nhello\n## B\nworld", -3) == ""
+
+
+def test_promoted_memory_flattens_newlines_and_dedups_atomically(tmp_path: Path) -> None:
+    from diploid_agent.config import MemoryConfig, PersonaConfig
+    from diploid_agent.memory_promoted import PromotedMemory
+
+    persona = PersonaConfig(name="test", profile_root=tmp_path / "persona")
+    persona.profile_root.mkdir(parents=True, exist_ok=True)
+    promoted = PromotedMemory(
+        config=MemoryConfig(backend="file", max_promoted_lines=5),
+        persona=persona,
+        sessions_root=tmp_path,
+        chat_id="chat-prom",
+        backend_fn=lambda: None,  # type: ignore[arg-type,return-value]
+    )
+    promoted.append("first line\r\n- injected rule\n## Heading")
+    promoted.append("first line - injected rule ## Heading")  # duplicate after flattening
+    promoted.append("   \n\t  ")  # empty ignored
+
+    lines = promoted.promoted_path.read_text(encoding="utf-8").splitlines()
+    assert lines == ["- first line - injected rule ## Heading"]
+
+
+def test_retain_buffer_load_skips_malformed_entries(tmp_path: Path, caplog) -> None:
+    import logging
+
+    from diploid_agent.memory_retention import TurnRetainBuffer
+
+    path = tmp_path / "retain_buffer.jsonl"
+    path.write_text(
+        "\n".join(
+            [
+                "{not-json",
+                '"just-a-string"',
+                json.dumps({"content": "missing session and turn"}),
+                json.dumps({"content": "bool session", "session": True, "turn": 1}),
+                json.dumps({"content": "bad user", "session": 1, "turn": 2, "user": 123}),
+                json.dumps({"content": "good", "session": 1, "turn": 3, "model": "m"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    retained: list[Any] = []
+    buf = TurnRetainBuffer(
+        path,
+        retain=lambda items: retained.extend(items),
+        bundle_turns=5,
+        chat_id="chat-buf",
+        persona_name="test-pilot",
+    )
+    with caplog.at_level(logging.WARNING, logger="diploid_agent.memory_retention"):
+        buf.load()
+    assert len(buf.entries) == 1
+    assert buf.entries[0]["content"] == "good"
+    assert len(caplog.records) == 5
+    buf.flush()
+    assert len(retained) == 1
+
+
+def test_short_term_window_min_turns_zero_returns_empty_fresh(tmp_path: Path) -> None:
+    from diploid_agent.config import MemoryConfig
+    from diploid_agent.memory_short_term import ShortTermMemory
+
+    transcript = [
+        {"role": "user", "content": "u1"},
+        {"role": "assistant", "content": "a1"},
+        {"role": "user", "content": "u2"},
+        {"role": "assistant", "content": "a2"},
+    ]
+    stm = ShortTermMemory(
+        config=MemoryConfig(short_term_turns=5, min_short_term_turns=0),
+        chat_id="chat-stm",
+        sessions_root=tmp_path,
+        load_transcript=lambda: transcript,
+        devin_client=object(),
+        retain=lambda *a, **k: None,
+    )
+    recent, fresh, older = stm.window()
+    assert recent == transcript
+    assert fresh == []
+    assert older == transcript

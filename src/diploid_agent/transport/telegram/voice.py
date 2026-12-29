@@ -75,9 +75,10 @@ def _transcribe_faster_whisper(path: Path, model_name: str) -> str | None:
         return None
     with _model_cache_lock:
         model = _model_cache.get(model_name)
-        if model is None:
-            model = WhisperModel(model_name, device="cpu", compute_type="int8")
-            _model_cache[model_name] = model
+    if model is None:
+        loaded = WhisperModel(model_name, device="cpu", compute_type="int8")
+        with _model_cache_lock:
+            model = _model_cache.setdefault(model_name, loaded)
     segments, _info = model.transcribe(str(path))
     text = " ".join(seg.text.strip() for seg in segments).strip()
     return text or None
@@ -156,12 +157,17 @@ def _synthesize_piper(text: str, model_path: str, work_dir: Path) -> Path | None
             if now - last_used > _VOICE_IDLE_TTL:
                 _voice_cache.pop(key, None)
         entry = _voice_cache.get(model_path)
-        if entry is None:
-            entry = (PiperVoice.load(model_path), now)
+        if entry is not None:
+            voice = entry[0]
+            _voice_cache[model_path] = (voice, now)
         else:
-            entry = (entry[0], now)
-        _voice_cache[model_path] = entry
-        voice = entry[0]
+            voice = None
+    if voice is None:
+        loaded = PiperVoice.load(model_path)
+        publish_now = time.monotonic()
+        with _model_cache_lock:
+            voice, _ = _voice_cache.setdefault(model_path, (loaded, publish_now))
+            _voice_cache[model_path] = (voice, publish_now)
 
     import wave
 

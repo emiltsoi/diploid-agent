@@ -1831,3 +1831,81 @@ def test_reconcile_does_not_hold_lock_across_child_stop_and_start(
         finally:
             release_start.set()
             manager.stop_all()
+
+
+def test_stdio_mcp_child_start_resets_cached_initialize_response() -> None:
+    from diploid_agent.acp_client.mcp_bridge import StdioMcpChild
+
+    child = StdioMcpChild("fixture", _fixture_spec(), request_timeout=5.0)
+    child._initialize_response = {"jsonrpc": "2.0", "result": {"serverInfo": {"name": "stale"}}}
+    try:
+        child.start()
+        assert child._initialize_response is None
+        resp = child.request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        assert resp["result"]["serverInfo"]["name"] == "synthetic-probe-mcp"
+    finally:
+        child.stop()
+
+
+def test_stdio_mcp_child_reader_duplicate_id_does_not_deadlock() -> None:
+    import io
+    import queue
+
+    from diploid_agent.acp_client.mcp_bridge import StdioMcpChild
+
+    child = StdioMcpChild("fixture", _fixture_spec(), request_timeout=5.0)
+    dup_lines = (
+        b'{"jsonrpc":"2.0","id":1,"result":{"seq":1}}\n'
+        b'{"jsonrpc":"2.0","id":1,"result":{"seq":2}}\n'
+    )
+
+    class FakeProc:
+        stdout = io.BytesIO(dup_lines)
+
+    waiter: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
+    child._proc = FakeProc()  # type: ignore[assignment]
+    child._pending["1"] = waiter
+
+    reader_thread = threading.Thread(target=child._reader, daemon=True)
+    reader_thread.start()
+    reader_thread.join(timeout=2.0)
+    assert not reader_thread.is_alive()
+    assert waiter.get_nowait()["result"]["seq"] == 1
+
+
+def test_prune_inactive_servers_skips_bad_entry_and_continues(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    import hashlib
+    import logging
+
+    import diploid_agent.acp_client.agy_child_containment as containment_mod
+    from diploid_agent.acp_client.agy_child_containment import (
+        AgyMcpChildContainmentBuilder,
+        _server_key,
+    )
+
+    op_home = tmp_path / "operator-home"
+    op_home.mkdir()
+    monkeypatch.setattr(containment_mod, "_operator_home", lambda: op_home)
+
+    seat_root = tmp_path / "seat"
+    seat_root.mkdir()
+    base_root = tmp_path / "containment"
+    builder = AgyMcpChildContainmentBuilder(base_root=base_root, seat_root=seat_root)
+    seat_dir = base_root / hashlib.sha256(str(builder.seat_root).encode()).hexdigest()[:16]
+    seat_dir.mkdir(parents=True)
+
+    active_dir = seat_dir / _server_key("keep")
+    active_dir.mkdir()
+    stale_dir = seat_dir / _server_key("stale")
+    stale_dir.mkdir()
+    rogue_file = seat_dir / "not-a-directory"
+    rogue_file.write_text("bad", encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING, logger="diploid_agent.acp_client.agy_child_containment"):
+        builder.prune_inactive_servers({"keep"})
+
+    assert active_dir.exists()
+    assert not stale_dir.exists()
+    assert any("Failed to prune inactive" in rec.message for rec in caplog.records)

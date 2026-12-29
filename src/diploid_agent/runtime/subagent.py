@@ -123,7 +123,27 @@ class RuntimeSubagent:
             )
         )
 
-        self.task_engine.start_task(plan.id, task.id)
+        try:
+            self.task_engine.start_task(plan.id, task.id)
+        except Exception as exc:
+            logger.warning("Subagent %s failed to start: %s", dispatch.id, exc)
+            try:
+                self.dispatch_store.fail(dispatch.id, f"subagent could not start: {exc}")
+            except Exception:
+                logger.exception("Failed to mark dispatch %s failed during rollback", dispatch.id)
+            try:
+                self.wake_queue.complete(wake_id)
+            except Exception:
+                logger.exception("Failed to remove wake %s during rollback", wake_id)
+            try:
+                self.plan_manager.fail_task(
+                    plan.id,
+                    task.id,
+                    log=f"subagent could not start: {exc}",
+                )
+            except Exception:
+                logger.exception("Failed to mark task %s failed during rollback", task.id)
+            raise
         return ChatResult(
             reply="Subagent started. I'll report back when it finishes.",
             dispatch_id=dispatch.id,

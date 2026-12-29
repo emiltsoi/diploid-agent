@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
+import tempfile
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from diploid_agent._compat import atomic_replace, safe_dir_name
+from diploid_agent._compat import atomic_replace, fsync_dir, safe_dir_name
 from diploid_agent.models import ChatState, SessionRecord
 
 if TYPE_CHECKING:
@@ -128,13 +130,26 @@ class ChatSessionStore:
     def compact_store(self) -> None:
         """Rewrite the store without pruning churn; called after pruning."""
         with self._lock:
+            self.store_path.parent.mkdir(parents=True, exist_ok=True)
             lines = []
             for state in self._store.values():
                 for record in state.sessions.values():
                     lines.append(json.dumps(record.to_dict(), default=str) + "\n")
-            tmp_path = self.store_path.with_suffix(".jsonl.new")
-            tmp_path.write_text("".join(lines), encoding="utf-8")
-            atomic_replace(tmp_path, self.store_path)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{self.store_path.name}.",
+                suffix=".tmp",
+                dir=self.store_path.parent,
+            )
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write("".join(lines))
+                    f.flush()
+                    os.fsync(f.fileno())
+                atomic_replace(tmp_path, self.store_path)
+                fsync_dir(self.store_path.parent)
+            finally:
+                tmp_path.unlink(missing_ok=True)
 
     # ---------------------------------------------------------------- session dirs
 

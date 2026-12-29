@@ -590,3 +590,26 @@ def test_quarantine_lint_handles_null_quarantined_at(tmp_path: Path, capsys) -> 
     out = capsys.readouterr().out
     assert "1 dead-lettered" in out
     assert "oldest quarantined_at 0" in out
+
+
+def test_ping_uses_windows_flags(monkeypatch) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from diploid_agent import cron_tools
+
+    captured: list[list[str]] = []
+
+    def _fake_run(cmd, **_kw):
+        captured.append(list(cmd))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(cron_tools.subprocess, "run", _fake_run)
+
+    assert cron_tools._ping("127.0.0.1", 2) is True
+    assert cron_tools._ping("127.0.0.1", 0) is True
+    assert captured == [
+        ["ping", "-n", "1", "-w", "2000", "127.0.0.1"],
+        ["ping", "-n", "1", "-w", "100", "127.0.0.1"],
+    ]

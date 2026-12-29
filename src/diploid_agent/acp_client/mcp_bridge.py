@@ -194,6 +194,8 @@ class StdioMcpChild:
     def start(self) -> None:
         if self.is_alive():
             return
+        with self._initialize_lock:
+            self._initialize_response = None
         command = str(self.spec.get("command", ""))
         args = [str(a) for a in self.spec.get("args", [])]
         if not command:
@@ -279,19 +281,25 @@ class StdioMcpChild:
                 with self._pending_lock:
                     waiter = self._pending.get(key)
                 if waiter is not None:
-                    waiter.put(message)
+                    try:
+                        waiter.put_nowait(message)
+                    except queue.Full:
+                        pass
         finally:
             with self._pending_lock:
                 pending = list(self._pending.values())
             for waiter in pending:
-                waiter.put(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": None,
-                        "error": {"code": -32000, "message": "stdio MCP server stdout closed"},
-                        "_diploid_bridge_error": True,
-                    }
-                )
+                try:
+                    waiter.put_nowait(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32000, "message": "stdio MCP server stdout closed"},
+                            "_diploid_bridge_error": True,
+                        }
+                    )
+                except queue.Full:
+                    pass
 
     def _drain_stderr(self) -> None:
         proc = self._proc

@@ -185,8 +185,18 @@ class InstanceManager:
             return True
 
     def release(self, chat_id: str) -> None:
+        current = (os.getpid(), threading.get_ident())
         with self._lock:
             if chat_id not in self._held:
+                return
+            holder = self._holder.get(chat_id)
+            if holder != current:
+                logger.warning(
+                    "Ignoring cross-thread release of chat %s lock by %s (held by %s)",
+                    chat_id,
+                    current,
+                    holder,
+                )
                 return
             depth = self._depth.get(chat_id, 1) - 1
             if depth > 0:

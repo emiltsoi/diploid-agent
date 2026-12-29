@@ -2603,3 +2603,55 @@ def test_pipeline_skips_manual_fold_consume_on_empty_partial_result(
         assert "not marked completed" in (res.notice or "")
     finally:
         runtime.shutdown()
+
+
+def test_conversation_harness_getattr_missing_runtime_no_recursion() -> None:
+    bare = object.__new__(ConversationHarness)
+    with pytest.raises(AttributeError):
+        _ = bare.runtime
+    with pytest.raises(AttributeError):
+        _ = bare.some_missing_attr
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        ValueError("agy model selection requires server-advertised configOptions"),
+        KeyError("missing_field"),
+    ],
+)
+def test_pipeline_catches_value_and_key_errors_and_marks_stop_reason_error(
+    tmp_path: Path, monkeypatch, exc: Exception
+) -> None:
+    runtime, fake = _make_portable_runtime(tmp_path)
+    try:
+        runtime.process("chat-ve", "hello")
+        rec = runtime.active_record("chat-ve")
+        assert rec is not None
+
+        def boom(*args, **kwargs):
+            raise exc
+
+        monkeypatch.setattr(fake, "prompt", boom)
+        result = runtime.process("chat-ve", "follow-up")
+        assert "Unexpected error:" in result.reply
+        updated = runtime.active_record("chat-ve")
+        assert updated is not None
+        assert updated.last_stop_reason == "error"
+    finally:
+        runtime.shutdown()
+
+
+def test_session_hold_op_rejects_reentry_atomically(tmp_path: Path) -> None:
+    runtime, _ = _make_portable_runtime(tmp_path)
+    try:
+        with runtime.turn_controller.session._hold_session_op("chat-op"):
+            assert "chat-op" in runtime._session_ops
+            with (
+                pytest.raises(RuntimeError, match="already in progress"),
+                runtime.turn_controller.session._hold_session_op("chat-op"),
+            ):
+                pass
+        assert "chat-op" not in runtime._session_ops
+    finally:
+        runtime.shutdown()

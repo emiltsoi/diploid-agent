@@ -58,15 +58,44 @@ class TurnRetainBuffer:
         if not path.exists():
             return
         try:
-            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            for line_no, line in enumerate(
+                path.read_text(encoding="utf-8", errors="replace").splitlines(),
+                start=1,
+            ):
                 if not line.strip():
                     continue
                 try:
                     entry = json.loads(line)
                 except json.JSONDecodeError:
+                    logger.warning(
+                        "Skipping malformed JSON line %d in retain buffer %s", line_no, path
+                    )
                     continue
-                if isinstance(entry, dict) and entry.get("content"):
-                    self.entries.append(entry)
+                if not isinstance(entry, dict):
+                    logger.warning("Skipping non-object line %d in retain buffer %s", line_no, path)
+                    continue
+                content = entry.get("content")
+                session = entry.get("session")
+                turn = entry.get("turn")
+                has_bad_speaker = any(
+                    k in entry and not isinstance(entry[k], str) for k in ("user", "assistant")
+                )
+                if (
+                    not isinstance(content, str)
+                    or not content
+                    or not isinstance(session, int)
+                    or isinstance(session, bool)
+                    or not isinstance(turn, int)
+                    or isinstance(turn, bool)
+                    or has_bad_speaker
+                ):
+                    logger.warning(
+                        "Skipping malformed entry at line %d in retain buffer %s",
+                        line_no,
+                        path,
+                    )
+                    continue
+                self.entries.append(entry)
         except OSError:
             logger.warning("Could not read retain buffer %s", path)
 

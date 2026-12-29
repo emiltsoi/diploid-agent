@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -15,7 +17,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from diploid_agent._compat import atomic_replace, fcntl
+from diploid_agent._compat import atomic_replace, fcntl, fsync_dir
 
 logger = logging.getLogger(__name__)
 
@@ -78,9 +80,19 @@ class CronStateStore:
     def _save(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         lines = [state.model_dump_json() + "\n" for state in self._in_memory.values()]
-        tmp = self._path.with_suffix(self._path.suffix + ".new")
-        tmp.write_text("".join(lines), encoding="utf-8")
-        atomic_replace(tmp, self._path)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{self._path.name}.", suffix=".tmp", dir=self._path.parent
+        )
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write("".join(lines))
+                f.flush()
+                os.fsync(f.fileno())
+            atomic_replace(tmp, self._path)
+            fsync_dir(self._path.parent)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     @contextmanager
     def _transaction(self, save: bool = True):

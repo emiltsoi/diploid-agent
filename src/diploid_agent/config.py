@@ -768,6 +768,22 @@ class PersonaConfig(BaseModel):
     def expand_paths(cls, v: Path | None) -> Path | None:
         return v.expanduser() if v is not None else None
 
+    @field_validator("memory_filename")
+    @classmethod
+    def _validate_memory_filename(cls, v: str) -> str:
+        if (
+            not v
+            or "\x00" in v
+            or "/" in v
+            or "\\" in v
+            or ".." in v
+            or v in (".", "..")
+            or Path(v).is_absolute()
+            or Path(v).name != v
+        ):
+            raise ValueError(f"PersonaConfig.memory_filename must be a bare filename: {v!r}")
+        return v
+
 
 class AuthorshipConfig(BaseModel):
     """Per-plugin toggles for self-wake, self-inference, felt authorship, cron.
@@ -1552,8 +1568,19 @@ class Config(BaseModel):
 
         # TELEGRAM_BOT_TOKEN can live in the environment, the config, or secrets.env.
         # Precedence: environment > config > secrets.env.
-        harness_data = data.get("harness") or {}
-        telegram_data = harness_data.get("telegram") or {}
+        raw_harness = data.get("harness")
+        if raw_harness is not None and not isinstance(raw_harness, dict):
+            raise ValueError(
+                f"Config 'harness' section must be a mapping, got {type(raw_harness).__name__}"
+            )
+        harness_data = raw_harness or {}
+        raw_telegram = harness_data.get("telegram")
+        if raw_telegram is not None and not isinstance(raw_telegram, dict):
+            raise ValueError(
+                f"Config 'harness.telegram' section must be a mapping, "
+                f"got {type(raw_telegram).__name__}"
+            )
+        telegram_data = raw_telegram or {}
         if data.get("harness") is None and "harness" in data:
             data["harness"] = harness_data
         if harness_data.get("telegram") is None and "telegram" in harness_data:
@@ -1633,6 +1660,13 @@ def _load_dotenv(path: Path) -> dict[str, str]:
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, value = line.split("=", 1)
-        value = value.strip().strip('"').strip("'")
+        key = key.strip()
+        if key.startswith("export") and key[6:7].isspace():
+            key = key[6:].strip()
+        if not key:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
         result[key] = value
     return result

@@ -988,10 +988,10 @@ class AcpTransport:
         # here and wedge the whole turn — scrub to U+FFFD at the wire boundary.
         data = (json.dumps(sanitize_json_value(msg), ensure_ascii=False) + "\n").encode()
         logger.debug("ACP SEND: %s", data.decode().strip()[:200])
-        self._proc.stdin.write(data)
-        if on_wire_written is not None:
-            on_wire_written()
         try:
+            self._proc.stdin.write(data)
+            if on_wire_written is not None:
+                on_wire_written()
             await asyncio.wait_for(
                 self._proc.stdin.drain(),
                 timeout=timeout or self._client._control_timeout,
@@ -1004,6 +1004,9 @@ class AcpTransport:
                 timeout or self._client._control_timeout,
             )
             raise
+        except (BrokenPipeError, ConnectionError, OSError) as exc:
+            logger.warning("ACP send failed: %s", exc)
+            raise AcpTransportError("acp.send", msg=f"ACP transport send failed: {exc}") from exc
 
     def _unblock_inflight(self, reason: str) -> None:
         """Set an exception on in-flight _run futures and cancel active prompts.

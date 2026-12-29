@@ -8,13 +8,42 @@ the agent or the operator edits it.
 
 from __future__ import annotations
 
+import os
+import tempfile
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from diploid_agent._compat import safe_dir_name
+from diploid_agent._compat import atomic_replace, fsync_dir, safe_dir_name
 from diploid_agent.memory_backends import MemoryBackend, _trim_to_section
 from diploid_agent.sanitize import sanitize_surrogates
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Atomically write UTF-8 text via temp file + fsync + replace + dir fsync."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        atomic_replace(tmp_path, path)
+        tmp_path = None
+        fsync_dir(path.parent)
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 class PromotedMemory:
@@ -34,6 +63,7 @@ class PromotedMemory:
         self._chat_id = chat_id
         # Late-bound: callers may swap the backend after construction.
         self._backend_fn = backend_fn
+        self._lock = threading.Lock()
 
     @staticmethod
     def normalize_line(line: str) -> str:
@@ -112,15 +142,9 @@ class PromotedMemory:
             "total": total,
         }
 
-    def tidy(self) -> None:
-        """Cap the promoted pocket and drop duplicate entries."""
+    def _tidy_lines(self, lines: list[str]) -> list[str]:
+        """Deduplicate and cap promoted lines."""
         max_lines = getattr(self._config, "max_promoted_lines", 0)
-        path = self.promoted_path
-        if not path.exists():
-            return
-
-        raw = path.read_text(encoding="utf-8", errors="replace")
-        lines = [line for line in raw.splitlines() if line.strip()]
         seen: set[str] = set()
         deduped: list[str] = []
         for line in lines:
@@ -130,25 +154,43 @@ class PromotedMemory:
                 deduped.append(line)
         if max_lines and len(deduped) > max_lines:
             deduped = deduped[-max_lines:]
-        if deduped != lines:
-            path.write_text(sanitize_surrogates("\n".join(deduped) + "\n"), encoding="utf-8")
+        return deduped
+
+    def tidy(self) -> None:
+        """Cap the promoted pocket and drop duplicate entries."""
+        path = self.promoted_path
+        with self._lock:
+            if not path.exists():
+                return
+            raw = path.read_text(encoding="utf-8", errors="replace")
+            lines = [line for line in raw.splitlines() if line.strip()]
+            deduped = self._tidy_lines(lines)
+            if deduped != lines:
+                payload = sanitize_surrogates("\n".join(deduped) + "\n") if deduped else ""
+                _atomic_write_text(path, payload)
 
     def append(self, content: str) -> None:
         """Append a user-promoted fact to the curated pocket file."""
-        clean = sanitize_surrogates(content.strip())
-        path = self.promoted_path
-        path.parent.mkdir(parents=True, exist_ok=True)
+        clean = " ".join(sanitize_surrogates(content.strip()).splitlines())
         key = self.normalize_line(clean)
-        if path.exists():
-            existing = {
-                self.normalize_line(line)
-                for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
-            }
+        if not key:
+            return
+        path = self.promoted_path
+        with self._lock:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            lines: list[str] = []
+            if path.exists():
+                lines = [
+                    line
+                    for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
+                    if line.strip()
+                ]
+            existing = {self.normalize_line(line) for line in lines}
             if key in existing:
                 return
-        with path.open("a", encoding="utf-8") as f:
-            f.write(f"- {clean}\n")
-        self.tidy()
+            lines.append(f"- {clean}")
+            deduped = self._tidy_lines(lines)
+            _atomic_write_text(path, sanitize_surrogates("\n".join(deduped) + "\n"))
 
     def should_auto_promote(self, content: str, tags: list[str]) -> bool:
         """Return True when a retained fact looks durable enough for the promoted pocket."""

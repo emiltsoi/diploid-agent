@@ -31,6 +31,7 @@ from diploid_agent.acp_client.errors import (
     AcpError,
     AcpModelError,
     AcpSessionStaleError,
+    AcpTransportError,
     _acp_error_from_response,
 )
 from diploid_agent.acp_client.types import (
@@ -76,6 +77,9 @@ class AcpSessionOps:
         # Prevents follow-up turns from retrying a doomed set and invalidating fresh
         # server-reported context usage.
         self._rejected_models: dict[tuple[int, str], set[str]] = {}
+        # Sessions for which we already warned that follow-up model/thought
+        # re-apply was skipped due to missing server-advertised configOptions.
+        self._unadvertised_model_warned: set[tuple[int, str]] = set()
 
     @contextmanager
     def _report_outcome(
@@ -745,6 +749,23 @@ class AcpSessionOps:
                         session_id=session_id,
                         model=use_model,
                     )
+            except ValueError as exc:
+                if (
+                    getattr(self._client.substrate, "kind", None) == "agy"
+                    or not self._state._model_options
+                ) and "requires server-advertised configOptions" in str(exc):
+                    warn_key = (gen, session_id)
+                    if warn_key not in self._unadvertised_model_warned:
+                        self._unadvertised_model_warned.add(warn_key)
+                        logger.warning(
+                            "Session %s did not advertise configOptions for model %r; "
+                            "skipping model/thought re-apply on follow-up (%s)",
+                            session_id,
+                            use_model,
+                            exc,
+                        )
+                else:
+                    raise
 
         result = await self._client._prompt(
             session_id,
@@ -840,6 +861,11 @@ class AcpSessionOps:
         on_wire_written: Callable[[], None] | None = None,
     ) -> AcpPromptResult:
         """Send `session/prompt` and return the streamed reply."""
+        if session_id in self._state._active_prompts:
+            raise AcpTransportError(
+                "session/prompt",
+                msg=f"Session {session_id} already has an active prompt",
+            )
         client = self._client
         client._next_id += 1
         prompt_id = client._next_id

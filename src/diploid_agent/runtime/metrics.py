@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import re
 import time
 from collections import deque
 from datetime import UTC, datetime
@@ -36,6 +37,57 @@ logger = logging.getLogger(__name__)
 
 _TURN_LEDGER_MAX_BYTES = 10 * 1024 * 1024
 _DEFAULT_HEALTH_CACHE_TTL = 10.0
+_HEALTH_ERROR_MAX_CHARS = 200
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"bot\d{6,}:[A-Za-z0-9_-]{10,}"), "bot<REDACTED>"),
+    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-+/=]+"), r"\1<REDACTED>"),
+    (
+        re.compile(r"(?i)((?:api[_-]?key|token|secret|password)\s*[=:]\s*)[^\s,;]+"),
+        r"\1<REDACTED>",
+    ),
+)
+
+
+def _redact_error(value: Any, max_chars: int = _HEALTH_ERROR_MAX_CHARS) -> str:
+    text = str(_strip_tracebacks(str(value)))
+    text = " ".join(text.split())
+    for pattern, repl in _SECRET_PATTERNS:
+        text = pattern.sub(repl, text)
+    if len(text) > max_chars:
+        text = text[: max_chars - 3] + "..."
+    return text
+
+
+def _acp_error_detail(engine: Any) -> str | None:
+    """Best-effort concise redacted reason why an ACP engine is unhealthy."""
+    detail_fn = getattr(engine, "health_detail", None)
+    if callable(detail_fn):
+        try:
+            raw = detail_fn()
+            if raw:
+                return _redact_error(raw)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("ACP health_detail failed: %s", exc)
+    last_error = getattr(engine, "last_error", None)
+    if last_error:
+        return _redact_error(last_error)
+    client = getattr(engine, "_client", None)
+    if client is not None:
+        client_error = getattr(client, "last_error", None)
+        if client_error:
+            return _redact_error(client_error)
+        transport = getattr(client, "_transport", None)
+        if transport is not None:
+            if getattr(transport, "_terminated", False):
+                return "transport terminated"
+            proc = getattr(transport, "_proc", None)
+            if proc is not None and proc.returncode is not None:
+                return f"transport exited with code {proc.returncode}"
+            if not getattr(transport, "_transport_healthy", True):
+                return "transport marked unhealthy"
+            if getattr(transport, "_initialized", False) and proc is None:
+                return "transport process missing"
+    return None
 
 
 def _int_token(usage: dict[str, Any], *keys: str) -> int:
@@ -324,6 +376,7 @@ class RuntimeMetrics:
 
         acp_healthy = False
         acp_status = "error"
+        acp_error: str | None = None
         try:
             if engine.health():
                 acp_healthy = True
@@ -336,20 +389,35 @@ class RuntimeMetrics:
                 if callable(started_fn) and not started_fn():
                     acp_healthy = True
                     acp_status = "idle"
+                else:
+                    acp_error = _acp_error_detail(engine)
         except Exception as exc:  # noqa: BLE001
             logger.debug("ACP health check failed: %s", exc)
-        components["acp"] = {
+            acp_error = _redact_error(f"{type(exc).__name__}: {exc}")
+        acp_component: dict[str, Any] = {
             "status": acp_status,
             "healthy": acp_healthy,
         }
+        if not acp_healthy and acp_error:
+            acp_component["error"] = acp_error
+        components["acp"] = acp_component
 
         hindsight_healthy = True
+        hindsight_error: str | None = None
         if self.config.harness.memory.backend == "hindsight":
-            hindsight_healthy = self._hindsight_health()
-        components["hindsight"] = {
+            try:
+                hindsight_healthy = bool(self._hindsight_health())
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Hindsight health check failed: %s", exc)
+                hindsight_healthy = False
+                hindsight_error = _redact_error(f"{type(exc).__name__}: {exc}")
+        hindsight_component: dict[str, Any] = {
             "status": "ok" if hindsight_healthy else "error",
             "healthy": hindsight_healthy,
         }
+        if not hindsight_healthy and hindsight_error:
+            hindsight_component["error"] = hindsight_error
+        components["hindsight"] = hindsight_component
 
         telegram_healthy = False
         try:
@@ -361,13 +429,22 @@ class RuntimeMetrics:
             "healthy": telegram_healthy,
         }
 
-        plugin_health = _strip_tracebacks(plugins.plugin_health_summary())
-        plugins_healthy = all(p["healthy"] for p in plugin_health)
-        components["plugins"] = {
-            "status": "ok" if plugins_healthy else "error",
-            "healthy": plugins_healthy,
-            "details": plugin_health,
-        }
+        try:
+            plugin_health = _strip_tracebacks(plugins.plugin_health_summary())
+            plugins_healthy = all(p["healthy"] for p in plugin_health)
+            components["plugins"] = {
+                "status": "ok" if plugins_healthy else "error",
+                "healthy": plugins_healthy,
+                "details": plugin_health,
+            }
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Plugin health check failed: %s", exc)
+            components["plugins"] = {
+                "status": "error",
+                "healthy": False,
+                "error": _redact_error(f"{type(exc).__name__}: {exc}"),
+                "details": [],
+            }
 
         overall = "ok" if all(c["healthy"] for c in components.values()) else "degraded"
         payload = {

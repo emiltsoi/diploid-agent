@@ -29,8 +29,8 @@ _load_env_file() {
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in ''|'#'*) continue;; esac
     line="${line#export }"
+    [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || continue
     key="${line%%=*}"
-    [ "$key" = "$line" ] && continue
     if [ -z "${!key+x}" ]; then
       val="${line#*=}"
       val="${val%\"}"; val="${val#\"}"
@@ -126,7 +126,8 @@ POLLER_PID=$!
 
 # Start the FastAPI ingress in the background.
 .venv/bin/python -m diploid_agent.telegram_ingress \
-  --config "$CONFIG" &
+  --config "$CONFIG" \
+  --port "$PORT" &
 INGRESS_PID=$!
 
 # If the script is stopped, forward TERM to both subprocesses and wait for them.

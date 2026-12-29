@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -28,6 +29,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from diploid_agent.config import AgyMcpChildContainmentConfig
+
+logger = logging.getLogger(__name__)
 
 PROFILE_BUILDER_VERSION = 1
 SANDBOX_EXEC_PATH = "/usr/bin/sandbox-exec"
@@ -285,9 +288,16 @@ class AgyMcpChildContainmentBuilder:
         active_keys = {_server_key(name) for name in active_server_names}
         for child in seat_dir.iterdir():
             if child.name not in active_keys:
-                if child.is_symlink() or not child.is_dir():
-                    raise ValueError("refusing to prune substituted agy MCP child runtime")
-                shutil.rmtree(child)
+                try:
+                    if child.is_symlink() or not child.is_dir():
+                        raise ValueError("refusing to prune substituted agy MCP child runtime")
+                    shutil.rmtree(child)
+                except (OSError, ValueError) as exc:
+                    logger.warning(
+                        "Failed to prune inactive agy MCP child runtime %s: %s",
+                        child.name,
+                        exc,
+                    )
 
     def render(
         self,

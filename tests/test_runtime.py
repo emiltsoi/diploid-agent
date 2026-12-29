@@ -1375,3 +1375,151 @@ def test_init_plugins_does_not_double_record_validation_incident(tmp_path: Path)
     incidents = runtime.incidents_for_plugin("broken")
     assert len(incidents) == 1
     assert incidents[0]["phase"] == "startup"
+
+
+def test_subagent_start_rolls_back_on_start_task_failure(tmp_path: Path) -> None:
+    import sys
+
+    from diploid_agent.dispatch import DispatchStatus
+    from diploid_agent.plan.models import TaskStatus
+
+    cfg = _make_config(tmp_path)
+    cfg.engine.bin = sys.executable
+    runtime = AgentRuntime(cfg)
+    try:
+        fake = FakeAgentEngine()
+        fake.replies = ["parent reply"]
+        runtime.engine = fake
+        runtime.task_engine.engine = fake
+        runtime.process("chat-1", "hello")
+
+        def _boom(_plan_id: str, _task_id: str) -> None:
+            raise RuntimeError("pool saturated")
+
+        runtime.task_engine.start_task = _boom  # type: ignore[method-assign]
+        try:
+            runtime.subagent_start("chat-1", "do work")
+        except RuntimeError as exc:
+            assert "pool saturated" in str(exc)
+        else:  # pragma: no cover
+            raise AssertionError("subagent_start must re-raise start_task failure")
+
+        dispatches = runtime.dispatch_store.list_by_chat("chat-1")
+        assert len(dispatches) == 1
+        assert dispatches[0].status == DispatchStatus.FAILED
+        assert "pool saturated" in (dispatches[0].result or "")
+        assert runtime.wake_queue.get(f"wake-{dispatches[0].id}") is None
+        plans = runtime.plan_manager.list_plans(chat_id="chat-1")
+        assert len(plans) == 1
+        assert plans[0].tasks[0].status == TaskStatus.FAILED
+    finally:
+        runtime.shutdown()
+
+
+def test_outbox_bounded_per_chat_drops_oldest_and_warns(tmp_path: Path, caplog) -> None:
+    from diploid_agent.metrics import MetricsCollector
+    from diploid_agent.models import ChatResult
+    from diploid_agent.runtime.outbox import RuntimeOutbox
+
+    outbox = RuntimeOutbox(
+        config=_make_config(tmp_path),
+        metrics=MetricsCollector(),
+        store={},
+        lock=threading.RLock(),
+        notifier_fn=lambda: None,
+        max_outbox_per_chat=3,
+    )
+    with caplog.at_level("WARNING"):
+        outbox._enqueue_outbox("chat-a", ChatResult(reply="a1"))
+        outbox._enqueue_outbox("chat-b", ChatResult(reply="b1"))
+        outbox._enqueue_outbox("chat-a", ChatResult(reply="a2"))
+        outbox._enqueue_outbox("chat-a", ChatResult(reply="a3"))
+        outbox._enqueue_outbox("chat-a", ChatResult(reply="a4"))
+
+    assert "dropping oldest item" in caplog.text
+    # Global FIFO order skips dropped a1, preserving b1 before a2..a4.
+    popped = [outbox.outbox_pop(return_chat_id=True) for _ in range(4)]
+    assert [(cid, item.reply) for cid, item in popped] == [
+        ("chat-b", "b1"),
+        ("chat-a", "a2"),
+        ("chat-a", "a3"),
+        ("chat-a", "a4"),
+    ]
+    assert outbox.outbox_pop() is None
+
+
+def test_compact_store_and_save_overrides_fsync(tmp_path: Path, monkeypatch) -> None:
+    import sys
+
+    from diploid_agent.runtime import config_manager, store
+
+    cfg = _make_config(tmp_path)
+    cfg.engine.bin = sys.executable
+    runtime = AgentRuntime(cfg)
+    try:
+        fsync_calls: list[int] = []
+        dir_fsync_calls: list[Path] = []
+        monkeypatch.setattr(store.os, "fsync", lambda fd: fsync_calls.append(fd))
+        monkeypatch.setattr(store, "fsync_dir", lambda p: dir_fsync_calls.append(p))
+        monkeypatch.setattr(config_manager.os, "fsync", lambda fd: fsync_calls.append(fd))
+        monkeypatch.setattr(config_manager, "fsync_dir", lambda p: dir_fsync_calls.append(p))
+        runtime._chat_store.compact_store()
+        assert runtime._config_manager._save_runtime_overrides() is True
+        assert len(fsync_calls) == 2
+        assert len(dir_fsync_calls) == 2
+        assert not list(tmp_path.glob("*.tmp"))
+    finally:
+        runtime.shutdown()
+
+
+def test_voice_model_cache_loads_outside_lock(tmp_path: Path, monkeypatch) -> None:
+    import sys
+    import types
+
+    from diploid_agent.transport.telegram import voice
+
+    lock_held_during_load: list[bool] = []
+    voice._model_cache.clear()
+    voice._voice_cache.clear()
+
+    class _FakeWhisper:
+        def __init__(self, *_a, **_kw) -> None:
+            lock_held_during_load.append(voice._model_cache_lock.locked())
+
+        def transcribe(self, _path: str):
+            return [types.SimpleNamespace(text="hello")], None
+
+    class _FakePiper:
+        @classmethod
+        def load(cls, _path: str):
+            lock_held_during_load.append(voice._model_cache_lock.locked())
+            return cls()
+
+        def synthesize(self, _text: str):
+            return [
+                types.SimpleNamespace(
+                    sample_channels=1,
+                    sample_width=2,
+                    sample_rate=16000,
+                    audio_int16_bytes=b"\x00\x00",
+                )
+            ]
+
+    monkeypatch.setitem(
+        sys.modules, "faster_whisper", types.SimpleNamespace(WhisperModel=_FakeWhisper)
+    )
+    monkeypatch.setitem(sys.modules, "piper", types.SimpleNamespace(PiperVoice=_FakePiper))
+
+    def _fake_ffmpeg(*_a, **_kw):
+        (tmp_path / "say.ogg").write_bytes(b"OggS")
+        return types.SimpleNamespace(returncode=0, stderr=b"")
+
+    monkeypatch.setattr(voice.subprocess, "run", _fake_ffmpeg)
+
+    audio = tmp_path / "in.ogg"
+    audio.write_bytes(b"OggS")
+    assert voice._transcribe_faster_whisper(audio, "tiny") == "hello"
+    assert voice._synthesize_piper("hi", str(tmp_path / "model.onnx"), tmp_path) is not None
+    assert lock_held_during_load == [False, False]
+    voice._model_cache.clear()
+    voice._voice_cache.clear()

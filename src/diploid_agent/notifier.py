@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -13,7 +15,7 @@ from typing import Any, Literal
 
 import httpx
 
-from diploid_agent._compat import atomic_replace
+from diploid_agent._compat import atomic_replace, fsync_dir, safe_dir_name
 from diploid_agent.transport.telegram_format import _prefix_within_utf16_limit
 
 logger = logging.getLogger(__name__)
@@ -343,7 +345,7 @@ class TelegramNotifier(Notifier):
     def _board_state_path(self, chat_id: str) -> Path | None:
         if self.state_dir is None:
             return None
-        return self.state_dir / f"{chat_id}.board.json"
+        return self.state_dir / f"{safe_dir_name(chat_id)}.board.json"
 
     def _board_message_id(self, chat_id: str) -> int | None:
         if chat_id in self._board_ids:
@@ -363,13 +365,22 @@ class TelegramNotifier(Notifier):
         path = self._board_state_path(chat_id)
         if path is None:
             return
+        tmp: Path | None = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(path.suffix + ".new")
-            tmp.write_text(json.dumps({"message_id": message_id}), encoding="utf-8")
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+            tmp = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"message_id": message_id}))
+                f.flush()
+                os.fsync(f.fileno())
             atomic_replace(tmp, path)
+            fsync_dir(path.parent)
         except OSError:
             logger.warning("Could not persist task board id for chat %s", chat_id)
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
 
     def _edit_board_message(
         self, chat_id: str, message_id: int, text: str
@@ -481,7 +492,7 @@ class TelegramNotifier(Notifier):
 class WebhookNotifier(Notifier):
     def __init__(self, url: str, *, client: httpx.Client | None = None) -> None:
         self.url = url
-        self.client = client or httpx.Client()
+        self.client = client or httpx.Client(timeout=30.0)
 
     def send(
         self, chat_id: str, text: str, *, reply_to_message_id: int | None = None

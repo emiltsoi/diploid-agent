@@ -168,10 +168,14 @@ def guarded_digest(args: argparse.Namespace) -> int:
 
 def _ping(host: str, timeout: int) -> bool | None:
     """Reachability probe. Returns True/False, or None if ping never ran."""
-    wait_flag = "-t" if sys.platform == "darwin" else "-W"
+    if sys.platform == "win32":
+        cmd = ["ping", "-n", "1", "-w", str(max(100, int(timeout * 1000))), host]
+    else:
+        wait_flag = "-t" if sys.platform == "darwin" else "-W"
+        cmd = ["ping", "-c", "1", wait_flag, str(timeout), host]
     try:
         out = subprocess.run(
-            ["ping", "-c", "1", wait_flag, str(timeout), host],
+            cmd,
             capture_output=True,
             timeout=timeout + 3,
             check=False,

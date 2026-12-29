@@ -188,3 +188,28 @@ def test_pid_alive_treats_zombie_as_dead() -> None:
     # The subprocess PID may still exist as a zombie before join() reaps it.
     assert im._pid_alive(subprocess.pid) is False
     subprocess.join(timeout=5)
+
+
+def test_cross_thread_release_does_not_unlock_owner(tmp_path: Path, caplog) -> None:
+    im = InstanceManager(tmp_path, "i-1", ttl_seconds=2.0)
+    try:
+        assert im.acquire("chat-1") is True
+        assert im.acquire("chat-1") is True  # depth 2
+
+        def foreign_release() -> None:
+            im.release("chat-1")
+
+        with caplog.at_level("WARNING"):
+            t = threading.Thread(target=foreign_release)
+            t.start()
+            t.join(timeout=3)
+
+        assert "Ignoring cross-thread release" in caplog.text
+        assert "chat-1" in im._held
+        assert im._depth["chat-1"] == 2
+        assert im.is_held("chat-1") is True
+        assert im.is_ours("chat-1") is True
+    finally:
+        im.release("chat-1")
+        im.release("chat-1")
+    assert im.is_held("chat-1") is False

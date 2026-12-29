@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -12,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 import yaml
 from pydantic import BaseModel
 
-from diploid_agent._compat import atomic_replace
+from diploid_agent._compat import atomic_replace, fsync_dir
 from diploid_agent.config import (
     ConfigPersistenceError,
     MeshConfig,
@@ -426,12 +428,23 @@ class RuntimeConfigManager:
                         p.model_dump(exclude_none=True, mode="json")
                         for p in self.config.harness.plugins
                     ]
-                tmp_path = self._runtime_overrides_path.with_suffix(".yaml.tmp")
-                tmp_path.write_text(
-                    yaml.safe_dump(overrides, sort_keys=False, default_flow_style=False),
-                    encoding="utf-8",
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=f".{self._runtime_overrides_path.name}.",
+                    suffix=".tmp",
+                    dir=self._runtime_overrides_path.parent,
                 )
-                atomic_replace(tmp_path, self._runtime_overrides_path)
+                tmp_path = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        f.write(
+                            yaml.safe_dump(overrides, sort_keys=False, default_flow_style=False)
+                        )
+                        f.flush()
+                        os.fsync(f.fileno())
+                    atomic_replace(tmp_path, self._runtime_overrides_path)
+                    fsync_dir(self._runtime_overrides_path.parent)
+                finally:
+                    tmp_path.unlink(missing_ok=True)
                 return True
             except OSError:
                 logger.exception(

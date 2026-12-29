@@ -50,8 +50,12 @@ class TurnSession(TurnComponent):
         ``session_op`` wake instead of refusing — the wake retries until the
         chat goes idle and then replays the op (``run_session_op``).
         """
-        if chat_id not in self.runtime._active_turns and chat_id not in self.runtime._session_ops:
-            return None
+        with self._lock:
+            if (
+                chat_id not in self.runtime._active_turns
+                and chat_id not in self.runtime._session_ops
+            ):
+                return None
         if queue is not None:
             return self._queue_session_op(chat_id, queue)
         return ChatResult(
@@ -106,11 +110,15 @@ class TurnSession(TurnComponent):
         Keeps the busy gate at ``process``/``continue_turn``/other session ops
         closed across this op's ``_call_unlocked`` windows.
         """
-        self.runtime._session_ops.add(chat_id)
+        with self._lock:
+            if chat_id in self.runtime._session_ops:
+                raise RuntimeError(f"Session operation already in progress for {chat_id}")
+            self.runtime._session_ops.add(chat_id)
         try:
             yield
         finally:
-            self.runtime._session_ops.discard(chat_id)
+            with self._lock:
+                self.runtime._session_ops.discard(chat_id)
 
     def _can_resume_record(
         self,

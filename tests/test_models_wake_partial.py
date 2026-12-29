@@ -124,3 +124,9 @@ def test_partial_turn_from_persisted_filters_non_dict_side_effects() -> None:
     )
     assert partial is not None
     assert partial.side_effects == [{"title": "ok"}]
+
+
+def test_active_turn_whitespace_only_user_message_does_not_crash() -> None:
+    for msg in ("", "   ", "\n\t\r\n"):
+        turn = ActiveTurn(chat_id="chat-ws", session_id="s1", user_message=msg, start_time=1.0)
+        assert turn.current_intent == ""
