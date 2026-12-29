@@ -1718,3 +1718,40 @@ def test_record_turn_delivery_atomic_transaction(tmp_path: Path) -> None:
     svc.record_turn_delivery("tidy")
     svc.record_turn_delivery("tidy")
     assert svc._state.get("tidy").turn_count == 2
+
+
+def test_every_seconds_anchors_to_grid_on_late_fire(tmp_path: Path) -> None:
+    config = _make_config(
+        tmp_path,
+        persona_crons={"jobs": [_script_job(schedule={"every_seconds": 60.0})]},
+    )
+    svc = _make_service(config, tmp_path)
+    resolved = svc._jobs["tidy"]
+    state = svc._state.ensure("tidy")
+    anchor = 1_000_000.0
+    state.next_due_at = anchor
+    svc._state.update(state)
+
+    # Firing 17s late still lands on anchor + 60, not now + 60.
+    svc._materialize(resolved, state, anchor + 17.0)
+    assert svc._state.get("tidy").next_due_at == pytest.approx(anchor + 60.0)
+
+    # Simulate task completion and a 2.4-interval delay: skips missed slots onto grid.
+    state = svc._state.get("tidy")
+    assert state is not None
+    state.running_task_id = None
+    state.running_plan_id = None
+    state.next_due_at = anchor
+    svc._state.update(state)
+    svc._materialize(resolved, state, anchor + 145.0)
+    assert svc._state.get("tidy").next_due_at == pytest.approx(anchor + 180.0)
+
+    # Manual run leaves the grid anchor untouched.
+    state = svc._state.get("tidy")
+    assert state is not None
+    state.running_task_id = None
+    state.running_plan_id = None
+    svc._state.update(state)
+    before = state.next_due_at
+    svc._materialize(resolved, state, anchor + 190.0, manual=True)
+    assert svc._state.get("tidy").next_due_at == pytest.approx(before)

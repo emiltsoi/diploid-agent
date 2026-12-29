@@ -20,6 +20,7 @@ import httpx
 from diploid_agent._compat import atomic_replace, safe_dir_name
 from diploid_agent.memory_models import MemoryItem
 from diploid_agent.sanitize import sanitize_json_value, sanitize_surrogates
+from diploid_agent.text import trim_to_section
 
 logger = logging.getLogger(__name__)
 
@@ -99,20 +100,7 @@ class MemoryBackend(abc.ABC):
         return None
 
 
-def _trim_to_section(text: str, limit: int) -> str:
-    """Return the first `limit` characters, rounded down to a section break."""
-    if limit <= 0:
-        return ""
-    if len(text) <= limit:
-        return text
-    candidate = text[:limit]
-    last_blank = candidate.rfind("\n\n")
-    if last_blank > 0:
-        return text[:last_blank]
-    last_newline = candidate.rfind("\n")
-    if last_newline > 0:
-        return text[:last_newline]
-    return candidate
+_trim_to_section = trim_to_section
 
 
 def _trim_to_last_section(text: str, limit: int) -> str:

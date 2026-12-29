@@ -22,11 +22,13 @@ are preserved: every locker targets the same byte.
 
 from __future__ import annotations
 
+import errno
 import os
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 IS_WINDOWS = sys.platform == "win32"
@@ -77,21 +79,60 @@ if IS_WINDOWS:
         "LOCK_UN": 8,
     }
 
-    def _locking_op(operation: int) -> int:
-        """Map LOCK_* flags to the msvcrt.locking mode.
+    # Bounded retry parameters for blocking LOCK_EX/LOCK_SH on Windows.
+    # msvcrt.LK_LOCK busy-retries for ~10s then raises OSError(EDEADLK);
+    # looping LK_NBLCK with backoff avoids both CPU spin and that 10s ceiling.
+    _LOCK_RETRY_INITIAL = 0.005
+    _LOCK_RETRY_MAX = 0.05
+    _LOCK_TIMEOUT = 30.0
+
+    def _acquire_lock(fd: int, operation: int, length: int) -> None:
+        """Apply a POSIX-like lock/unlock on Windows using msvcrt.locking.
 
         LOCK_EX/LOCK_SH both map to an exclusive lock (msvcrt has no shared
-        mode); LOCK_NB chooses the non-blocking variant, which raises
-        OSError on contention just like flock(LOCK_NB). Blocking LK_LOCK
-        retries for ~10s rather than blocking forever — every critical
-        section here is sub-second, so that ceiling is not reached in
-        practice.
+        mode). LOCK_NB raises BlockingIOError on contention; blocking calls
+        retry LK_NBLCK with bounded backoff up to ``_LOCK_TIMEOUT``.
         """
         if operation & _fcntl_flags["LOCK_UN"]:
-            return msvcrt.LK_UNLCK
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, length)
+            return
         if operation & _fcntl_flags["LOCK_NB"]:
-            return msvcrt.LK_NBLCK
-        return msvcrt.LK_LOCK
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, length)
+            except OSError as exc:
+                if exc.errno in (
+                    errno.EACCES,
+                    errno.EDEADLK,
+                    errno.EAGAIN,
+                    errno.EWOULDBLOCK,
+                ) or isinstance(exc, BlockingIOError):
+                    raise BlockingIOError(
+                        exc.errno or errno.EAGAIN,
+                        exc.strerror or "Resource temporarily unavailable",
+                    ) from exc
+                raise
+            return
+        deadline = time.monotonic() + _LOCK_TIMEOUT
+        delay = _LOCK_RETRY_INITIAL
+        while True:
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, length)
+                return
+            except OSError as exc:
+                if exc.errno not in (
+                    errno.EACCES,
+                    errno.EDEADLK,
+                    errno.EAGAIN,
+                    errno.EWOULDBLOCK,
+                ) and not isinstance(exc, BlockingIOError):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"Timed out waiting for file lock after {_LOCK_TIMEOUT:.1f}s"
+                    ) from exc
+                time.sleep(min(delay, remaining))
+                delay = min(delay * 2, _LOCK_RETRY_MAX)
 
     def _flock(fd: int, operation: int) -> None:
         """Approximate fcntl.flock with msvcrt.locking."""
@@ -101,7 +142,7 @@ if IS_WINDOWS:
         pos = os.lseek(fd, 0, os.SEEK_CUR)
         try:
             os.lseek(fd, _LOCK_OFFSET, os.SEEK_SET)
-            msvcrt.locking(fd, _locking_op(operation), 1)
+            _acquire_lock(fd, operation, 1)
         finally:
             os.lseek(fd, pos, os.SEEK_SET)
 
@@ -114,7 +155,7 @@ if IS_WINDOWS:
         pos = os.lseek(fd, 0, os.SEEK_CUR)
         try:
             os.lseek(fd, start, whence)
-            msvcrt.locking(fd, _locking_op(operation), length)
+            _acquire_lock(fd, operation, length)
         finally:
             os.lseek(fd, pos, os.SEEK_SET)
 

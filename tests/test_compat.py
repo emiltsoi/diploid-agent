@@ -148,19 +148,70 @@ def test_flock_preserves_fd_position(tmp_path) -> None:
 
 @pytest.mark.skipif(not IS_WINDOWS, reason="msvcrt shim specifics")
 def test_flock_windows_contention_nb(tmp_path) -> None:
-    """A second handle must fail LOCK_NB while the lock is held, succeed after release."""
+    """A second handle must fail LOCK_NB with BlockingIOError while held, succeed after release."""
     path = tmp_path / "x.lock"
     fd1 = os.open(path, os.O_RDWR | os.O_CREAT)
     fd2 = os.open(path, os.O_RDWR | os.O_CREAT)
     try:
         fcntl.flock(fd1, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with pytest.raises(OSError):
+        with pytest.raises(BlockingIOError):
             fcntl.flock(fd2, fcntl.LOCK_EX | fcntl.LOCK_NB)
         fcntl.flock(fd1, fcntl.LOCK_UN)
         fcntl.flock(fd2, fcntl.LOCK_EX | fcntl.LOCK_NB)  # now free — must not raise
     finally:
         os.close(fd1)
         os.close(fd2)
+
+
+@pytest.mark.skipif(not IS_WINDOWS, reason="msvcrt shim specifics")
+def test_flock_windows_blocking_retries_lk_nblck_with_backoff(tmp_path, monkeypatch) -> None:
+    import errno
+    import msvcrt
+
+    modes: list[int] = []
+    sleeps: list[float] = []
+    calls = 0
+
+    def fake_locking(fd: int, mode: int, nbytes: int) -> None:
+        nonlocal calls
+        modes.append(mode)
+        calls += 1
+        if calls < 3:
+            raise OSError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(msvcrt, "locking", fake_locking)
+    monkeypatch.setattr(_compat.time, "sleep", sleeps.append)
+
+    fd = os.open(tmp_path / "x.lock", os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    finally:
+        os.close(fd)
+
+    assert modes == [msvcrt.LK_NBLCK, msvcrt.LK_NBLCK, msvcrt.LK_NBLCK]
+    assert sleeps == [_compat._LOCK_RETRY_INITIAL, _compat._LOCK_RETRY_INITIAL * 2]
+
+
+@pytest.mark.skipif(not IS_WINDOWS, reason="msvcrt shim specifics")
+def test_flock_windows_blocking_timeout_raises(tmp_path, monkeypatch) -> None:
+    import errno
+    import msvcrt
+
+    def always_locked(fd: int, mode: int, nbytes: int) -> None:
+        raise OSError(errno.EACCES, "Permission denied")
+
+    clock = iter([0.0, 0.01, 0.05, 0.1])
+    monkeypatch.setattr(msvcrt, "locking", always_locked)
+    monkeypatch.setattr(_compat, "_LOCK_TIMEOUT", 0.05)
+    monkeypatch.setattr(_compat.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(_compat.time, "sleep", lambda _d: None)
+
+    fd = os.open(tmp_path / "x.lock", os.O_RDWR | os.O_CREAT)
+    try:
+        with pytest.raises(TimeoutError):
+            fcntl.flock(fd, fcntl.LOCK_EX)
+    finally:
+        os.close(fd)
 
 
 @pytest.mark.skipif(not IS_WINDOWS, reason="shim behavior; POSIX lockf defers to OS")

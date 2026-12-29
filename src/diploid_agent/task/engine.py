@@ -112,6 +112,11 @@ class TaskEngine:
 
     def start_task(self, plan_id: str, task_id: str | None = None) -> Task:
         """Start a ready task. If no task_id is provided, pick the first ready task."""
+        with self._active_lock:
+            shutting_down = self._shutting_down
+        if shutting_down or not self._pool.is_running():
+            raise RuntimeError("TaskEngine is shut down")
+
         if task_id is None:
             ready = self.plan_manager.get_ready_tasks(plan_id)
             if not ready:
@@ -129,8 +134,16 @@ class TaskEngine:
         if started is None:
             raise ValueError(f"Could not start task {task_id}")
 
-        self._pool.resize(self._task_config.workers)
-        self._pool.submit(started.id, lambda: self._run_task(plan_id, started.id))
+        try:
+            self._pool.resize(self._task_config.workers)
+            self._pool.submit(started.id, lambda: self._run_task(plan_id, started.id))
+        except RuntimeError:
+            self.plan_manager.fail_task(
+                plan_id,
+                started.id,
+                log="TaskEngine shut down before execution",
+            )
+            raise
         return started
 
     def _run_task(self, plan_id: str, task_id: str) -> None:
@@ -419,7 +432,7 @@ class TaskEngine:
             if not self._pool.running(task.id):
                 try:
                     self.start_task(plan_id, task.id)
-                except ValueError:
+                except (ValueError, RuntimeError):
                     pass
 
     def get_status(self, plan_id: str) -> Plan | None:

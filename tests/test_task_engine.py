@@ -472,3 +472,52 @@ def test_shutdown_terminates_active_shell_and_closes_owned_engines(tmp_path: Pat
             assert not engine._active_procs
     finally:
         bus.stop()
+
+
+def test_worker_pool_submit_after_shutdown_raises() -> None:
+    pool = WorkerPool(max_workers=1)
+    pool.shutdown()
+    with pytest.raises(RuntimeError, match="shut down"):
+        pool.submit("task-1", lambda: None)
+
+
+def test_task_engine_start_task_after_shutdown_does_not_strand_running(tmp_path: Path) -> None:
+    engine, mgr, bus = _fixture_engine(tmp_path)
+    try:
+        plan = mgr.create_plan("shutdown-start", tasks=[Task(name="noop", type=TaskType.NOOP)])
+        task_id = plan.tasks[0].id
+        engine.shutdown()
+
+        with pytest.raises(RuntimeError, match="shut down"):
+            engine.start_task(plan.id, task_id)
+
+        task = mgr.get_task(plan.id, task_id)
+        assert task is not None
+        assert task.status == TaskStatus.READY
+    finally:
+        bus.stop()
+
+
+def test_task_engine_start_task_rolls_back_on_submit_runtime_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    engine, mgr, bus = _fixture_engine(tmp_path)
+    try:
+        plan = mgr.create_plan("submit-race", tasks=[Task(name="noop", type=TaskType.NOOP)])
+        task_id = plan.tasks[0].id
+
+        def _fail_submit(tid: str, fn) -> None:
+            raise RuntimeError("WorkerPool is shut down")
+
+        monkeypatch.setattr(engine._pool, "submit", _fail_submit)
+
+        with pytest.raises(RuntimeError, match="shut down"):
+            engine.start_task(plan.id, task_id)
+
+        task = mgr.get_task(plan.id, task_id)
+        assert task is not None
+        assert task.status == TaskStatus.FAILED
+        assert "shut down" in (task.log or "")
+    finally:
+        engine.shutdown()
+        bus.stop()

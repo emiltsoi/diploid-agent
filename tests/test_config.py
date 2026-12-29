@@ -1041,3 +1041,22 @@ def test_config_numeric_bounds() -> None:
     for bad_timeout in (0.0, -1.0, float("inf"), float("nan")):
         with pytest.raises(ValueError):
             CronCallSpec(type="script", command="echo ok", timeout_seconds=bad_timeout)
+
+
+def test_engine_config_timeout_ordering_validation() -> None:
+    from diploid_agent.config import EngineConfig
+
+    # Explicit soft_timeout >= timeout (explicit or default) is rejected.
+    with pytest.raises(ValueError, match="soft_timeout must be strictly less than timeout"):
+        EngineConfig(timeout=10.0, soft_timeout=10.0)
+    with pytest.raises(ValueError, match="soft_timeout must be strictly less than timeout"):
+        EngineConfig(timeout=10.0, soft_timeout=20.0)
+    with pytest.raises(ValueError, match="soft_timeout must be strictly less than timeout"):
+        EngineConfig(soft_timeout=900.0)
+
+    # Valid combinations remain accepted.
+    assert EngineConfig(timeout=10.0, soft_timeout=5.0).soft_timeout == 5.0
+    assert EngineConfig(timeout=None, soft_timeout=1200.0).soft_timeout == 1200.0
+    assert EngineConfig(timeout=10.0, soft_timeout=None).soft_timeout is None
+    # Only timeout set below default soft_timeout keeps backward compatibility.
+    assert EngineConfig(timeout=10.0).timeout == 10.0

@@ -233,6 +233,13 @@ class RuntimeConfigManager:
                         setattr(current, field, value)
                     raise
             if not self._save_overrides_fn():
+                for field, value in previous.items():
+                    setattr(current, field, value)
+                if post is not None:
+                    try:
+                        post()
+                    except Exception:
+                        logger.exception("Rollback post-hook failed after persistence failure")
                 raise ConfigPersistenceError(error)
             return success
 
@@ -395,14 +402,12 @@ class RuntimeConfigManager:
             try:
                 self._runtime_overrides_path.parent.mkdir(parents=True, exist_ok=True)
                 overrides: dict[str, Any] = {
-                    "task": self.config.harness.task.model_dump(exclude_none=True, mode="json"),
-                    "waker": self.config.harness.waker.model_dump(exclude_none=True, mode="json"),
-                    "timer": self.config.harness.timer.model_dump(exclude_none=True, mode="json"),
-                    "notifications": self.config.harness.notifications.model_dump(
-                        exclude_none=True, mode="json"
-                    ),
+                    "task": self.config.harness.task.model_dump(mode="json"),
+                    "waker": self.config.harness.waker.model_dump(mode="json"),
+                    "timer": self.config.harness.timer.model_dump(mode="json"),
+                    "notifications": self.config.harness.notifications.model_dump(mode="json"),
                     "telegram": self.config.harness.telegram.model_dump(
-                        exclude_none=True, mode="json", exclude={"token"}
+                        mode="json", exclude={"token", "webhook_secret"}
                     ),
                 }
                 if self._mesh_overridden or (

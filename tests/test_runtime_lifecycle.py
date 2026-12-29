@@ -502,3 +502,50 @@ def test_shutdown_closes_engine_and_notifier(tmp_path: Path) -> None:
     runtime.shutdown(drain_timeout=0.1)
     assert "notifier" in closed
     assert "engine" in closed
+
+
+def test_shutdown_flushes_plugins_once_across_repeated_calls(tmp_path: Path, monkeypatch) -> None:
+    from diploid_agent.models import ChatState
+
+    monkeypatch.setattr(
+        "diploid_agent.runtime.agent_runtime.build_engine",
+        lambda *a, **k: FakeEngine(),
+    )
+    runtime = AgentRuntime(_make_config(tmp_path))
+    runtime._store["chat-1"] = ChatState()
+    flushed: list[tuple[str, str]] = []
+
+    monkeypatch.setattr(
+        runtime._plugins,
+        "on_shutdown",
+        lambda chat_id, ctx: flushed.append((chat_id, ctx.reason)),
+    )
+    runtime.start()
+    runtime.shutdown(drain_timeout=0.1)
+    runtime.shutdown(drain_timeout=0.1)
+    assert flushed == [("chat-1", "shutdown")]
+
+
+def test_shutdown_skips_plugin_flush_during_active_restart_drain(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from diploid_agent.models import ChatState
+
+    monkeypatch.setattr(
+        "diploid_agent.runtime.agent_runtime.build_engine",
+        lambda *a, **k: FakeEngine(),
+    )
+    runtime = AgentRuntime(_make_config(tmp_path))
+    runtime._store["chat-1"] = ChatState()
+    flushed: list[tuple[str, str]] = []
+
+    monkeypatch.setattr(
+        runtime._plugins,
+        "on_shutdown",
+        lambda chat_id, ctx: flushed.append((chat_id, ctx.reason)),
+    )
+    runtime.start()
+    runtime._restart_draining.set()
+    runtime._state.pending_restart = {"service": "test-pilot.service"}
+    runtime.shutdown(drain_timeout=0.1)
+    assert flushed == []

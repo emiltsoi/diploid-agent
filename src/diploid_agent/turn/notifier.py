@@ -174,8 +174,11 @@ class _NotifyStream:
                     if fallback is not None:
                         sent.append(fallback)
             else:
-                if self._reply_id is not None and hasattr(self.notifier, "delete_message"):
-                    self.notifier.delete_message(self.chat_id, self._reply_id)
+                if self._reply_id is not None:
+                    if hasattr(self.notifier, "delete_message"):
+                        self.notifier.delete_message(self.chat_id, self._reply_id)
+                    elif hasattr(self.notifier, "edit_message"):
+                        self.notifier.edit_message(self.chat_id, self._reply_id, "_(no reply)_")
 
             if self._thought_id is not None and hasattr(self.notifier, "edit_message"):
                 if self._last_thought:

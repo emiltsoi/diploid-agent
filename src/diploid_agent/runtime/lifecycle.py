@@ -129,6 +129,7 @@ class RuntimeLifecycle:
             "task.completed": self._handle_task_completed,
             "task.failed": self._handle_task_failed,
         }
+        self._plugins_flushed_for_shutdown = False
 
     def _load_mesh_ingress(self) -> None:
         """Load the configured mesh ingress handler if mesh is enabled."""
@@ -149,6 +150,7 @@ class RuntimeLifecycle:
             return
         self._state.started = True
         with self._lock:
+            self._plugins_flushed_for_shutdown = False
             if self._wake_executor is None:
                 self._wake_executor = ThreadPoolExecutor(
                     max_workers=4,
@@ -248,20 +250,27 @@ class RuntimeLifecycle:
             self._wake_executor = None
         if wake_executor is not None:
             wake_executor.shutdown(wait=True)
-        now = time.time()
-        for chat_id in list(self._store.keys()):
-            record = self._chat_store.active_record(chat_id)
-            self._plugins.on_shutdown(
-                chat_id,
-                ShutdownContext(
-                    chat_id=chat_id,
-                    record=record,
-                    reason="shutdown",
-                    now=now,
-                    instance_id=self._instance_id,
-                    instance_started_at=self._instance_started_at,
-                ),
+        with self._lock:
+            skip_plugin_flush = self._plugins_flushed_for_shutdown or (
+                self._state.restart_draining.is_set() and self._state.pending_restart is not None
             )
+            if not skip_plugin_flush:
+                self._plugins_flushed_for_shutdown = True
+        if not skip_plugin_flush:
+            now = time.time()
+            for chat_id in list(self._store.keys()):
+                record = self._chat_store.active_record(chat_id)
+                self._plugins.on_shutdown(
+                    chat_id,
+                    ShutdownContext(
+                        chat_id=chat_id,
+                        record=record,
+                        reason="shutdown",
+                        now=now,
+                        instance_id=self._instance_id,
+                        instance_started_at=self._instance_started_at,
+                    ),
+                )
         self._plugins.stop_all()
 
         with self._lock:

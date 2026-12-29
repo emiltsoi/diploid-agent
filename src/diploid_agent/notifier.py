@@ -26,6 +26,13 @@ def _redact_token(text: str) -> str:
     return _TOKEN_RE.sub("bot<REDACTED>", text)
 
 
+def _telegram_api_error(data: dict[str, Any]) -> RuntimeError:
+    """Build a RuntimeError from an ``ok=False`` Telegram payload without raw body dumps."""
+    code = data.get("error_code")
+    desc = _redact_token(str(data.get("description", "unknown error")))
+    return RuntimeError(f"Telegram API error {code}: {desc}")
+
+
 # editMessageText descriptions that mean the board message is gone and a
 # fresh send should re-key the board (Telegram reports a deleted message as
 # 400 "message to edit not found", not 404).
@@ -132,7 +139,7 @@ class TelegramNotifier(Notifier):
                 resp.raise_for_status()
                 data = resp.json()
                 if not data.get("ok"):
-                    raise RuntimeError(f"Telegram API error: {data}")
+                    raise _telegram_api_error(data)
                 return data.get("result", {}).get("message_id")
             except httpx.HTTPStatusError as exc:
                 try:
@@ -223,7 +230,7 @@ class TelegramNotifier(Notifier):
             resp.raise_for_status()
             data = resp.json()
             if not data.get("ok"):
-                raise RuntimeError(f"Telegram API error: {data}")
+                raise _telegram_api_error(data)
         except Exception as exc:  # noqa: BLE001
             logger.error(
                 "Failed to send Telegram typing to %s: %s: %s",
@@ -255,7 +262,7 @@ class TelegramNotifier(Notifier):
             resp.raise_for_status()
             data = resp.json()
             if not data.get("ok"):
-                raise RuntimeError(f"Telegram API error: {data}")
+                raise _telegram_api_error(data)
             return True
         except Exception as exc:  # noqa: BLE001
             logger.error(
@@ -279,7 +286,7 @@ class TelegramNotifier(Notifier):
             resp.raise_for_status()
             data = resp.json()
             if not data.get("ok"):
-                raise RuntimeError(f"Telegram API error: {data}")
+                raise _telegram_api_error(data)
             return True
         except Exception as exc:  # noqa: BLE001
             logger.error(

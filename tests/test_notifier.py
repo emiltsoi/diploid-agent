@@ -311,3 +311,28 @@ def test_webhook_notifier_handles_204_and_non_json_200() -> None:
     assert notifier.send("chat-1", "b") is None
     notifier.close()
     client.close.assert_called_once()
+
+
+def test_telegram_notifier_api_error_scrubs_raw_payload(caplog) -> None:
+    secret_token = ":".join(["987654321", "FAKE" + "y" * 22])
+    payload = {
+        "ok": False,
+        "error_code": 400,
+        "description": f"Bad Request via bot{secret_token}",
+        "parameters": {"migrate_to_chat_id": -100999888, "debug_secret": "do-not-log"},
+    }
+    client = MagicMock()
+    client.post.return_value = _tg_response(payload, status=200)
+    notifier = TelegramNotifier(secret_token, client=client)
+
+    with caplog.at_level("ERROR"):
+        assert notifier.send("12345", "hi") is None
+        notifier.typing("12345")
+        assert notifier.edit_message("12345", 1, "hi") is False
+        assert notifier.delete_message("12345", 1) is False
+
+    assert "Telegram API error 400: Bad Request via bot<REDACTED>" in caplog.text
+    assert secret_token not in caplog.text
+    assert "do-not-log" not in caplog.text
+    assert "parameters" not in caplog.text
+    assert caplog.text.count("Telegram API error 400:") == 4

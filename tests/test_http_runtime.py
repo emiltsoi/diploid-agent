@@ -1018,3 +1018,54 @@ def test_non_loopback_without_api_key_warns(tmp_path: Path, caplog) -> None:
         create_app(config, _StubAppRuntime())  # type: ignore[arg-type]
     assert "non-loopback" in caplog.text
     assert "HARNESS_API_KEY" in caplog.text
+
+
+def test_all_http_routes_require_api_key_or_explicit_open_allowlist(tmp_path: Path) -> None:
+    from fastapi.routing import APIRoute
+
+    open_routes = frozenset(
+        {
+            ("GET", "/health"),
+            ("GET", "/ui"),
+            ("POST", "/ingress/{protocol}"),
+            ("POST", "/mesh/receive"),
+            ("POST", "/mesh/receipt"),
+            ("POST", "/plugins/openclaw-mesh/webhook"),
+        }
+    )
+
+    def _dep_names(dependant: Any) -> set[str]:
+        names: set[str] = set()
+        for dep in getattr(dependant, "dependencies", ()):
+            call_name = getattr(dep.call, "__name__", None)
+            if call_name:
+                names.add(call_name)
+            names.update(_dep_names(dep))
+        return names
+
+    config = _make_config(tmp_path)
+    config.secrets = Secrets(WINDSURF_API_KEY="test-key", HARNESS_API_KEY="test-api-key")
+    app = create_app(config, _StubAppRuntime())  # type: ignore[arg-type]
+
+    unprotected: set[tuple[str, str]] = set()
+    seen_open: set[tuple[str, str]] = set()
+    for route in app.routes:
+        if not isinstance(route, APIRoute):
+            continue
+        has_api_key = "_require_api_key" in _dep_names(route.dependant)
+        for method in sorted(route.methods - {"HEAD", "OPTIONS"}):
+            key = (method, route.path)
+            if key in open_routes:
+                seen_open.add(key)
+            elif not has_api_key:
+                unprotected.add(key)
+
+    assert not unprotected, f"HTTP routes missing _require_api_key: {sorted(unprotected)}"
+    assert seen_open == open_routes, (
+        f"OPEN_ROUTES allowlist drift: missing={sorted(open_routes - seen_open)}"
+    )
+
+    with TestClient(app) as test_client:
+        assert test_client.get("/models").status_code == 403
+        assert test_client.get("/models", headers={"X-API-Key": "wrong"}).status_code == 403
+        assert test_client.get("/models", headers={"X-API-Key": "test-api-key"}).status_code == 200

@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import logging
 import time
+import traceback
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -214,7 +215,18 @@ class PluginHooks:
                 if not self._manager._is_enabled_for(chat_id, cfg):
                     raise KeyError(f"Plugin is disabled: {plugin_name}")
                 plugin = self._manager._get_or_create(chat_id, cfg)
-                result = plugin.event(event=event, raw_args=raw_args, **params)
+                try:
+                    result = plugin.event(event=event, raw_args=raw_args, **params)
+                except Exception as exc:
+                    logger.exception("event() failed for plugin %s", plugin_name)
+                    self._manager._record_incident(
+                        plugin=plugin_name,
+                        phase="event",
+                        error=traceback.format_exc(),
+                        action="event_error",
+                        chat_id=chat_id,
+                    )
+                    return f"Plugin '{plugin_name}' event '{event or 'unknown'}' failed: {exc}"
                 self.on_event(
                     chat_id,
                     event or "unknown",

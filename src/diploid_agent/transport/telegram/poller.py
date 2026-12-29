@@ -608,7 +608,14 @@ class TelegramPoller(TelegramCommandMixin, TelegramSenderMixin, TelegramStateMix
                     for update in data.get("result", []):
                         if self._stop.is_set():
                             break
-                        self._handle_update(update)
+                        try:
+                            self._handle_update(update)
+                        except Exception:
+                            logger.exception(
+                                "Failed to handle Telegram update %s; halting batch for retry",
+                                update.get("update_id"),
+                            )
+                            break
                 except Exception as exc:
                     if isinstance(exc, httpx.HTTPError):
                         logger.error(
@@ -631,9 +638,11 @@ class TelegramPoller(TelegramCommandMixin, TelegramSenderMixin, TelegramStateMix
 
     def _handle_update(self, update: dict) -> None:
         update_id = update.get("update_id")
+        self._dispatch_update(update)
         if update_id is not None:
             self.offset = max(self.offset or 0, update_id + 1)
 
+    def _dispatch_update(self, update: dict) -> None:
         chat_input = self._parse_update(update)
         if chat_input is None:
             return

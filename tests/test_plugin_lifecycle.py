@@ -942,3 +942,51 @@ def test_json_state_plugin_safe_template_and_error_handling(tmp_path: Path) -> N
         prompt_template="Mood: {mood}",
     )
     assert JsonStatePlugin(cfg_simple, "chat-1", tmp_path).prompt_block() is None
+
+
+def test_hooks_event_catches_exception_and_records_incident(tmp_path: Path) -> None:
+    from diploid_agent.plugins.manager import PluginManager
+
+    incidents: list[dict[str, Any]] = []
+    events_emitted: list[str] = []
+
+    class _FakeIncidentStore:
+        def record(self, **kwargs: Any) -> None:
+            incidents.append(kwargs)
+
+    class _ExplodingPlugin(StatePlugin):
+        def event(
+            self,
+            event: str | None = None,
+            raw_args: str | None = None,
+            **params: Any,
+        ) -> str:
+            raise RuntimeError("kaboom")
+
+        def on_event(self, event: str, payload: dict[str, Any]) -> None:
+            events_emitted.append(event)
+
+    cfg = PluginConfig(name="boom", enabled=True)
+    pm = PluginManager(
+        plugins=[cfg],
+        sessions_root=tmp_path,
+        instance_id="i1",
+        instance_started_at=0.0,
+        incident_store=_FakeIncidentStore(),
+    )
+    pm._instances["chat-1"]["boom"] = _ExplodingPlugin(cfg, "chat-1", tmp_path)
+
+    out = pm.event("chat-1", "boom", event="trigger")
+    assert "boom" in out
+    assert "trigger" in out
+    assert "kaboom" in out
+    assert events_emitted == []
+    assert len(incidents) == 1
+    assert incidents[0]["plugin"] == "boom"
+    assert incidents[0]["phase"] == "event"
+    assert incidents[0]["action"] == "event_error"
+    assert incidents[0]["chat_id"] == "chat-1"
+    assert "kaboom" in incidents[0]["error"]
+
+    with pytest.raises(KeyError, match="Unknown plugin"):
+        pm.event("chat-1", "missing", event="trigger")

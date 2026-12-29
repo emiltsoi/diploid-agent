@@ -740,6 +740,17 @@ class EngineConfig(BaseModel):
     def expand_bin(cls, v: str) -> str:
         return os.path.expanduser(v)
 
+    @model_validator(mode="after")
+    def validate_timeout_ordering(self) -> EngineConfig:
+        if (
+            self.timeout is not None
+            and self.soft_timeout is not None
+            and self.soft_timeout >= self.timeout
+            and "soft_timeout" in self.model_fields_set
+        ):
+            raise ValueError("soft_timeout must be strictly less than timeout")
+        return self
+
 
 DiploidConfig = EngineConfig  # backward-compatible alias
 

@@ -153,3 +153,57 @@ def test_outbox_heartbeat_stop_prevents_enqueue_after_stop() -> None:
     hb.start()
     hb.stop()
     assert enqueued == []
+
+
+def test_notify_stream_finish_empty_reply_edits_when_delete_missing() -> None:
+    from types import SimpleNamespace
+
+    from diploid_agent.turn.notifier import _NotifyStream
+
+    edits: list[tuple[str, int, str]] = []
+
+    class _EditOnlyNotifier:
+        def edit_message(self, chat_id, msg_id, text):
+            edits.append((chat_id, msg_id, text))
+            return True
+
+        def send(self, chat_id, text):
+            return 99
+
+    ctrl = SimpleNamespace(runtime=SimpleNamespace(notifier=_EditOnlyNotifier()))
+    stream = _NotifyStream(ctrl, "chat-1", True, False, 0.0)
+    stream._reply_id = 42
+    result = stream.finish(ChatResult(reply=""))
+
+    assert result == []
+    assert edits == [("chat-1", 42, "_(no reply)_")]
+
+
+def test_notify_stream_finish_empty_reply_prefers_delete() -> None:
+    from types import SimpleNamespace
+
+    from diploid_agent.turn.notifier import _NotifyStream
+
+    deleted: list[tuple[str, int]] = []
+    edits: list[tuple[str, int, str]] = []
+
+    class _DeleteAndEditNotifier:
+        def delete_message(self, chat_id, msg_id):
+            deleted.append((chat_id, msg_id))
+            return True
+
+        def edit_message(self, chat_id, msg_id, text):
+            edits.append((chat_id, msg_id, text))
+            return True
+
+        def send(self, chat_id, text):
+            return 99
+
+    ctrl = SimpleNamespace(runtime=SimpleNamespace(notifier=_DeleteAndEditNotifier()))
+    stream = _NotifyStream(ctrl, "chat-1", True, False, 0.0)
+    stream._reply_id = 42
+    result = stream.finish(ChatResult(reply=""))
+
+    assert result == []
+    assert deleted == [("chat-1", 42)]
+    assert edits == []

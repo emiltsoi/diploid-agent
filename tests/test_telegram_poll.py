@@ -4797,3 +4797,172 @@ def test_synthesized_audio_defers_cleanup_on_timeout(monkeypatch: Any) -> None:
         time.sleep(0.02)
     assert existed_after_timeout == [True]
     assert not seen_dir[0].exists()
+
+
+def test_handle_update_advances_offset_only_after_success(tmp_path: Path) -> None:
+    poller = TelegramPoller(
+        token="dummy",
+        harness_url="http://localhost",
+        state_dir=tmp_path / ".poller-placeholders",
+        allowed_chats=[12345],
+    )
+    poller.offset = 5
+
+    # Ignored (bot message) update still advances offset.
+    poller._handle_update(
+        {
+            "update_id": 10,
+            "message": {
+                "message_id": 1,
+                "chat": {"id": 12345, "type": "private"},
+                "from": {"id": 0, "is_bot": True},
+                "text": "bot",
+            },
+        }
+    )
+    assert poller.offset == 11
+
+    # Non-allowed chat update still advances offset.
+    poller._handle_update(
+        {
+            "update_id": 11,
+            "message": {
+                "message_id": 2,
+                "chat": {"id": 99999, "type": "private"},
+                "from": {"id": 1, "is_bot": False},
+                "text": "stranger",
+            },
+        }
+    )
+    assert poller.offset == 12
+
+    # Handled command advances offset.
+    poller._send_text = lambda *a, **kw: []  # type: ignore[method-assign]
+    poller._harness_metrics = lambda chat_id: "ok"  # type: ignore[method-assign]
+    poller._handle_update(
+        {
+            "update_id": 12,
+            "message": {
+                "message_id": 3,
+                "chat": {"id": 12345, "type": "private"},
+                "from": {"id": 1, "is_bot": False},
+                "text": "/metrics",
+            },
+        }
+    )
+    assert poller.offset == 13
+
+    # Exception in _handle_command must NOT advance offset.
+    def boom_cmd(*a: Any, **kw: Any) -> bool:
+        raise RuntimeError("command boom")
+
+    poller._handle_command = boom_cmd  # type: ignore[method-assign]
+    try:
+        poller._handle_update(
+            {
+                "update_id": 13,
+                "message": {
+                    "message_id": 4,
+                    "chat": {"id": 12345, "type": "private"},
+                    "from": {"id": 1, "is_bot": False},
+                    "text": "/metrics",
+                },
+            }
+        )
+        raise AssertionError("expected RuntimeError")
+    except RuntimeError as exc:
+        assert "command boom" in str(exc)
+    assert poller.offset == 13
+
+    # Exception in _ensure_delivery_worker must NOT advance offset.
+    def boom_worker(chat_id: int) -> None:
+        raise RuntimeError("delivery boom")
+
+    poller._ensure_delivery_worker = boom_worker  # type: ignore[method-assign]
+    try:
+        poller._handle_update(
+            {
+                "update_id": 14,
+                "message": {
+                    "message_id": 5,
+                    "chat": {"id": 12345, "type": "private"},
+                    "from": {"id": 1, "is_bot": False},
+                    "text": "hello",
+                },
+            }
+        )
+        raise AssertionError("expected RuntimeError")
+    except RuntimeError as exc:
+        assert "delivery boom" in str(exc)
+    assert poller.offset == 13
+
+
+def test_run_halts_batch_and_preserves_offset_on_update_error(tmp_path: Path) -> None:
+    poller = TelegramPoller(
+        token="dummy",
+        harness_url="http://localhost",
+        poll_interval=0.0,
+        state_dir=tmp_path / ".poller-placeholders",
+    )
+    poller._cleanup_orphaned_placeholders = lambda: None  # type: ignore[method-assign]
+    poller._sync_bot_menu = lambda: None  # type: ignore[method-assign]
+    poller._ensure_delivery_worker = lambda chat_id: None  # type: ignore[method-assign]
+
+    processed: list[int] = []
+    batch = [
+        {
+            "update_id": 20,
+            "message": {
+                "message_id": 1,
+                "chat": {"id": 12345, "type": "private"},
+                "from": {"id": 0, "is_bot": True},
+                "text": "skip",
+            },
+        },
+        {
+            "update_id": 21,
+            "message": {
+                "message_id": 2,
+                "chat": {"id": 12345, "type": "private"},
+                "from": {"id": 1, "is_bot": False},
+                "text": "fail",
+            },
+        },
+        {
+            "update_id": 22,
+            "message": {
+                "message_id": 3,
+                "chat": {"id": 12345, "type": "private"},
+                "from": {"id": 0, "is_bot": True},
+                "text": "after",
+            },
+        },
+    ]
+
+    calls: list[dict[str, Any]] = []
+
+    def fake_api(method: str, **kw: Any) -> dict[str, Any]:
+        assert method == "getUpdates"
+        calls.append(dict(kw))
+        if len(calls) == 1:
+            return {"ok": True, "result": batch}
+        poller._stop.set()
+        return {"ok": True, "result": []}
+
+    def fake_dispatch(update: dict) -> None:
+        uid = update["update_id"]
+        processed.append(uid)
+        if uid == 21:
+            raise RuntimeError("transient failure")
+
+    # Skip the 10s startup loop by pre-marking a fake alive delivery worker.
+    poller._global_delivery_worker = SimpleNamespace(is_alive=lambda: True)  # type: ignore[assignment]
+    poller._api = fake_api  # type: ignore[method-assign]
+    poller._dispatch_update = fake_dispatch  # type: ignore[method-assign]
+
+    poller.run()
+
+    assert processed == [20, 21]
+    assert poller.offset == 21
+    assert len(calls) == 2
+    assert calls[1].get("offset") == 21

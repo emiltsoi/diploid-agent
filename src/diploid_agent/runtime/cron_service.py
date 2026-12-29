@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import operator
 import os
 import shlex
@@ -964,7 +965,17 @@ class CronService:
         state.fired_spec = spec.model_dump_json()
         state.fired_chat_id = resolved.chat_id
         if not manual and spec.schedule is not None:
-            state.next_due_at = self._next_due(spec, now)
+            if (
+                spec.schedule.every_seconds is not None
+                and state.next_due_at is not None
+                and state.next_due_at <= now
+            ):
+                every = spec.schedule.every_seconds
+                anchor = state.next_due_at
+                steps = math.floor((now - anchor) / every) + 1
+                state.next_due_at = anchor + steps * every
+            else:
+                state.next_due_at = self._next_due(spec, now)
         if not manual and spec.trigger is not None:
             # Cooldown anchors on the fire itself, so a queued re-fire that
             # lands after a run still gets a full cooldown before the next.

@@ -295,3 +295,91 @@ def test_subagent_rejects_invalid_cwd(client: TestClient) -> None:
             headers=headers,
         )
         assert resp.status_code == 422, f"expected 422 for cwd={bad_cwd!r}, got {resp.status_code}"
+
+
+def test_runtime_overrides_preserve_explicit_none_on_reload(tmp_path: Path) -> None:
+    import sys
+
+    import yaml
+
+    from diploid_agent.config import NotificationsConfig, TaskConfig
+    from diploid_agent.runtime import AgentRuntime
+
+    base = _test_config(tmp_path)
+    base.engine.bin = sys.executable
+    base.harness.task.acp_model = "base-model"
+    base.harness.task.acp_timeout = 120.0
+    base.harness.notifications.webhook_url = "https://example.com/base"
+    base.harness.telegram.token = "secret-token"
+
+    runtime = AgentRuntime(base)
+    runtime.update_task_config(TaskConfig(acp_model=None, acp_timeout=None))
+    runtime.update_notifications_config(NotificationsConfig(webhook_url=None))
+
+    overrides_path = tmp_path / "runtime-overrides.yaml"
+    data = yaml.safe_load(overrides_path.read_text(encoding="utf-8"))
+    assert "acp_model" in data["task"] and data["task"]["acp_model"] is None
+    assert "acp_timeout" in data["task"] and data["task"]["acp_timeout"] is None
+    assert "webhook_url" in data["notifications"] and data["notifications"]["webhook_url"] is None
+    assert "token" not in data["telegram"]
+
+    fresh_cfg = _test_config(tmp_path)
+    fresh_cfg.engine.bin = sys.executable
+    fresh_cfg.harness.task.acp_model = "base-model"
+    fresh_cfg.harness.task.acp_timeout = 120.0
+    fresh_cfg.harness.notifications.webhook_url = "https://example.com/base"
+    fresh = AgentRuntime(fresh_cfg)
+    assert fresh.get_task_config().acp_model is None
+    assert fresh.get_task_config().acp_timeout is None
+    assert fresh.get_notifications_config().webhook_url is None
+
+
+def test_update_config_section_rolls_back_on_persistence_failure(tmp_path: Path) -> None:
+    import sys
+
+    from diploid_agent.config import ConfigPersistenceError, TaskConfig
+    from diploid_agent.runtime import AgentRuntime
+
+    cfg = _test_config(tmp_path)
+    cfg.engine.bin = sys.executable
+    runtime = AgentRuntime(cfg)
+    cm = runtime._config_manager
+    original_workers = runtime.get_task_config().workers
+    seen_workers: list[int] = []
+
+    def _post() -> None:
+        seen_workers.append(runtime.get_task_config().workers)
+
+    cm._save_overrides_fn = lambda: False
+
+    with pytest.raises(ConfigPersistenceError, match="persistence failed"):
+        cm._update_config_section(
+            runtime.get_task_config(),
+            TaskConfig(workers=original_workers + 3),
+            success="ok",
+            post=_post,
+            error="Task config persistence failed",
+        )
+
+    assert runtime.get_task_config().workers == original_workers
+    assert seen_workers == [original_workers + 3, original_workers]
+
+    # Even if rollback post() raises, ConfigPersistenceError still propagates.
+    calls = 0
+
+    def _flaky_post() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("post rollback boom")
+
+    with pytest.raises(ConfigPersistenceError, match="persistence failed"):
+        cm._update_config_section(
+            runtime.get_task_config(),
+            TaskConfig(workers=original_workers + 5),
+            success="ok",
+            post=_flaky_post,
+            error="Task config persistence failed",
+        )
+
+    assert runtime.get_task_config().workers == original_workers

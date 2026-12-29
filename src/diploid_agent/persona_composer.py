@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from diploid_agent.config import PersonaConfig
+from diploid_agent.text import trim_to_section
 
 DEFAULT_IDENTITY_FILES = [
     "SOUL.md",
@@ -31,21 +32,7 @@ class PersonaPrompt:
     total: int = 0
 
 
-def _trim_to_section(text: str, limit: int) -> str:
-    """Return the first `limit` characters, rounded down to a section break."""
-    if limit <= 0:
-        return ""
-    if len(text) <= limit:
-        return text
-    candidate = text[:limit]
-    # Try to end on a blank line; otherwise end on the last newline.
-    last_blank = candidate.rfind("\n\n")
-    if last_blank > 0:
-        return text[:last_blank]
-    last_newline = candidate.rfind("\n")
-    if last_newline > 0:
-        return text[:last_newline]
-    return candidate
+_trim_to_section = trim_to_section
 
 
 def compose_persona(config: PersonaConfig) -> PersonaPrompt:
