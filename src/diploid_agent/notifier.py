@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -13,8 +14,17 @@ from typing import Any, Literal
 import httpx
 
 from diploid_agent._compat import atomic_replace
+from diploid_agent.transport.telegram_format import _prefix_within_utf16_limit
 
 logger = logging.getLogger(__name__)
+
+_TOKEN_RE = re.compile(r"bot\d{6,}:[A-Za-z0-9_-]{10,}")
+
+
+def _redact_token(text: str) -> str:
+    """Redact Telegram bot tokens from URLs or exception messages."""
+    return _TOKEN_RE.sub("bot<REDACTED>", text)
+
 
 # editMessageText descriptions that mean the board message is gone and a
 # fresh send should re-key the board (Telegram reports a deleted message as
@@ -65,6 +75,10 @@ class Notifier(ABC):
         """Stop the continuous typing indicator for this chat."""
         return
 
+    def close(self) -> None:
+        """Release any background threads or HTTP client resources."""
+        return
+
 
 class NoopNotifier(Notifier):
     def send(self, chat_id: str, text: str, *, reply_to_message_id: int | None = None) -> None:
@@ -98,12 +112,13 @@ class TelegramNotifier(Notifier):
 
     def _post(self, url: str, data: dict[str, Any] | None = None) -> httpx.Response:
         with self._lock:
-            return self.client.post(url, data=data)
+            client = self.client
+        return client.post(url, data=data)
 
     def send(
         self, chat_id: str, text: str, *, reply_to_message_id: int | None = None
     ) -> int | None:
-        text = text[:4096]
+        text = _prefix_within_utf16_limit(text, 4096)
         payload: dict[str, Any] = {"chat_id": chat_id, "text": text}
         if reply_to_message_id is not None:
             payload["reply_to_message_id"] = reply_to_message_id
@@ -156,9 +171,15 @@ class TelegramNotifier(Notifier):
                     continue
                 if self.metrics is not None:
                     self.metrics.inc("telegram_send_failures_total")
-                logger.exception("Failed to send Telegram notification to %s: %s", chat_id, body)
+                logger.error(
+                    "Failed to send Telegram notification to %s: %s - %s",
+                    chat_id,
+                    exc.response.status_code,
+                    body,
+                )
                 return None
             except httpx.RequestError as exc:
+                redacted = _redact_token(str(exc))
                 if attempt < max_retries:
                     delay = min(2 ** (attempt - 1), max_backoff)
                     logger.warning(
@@ -166,21 +187,30 @@ class TelegramNotifier(Notifier):
                         chat_id,
                         attempt,
                         max_retries,
-                        exc,
+                        redacted,
                         delay,
                     )
                     time.sleep(delay)
                     continue
                 if self.metrics is not None:
                     self.metrics.inc("telegram_send_failures_total")
-                logger.exception(
-                    "Failed to send Telegram notification to %s after %d attempts", chat_id, attempt
+                logger.error(
+                    "Failed to send Telegram notification to %s after %d attempts: %s: %s",
+                    chat_id,
+                    attempt,
+                    type(exc).__name__,
+                    redacted,
                 )
                 return None
-            except Exception:
+            except Exception as exc:  # noqa: BLE001
                 if self.metrics is not None:
                     self.metrics.inc("telegram_send_failures_total")
-                logger.exception("Failed to send Telegram notification to %s", chat_id)
+                logger.error(
+                    "Failed to send Telegram notification to %s: %s: %s",
+                    chat_id,
+                    type(exc).__name__,
+                    _redact_token(str(exc)),
+                )
                 return None
         if self.metrics is not None:
             self.metrics.inc("telegram_send_failures_total")
@@ -194,8 +224,13 @@ class TelegramNotifier(Notifier):
             data = resp.json()
             if not data.get("ok"):
                 raise RuntimeError(f"Telegram API error: {data}")
-        except Exception:
-            logger.exception("Failed to send Telegram typing to %s", chat_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "Failed to send Telegram typing to %s: %s: %s",
+                chat_id,
+                type(exc).__name__,
+                _redact_token(str(exc)),
+            )
 
     def send_placeholder(
         self, chat_id: str, text: str, *, reply_to_message_id: int | None = None
@@ -207,7 +242,7 @@ class TelegramNotifier(Notifier):
         """Edit an existing Telegram message in place."""
         if message_id is None:
             return False
-        text = text[:4096]
+        text = _prefix_within_utf16_limit(text, 4096)
         if not text:
             return False
         payload: dict[str, Any] = {
@@ -222,8 +257,14 @@ class TelegramNotifier(Notifier):
             if not data.get("ok"):
                 raise RuntimeError(f"Telegram API error: {data}")
             return True
-        except Exception:
-            logger.exception("Failed to edit Telegram message %s in chat %s", message_id, chat_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "Failed to edit Telegram message %s in chat %s: %s: %s",
+                message_id,
+                chat_id,
+                type(exc).__name__,
+                _redact_token(str(exc)),
+            )
             return False
 
     def delete_message(self, chat_id: str, message_id: Any) -> bool:
@@ -240,8 +281,14 @@ class TelegramNotifier(Notifier):
             if not data.get("ok"):
                 raise RuntimeError(f"Telegram API error: {data}")
             return True
-        except Exception:
-            logger.exception("Failed to delete Telegram message %s in chat %s", message_id, chat_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "Failed to delete Telegram message %s in chat %s: %s: %s",
+                message_id,
+                chat_id,
+                type(exc).__name__,
+                _redact_token(str(exc)),
+            )
             return False
 
     def update_task_board(self, chat_id: str, text: str) -> bool:
@@ -258,18 +305,29 @@ class TelegramNotifier(Notifier):
             int(chat_id)
         except (TypeError, ValueError):
             return False
-        text = text[:4096]
+        text = _prefix_within_utf16_limit(text, 4096)
         if not text:
             return False
         message_id = self._board_message_id(chat_id)
+        missing = False
         if message_id is not None:
             result = self._edit_board_message(chat_id, message_id, text)
             if result == "ok":
                 return True
             if result != "missing":
                 return False
+            missing = True
         new_id = self.send(chat_id, text)
         if new_id is None:
+            if missing:
+                path = self._board_state_path(chat_id)
+                if path is not None:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        logger.warning(
+                            "Could not remove stale task board state for chat %s", chat_id
+                        )
             return False
         self._board_ids[chat_id] = new_id
         self._save_board_id(chat_id, new_id)
@@ -333,8 +391,14 @@ class TelegramNotifier(Notifier):
                 description = str(exc.response.json().get("description", ""))
             except (ValueError, TypeError):
                 description = ""
-        except Exception:
-            logger.exception("Failed to edit task board message %s in chat %s", message_id, chat_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "Failed to edit task board message %s in chat %s: %s: %s",
+                message_id,
+                chat_id,
+                type(exc).__name__,
+                _redact_token(str(exc)),
+            )
             return "error"
         lowered = description.lower()
         if "not modified" in lowered:
@@ -389,6 +453,14 @@ class TelegramNotifier(Notifier):
                 break
             self.typing(chat_id)
 
+    def close(self) -> None:
+        """Stop all typing threads and close the underlying HTTP client."""
+        with self._typing_lock:
+            chat_ids = list(self._typing_threads)
+        for chat_id in chat_ids:
+            self.end_typing(chat_id)
+        self.client.close()
+
     def health(self) -> bool:
         try:
             resp = self._post(f"{self.base_url}/getMe")
@@ -413,10 +485,19 @@ class WebhookNotifier(Notifier):
         try:
             resp = self.client.post(self.url, json=payload)
             resp.raise_for_status()
-            return resp.json()
+            if resp.status_code == 204 or not resp.content:
+                return None
+            try:
+                return resp.json()
+            except (ValueError, TypeError):
+                return None
         except Exception:
             logger.exception("Webhook notification failed for %s", chat_id)
             return None
+
+    def close(self) -> None:
+        """Close the underlying HTTP client."""
+        self.client.close()
 
     def typing(self, chat_id: str) -> None:
         return None

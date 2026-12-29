@@ -204,6 +204,7 @@ class TurnWorker(threading.Thread):
             self.chat_id,
             text,
             reply_to_message_id=self.chat_input.message_id,
+            sweep_keyboard=False,
         )
 
     def _stream_turn(
@@ -263,7 +264,14 @@ class TurnWorker(threading.Thread):
         result: dict[str, Any] = {}
         pool = ThreadPoolExecutor(max_workers=1)
         try:
-            chat_future = pool.submit(self._harness_chat, chat_input)
+
+            def _run_chat_in_pool() -> dict[str, Any]:
+                try:
+                    return self._harness_chat(chat_input)
+                finally:
+                    self.poller._close_client()
+
+            chat_future = pool.submit(_run_chat_in_pool)
             try:
                 with self.poller._typing_context(self.chat_id):
                     result = self._stream_turn(chat_future, message_id, thought_id)
@@ -335,6 +343,12 @@ class WakeDisplayWorker(threading.Thread):
         self._turn_number = turn_number
         self._result: dict[str, Any] | None = None
         self._result_event = threading.Event()
+        self._stopped = threading.Event()
+
+    def stop(self) -> None:
+        """Ask the wake display worker to exit without finalizing."""
+        self._stopped.set()
+        self._result_event.set()
 
     def finish(self, result: dict[str, Any]) -> None:
         """Hand the turn's real result in for finalization."""
@@ -391,9 +405,11 @@ class WakeDisplayWorker(threading.Thread):
             # The real result usually lands within moments of the status
             # leaving "running"; wait briefly, then fall back to the text we
             # already streamed so the chat still gets the reply.
-            self._result_event.wait(self._RESULT_GRACE)
-            result = self._result or {"reply": last_display}
-            display.finalize(result)
+            if not self._stopped.is_set():
+                self._result_event.wait(self._RESULT_GRACE)
+            if not self._stopped.is_set():
+                result = self._result or {"reply": last_display}
+                display.finalize(result)
         except Exception:
             logger.exception("WakeDisplayWorker failed for chat %s", self.chat_id)
         finally:
@@ -436,7 +452,7 @@ class DeliveryWorker(threading.Thread):
     direct-sends after a placeholder flicker).
     """
 
-    _POLL_WAIT = 5.0
+    _POLL_WAIT = 25.0
     # Client-side floor between polls — only reached on empty results or
     # fast-fail error paths; the server-side wait paces the normal cycle.
     _EMPTY_BACKOFF = 1.0
@@ -485,14 +501,16 @@ class DeliveryWorker(threading.Thread):
                 return _coerce_outbox_result(raw)
 
             self._next_chat_id = None
-            raw = self.poller.command_handler.call(
-                method="outbox_pop",
-                http_path="/outbox",
-                http_method="GET",
-                wait=self._POLL_WAIT,
-                requires_chat_id=False,
-                return_chat_id=True,
-            )
+            call_kwargs: dict[str, Any] = {
+                "method": "outbox_pop",
+                "http_path": "/outbox",
+                "http_method": "GET",
+                "wait": self._POLL_WAIT,
+                "requires_chat_id": False,
+            }
+            if self.poller.runtime is not None:
+                call_kwargs["return_chat_id"] = True
+            raw = self.poller.command_handler.call(**call_kwargs)
             if raw is None:
                 return None
             if isinstance(raw, tuple):
@@ -550,7 +568,13 @@ class DeliveryWorker(threading.Thread):
             delta = incoming[len(tombstone.full_text) :]
             merged = tombstone.last_bubble_content + delta
             if tombstone.last_bubble_content and len(merged) <= 4096:
-                self.poller._edit_message_text(chat_id, tombstone.last_message_id, merged)
+                edited = self.poller._edit_message_text(chat_id, tombstone.last_message_id, merged)
+                if edited is False:
+                    self.poller._send_text(
+                        chat_id,
+                        delta,
+                        reply_to_message_id=chat_result.reply_to_message_id,
+                    )
             else:
                 self.poller._send_text(
                     chat_id,

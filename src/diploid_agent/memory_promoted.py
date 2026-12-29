@@ -14,6 +14,7 @@ from typing import Any
 
 from diploid_agent._compat import safe_dir_name
 from diploid_agent.memory_backends import MemoryBackend, _trim_to_section
+from diploid_agent.sanitize import sanitize_surrogates
 
 
 class PromotedMemory:
@@ -63,7 +64,7 @@ class PromotedMemory:
         truncated = False
 
         if path.exists():
-            raw = path.read_text(encoding="utf-8")
+            raw = path.read_text(encoding="utf-8", errors="replace")
             total = len(raw)
             if max_chars and total > max_chars:
                 text = _trim_to_section(raw, max_chars)
@@ -92,7 +93,7 @@ class PromotedMemory:
         truncated = False
 
         if path.exists():
-            raw = path.read_text(encoding="utf-8")
+            raw = path.read_text(encoding="utf-8", errors="replace")
             total = len(raw)
             if total > cap:
                 text = _trim_to_section(raw, cap)
@@ -118,7 +119,7 @@ class PromotedMemory:
         if not path.exists():
             return
 
-        raw = path.read_text(encoding="utf-8")
+        raw = path.read_text(encoding="utf-8", errors="replace")
         lines = [line for line in raw.splitlines() if line.strip()]
         seen: set[str] = set()
         deduped: list[str] = []
@@ -130,21 +131,23 @@ class PromotedMemory:
         if max_lines and len(deduped) > max_lines:
             deduped = deduped[-max_lines:]
         if deduped != lines:
-            path.write_text("\n".join(deduped) + "\n", encoding="utf-8")
+            path.write_text(sanitize_surrogates("\n".join(deduped) + "\n"), encoding="utf-8")
 
     def append(self, content: str) -> None:
         """Append a user-promoted fact to the curated pocket file."""
+        clean = sanitize_surrogates(content.strip())
         path = self.promoted_path
         path.parent.mkdir(parents=True, exist_ok=True)
-        key = self.normalize_line(content)
+        key = self.normalize_line(clean)
         if path.exists():
             existing = {
-                self.normalize_line(line) for line in path.read_text(encoding="utf-8").splitlines()
+                self.normalize_line(line)
+                for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
             }
             if key in existing:
                 return
         with path.open("a", encoding="utf-8") as f:
-            f.write(f"- {content.strip()}\n")
+            f.write(f"- {clean}\n")
         self.tidy()
 
     def should_auto_promote(self, content: str, tags: list[str]) -> bool:

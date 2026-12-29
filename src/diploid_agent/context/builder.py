@@ -120,6 +120,7 @@ class ContextBuilder:
         frozenset({"metrics"}),
         frozenset({"memory", "chat_memory", "persistent_memory"}),
         frozenset({"recall", "working_memory", "checkpoint"}),
+        frozenset({"skills", "cron"}),
     ]
 
     def __init__(
@@ -735,7 +736,8 @@ class ContextBuilder:
 
         if is_compact:
             system_parts.append(self._context_budget_line(record, soul_mode))
-        if system_parts:
+        base_notice_present = bool(system_parts)
+        if base_notice_present:
             slots["system_notice"].append(self._format_system_notice(system_parts, is_compact))
         if persona.memory_text:
             slots["memory"].append(
@@ -766,6 +768,11 @@ class ContextBuilder:
             last_prompt_time=last_prompt_time,
             force_slots=force_slots,
             compact=is_compact,
+        )
+        plugin_notices = (
+            list(slots["system_notice"][1:])
+            if base_notice_present
+            else list(slots["system_notice"])
         )
 
         metrics_context = self.metrics_context_for_prompt(chat_id, compact=metrics_compact)
@@ -798,9 +805,11 @@ class ContextBuilder:
                 record, soul_mode, estimated
             )
             if wake_budget_line:
-                # Add the wake budget/pressure line and re-render.
+                # Add the wake budget/pressure line and re-render while keeping
+                # any plugin-contributed system_notice entries intact.
                 system_parts.append(wake_budget_line)
-                slots["system_notice"] = [self._format_system_notice(system_parts, is_compact)]
+                base_notice = self._format_system_notice(system_parts, is_compact)
+                slots["system_notice"] = ([base_notice] if base_notice else []) + plugin_notices
                 prompt = self._render_slots(slots)
 
             # If the prompt still exceeds the wake budget, drop lower-tier slots.
@@ -815,7 +824,8 @@ class ContextBuilder:
                         system_parts[-1] = wake_budget_line
                     else:
                         system_parts.append(wake_budget_line)
-                    slots["system_notice"] = [self._format_system_notice(system_parts, is_compact)]
+                    base_notice = self._format_system_notice(system_parts, is_compact)
+                    slots["system_notice"] = ([base_notice] if base_notice else []) + plugin_notices
                     prompt = self._render_slots(slots)
 
         flags = {
@@ -1032,10 +1042,22 @@ class ContextBuilder:
             and self.config.harness.pressure_handoff_enabled
             and not record.pressure_handoff_done
         ):
-            record.pressure_handoff_done = True
-            force_new_session = False
-            soul_mode = "small"
-            handoff_turn = True
+            pressure = self._context_pressure(record)
+            context_window = pressure.get("context_window") or 0
+            occupancy_ratio = pressure.get("occupancy_ratio", pressure.get("input_ratio", 0.0))
+            estimated_ratio = 0.0
+            if context_window:
+                estimate = self._estimate_next_prompt_tokens(chat_id, record, formatted)
+                estimated_ratio = estimate["total"] / context_window
+            if estimated_ratio < 0.95 and occupancy_ratio < 0.95:
+                record.pressure_handoff_done = True
+                force_new_session = False
+                soul_mode = "small"
+                handoff_turn = True
+        if force_new_session and soul_mode == "fresh":
+            # Reset follow-up change-detection cache so persona MEMORY.md and
+            # plugin blocks are freshly loaded into the new session prompt.
+            self._reset_cache(chat_id)
         # Handoff floor: the handoff turn only *asks* the outgoing self to
         # write `## next-self`, and some folds never grant one at all. Write
         # the harness stub now — before the fold — so a turn that dies
@@ -1085,15 +1107,18 @@ class ContextBuilder:
 
         anchor = identity_anchor(self.config.persona)
         mgr = self.memory_factory(chat_id)
-        # A successfully resumed ACP session kept its transcript, so the
-        # short-term tail would be a duplicate — ask recall for long-term only.
+        # Normal live follow-ups and resumed ACP sessions already hold the
+        # transcript, so skip the short-term tail to avoid duplicating context
+        # and re-triggering summarize_and_retain on every turn.
         recall, short_term = self._load_recall_and_short_term(
             mgr,
             formatted,
             effective_model,
             is_compact,
             soul_mode,
-            include_short_term=(resolved_reason != RehydrationReason.RESUMED),
+            include_short_term=(
+                resolved_reason not in (RehydrationReason.NONE, RehydrationReason.RESUMED)
+            ),
         )
         chat_status = mgr.chat_memory_status()
 
@@ -1153,7 +1178,11 @@ class ContextBuilder:
         else:
             chat_mem = None
 
-        rehydration_notice = self._anchors._rehydration_notice(build_ctx.rehydration_reason)
+        rehydration_notice = (
+            ""
+            if (force_new_session and soul_mode == "fresh")
+            else self._anchors._rehydration_notice(build_ctx.rehydration_reason)
+        )
 
         soul_notice = ""
         if handoff_turn:
@@ -1196,6 +1225,7 @@ class ContextBuilder:
 
         system_parts = [p for p in [rehydration_notice, soul_notice, notice] if p]
         force_slots = self.SOUL_SLOTS if soul_mode in ("small", "full", "fresh") else None
+        tiered_compact = is_compact and self.config.harness.wake_context_token_budget > 0
 
         pctx = self._assemble_prompt(
             chat_id=chat_id,
@@ -1222,6 +1252,7 @@ class ContextBuilder:
             force_new_session=force_new_session,
             notice=notice,
             metrics_compact=True,
+            wake_budget=(self.config.harness.wake_context_token_budget if tiered_compact else None),
         )
         if soul_mode == "full" and record is not None:
             self._last_full_soul_turn[chat_id] = record.turn_number

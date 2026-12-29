@@ -33,6 +33,8 @@ class PersonaPrompt:
 
 def _trim_to_section(text: str, limit: int) -> str:
     """Return the first `limit` characters, rounded down to a section break."""
+    if limit <= 0:
+        return ""
     if len(text) <= limit:
         return text
     candidate = text[:limit]

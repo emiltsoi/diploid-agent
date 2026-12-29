@@ -41,7 +41,11 @@ def utf16_len(s: str) -> int:
 
 
 def _prefix_within_utf16_limit(s: str, limit: int) -> str:
-    """Return the longest prefix of *s* whose UTF-16 length is <= *limit*."""
+    """Return the longest prefix of *s* whose UTF-16 length is <= *limit*.
+
+    When truncation occurs, drop a trailing dangling backslash if the prefix
+    ends on an odd run of backslashes so MarkdownV2 suffixes remain valid.
+    """
     if utf16_len(s) <= limit:
         return s
     lo, hi = 0, len(s)
@@ -51,7 +55,11 @@ def _prefix_within_utf16_limit(s: str, limit: int) -> str:
             lo = mid
         else:
             hi = mid - 1
-    return s[:lo]
+    prefix = s[:lo]
+    trailing_bs = len(prefix) - len(prefix.rstrip("\\"))
+    if trailing_bs % 2 == 1:
+        prefix = prefix[:-1]
+    return prefix
 
 
 def _safe_slice_budget(s: str, budget: int, len_fn: Callable[[str], int]) -> int:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from diploid_agent.transport.telegram_format import (
+    _prefix_within_utf16_limit,
     _strip_mdv2,
     format_markdown_v2,
     separate_chunk_indicator_from_fence,
@@ -112,3 +113,15 @@ def test_format_inline_code_boxed() -> None:
     assert "```" in out
     assert "print(x)" in out
     assert out == "Use \n```\nprint(x)\n```\n"
+
+
+def test_prefix_within_utf16_limit_avoids_odd_trailing_backslash() -> None:
+    # Truncation lands right on a single trailing backslash -> dropped.
+    assert _prefix_within_utf16_limit("abc\\def", 4) == "abc"
+    # Even trailing backslash pair is preserved.
+    assert _prefix_within_utf16_limit("abc\\\\def", 5) == "abc\\\\"
+    # Untruncated strings are returned untouched even with an odd trailing backslash.
+    assert _prefix_within_utf16_limit("abc\\", 10) == "abc\\"
+    # Surrogate pairs stay intact.
+    assert _prefix_within_utf16_limit("a\U0001f600b", 2) == "a"
+    assert _prefix_within_utf16_limit("a\U0001f600b", 3) == "a\U0001f600"

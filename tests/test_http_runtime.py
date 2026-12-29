@@ -942,3 +942,79 @@ def test_recall_unknown_kind_is_rejected_loudly(client: TestClient) -> None:
     reply = resp.json()["reply"]
     assert "Unknown memory kind 'decison'" in reply
     assert "decision" in reply
+
+
+def test_access_log_noise_filter() -> None:
+    import logging
+
+    from diploid_agent.transport.http.app import _AccessLogNoiseFilter
+
+    flt = _AccessLogNoiseFilter()
+
+    def make_record(method: str, path: str, status_code: int) -> logging.LogRecord:
+        return logging.LogRecord(
+            name="uvicorn.access",
+            level=logging.INFO,
+            pathname="",
+            lineno=0,
+            msg='%s - "%s %s HTTP/%s" %d',
+            args=("127.0.0.1:1234", method, path, "1.1", status_code),
+            exc_info=None,
+        )
+
+    assert flt.filter(make_record("GET", "/outbox?wait=25", 200)) is False
+    assert flt.filter(make_record("GET", "/outbox/chat-1?wait=25", 200)) is False
+    assert flt.filter(make_record("GET", "/turn/chat-1?wait=25", 200)) is False
+    assert flt.filter(make_record("GET", "/events/chat-1?since=0", 200)) is False
+    assert flt.filter(make_record("GET", "/health", 200)) is False
+
+    # Errors and mutations remain visible.
+    assert flt.filter(make_record("GET", "/health", 500)) is True
+    assert flt.filter(make_record("GET", "/turn/chat-1", 403)) is True
+    assert flt.filter(make_record("POST", "/chat", 200)) is True
+
+
+class _StubAppRuntime:
+    def start(self) -> None:
+        pass
+
+    def shutdown(self) -> None:
+        pass
+
+    def list_models(self) -> list[str]:
+        return ["m1"]
+
+
+def test_openapi_docs_disabled_by_default(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    with TestClient(create_app(config, _StubAppRuntime())) as test_client:  # type: ignore[arg-type]
+        assert test_client.get("/docs").status_code == 404
+        assert test_client.get("/redoc").status_code == 404
+        assert test_client.get("/openapi.json").status_code == 404
+
+
+def test_ui_security_headers(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    with TestClient(create_app(config, _StubAppRuntime())) as test_client:  # type: ignore[arg-type]
+        resp = test_client.get("/ui")
+        assert resp.status_code == 200
+        assert resp.headers.get("X-Content-Type-Options") == "nosniff"
+        assert resp.headers.get("X-Frame-Options") == "DENY"
+
+
+def test_empty_api_key_treated_as_unset(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    config.secrets = Secrets(WINDSURF_API_KEY="test-key", HARNESS_API_KEY="")
+    with TestClient(create_app(config, _StubAppRuntime())) as test_client:  # type: ignore[arg-type]
+        assert test_client.get("/models").status_code == 200
+        assert test_client.get("/models", headers={"X-API-Key": ""}).status_code == 200
+
+
+def test_non_loopback_without_api_key_warns(tmp_path: Path, caplog) -> None:
+    config = _make_config(tmp_path)
+    config.harness.listen_host = "0.0.0.0"
+    config.secrets = Secrets(WINDSURF_API_KEY="test-key", HARNESS_API_KEY=None)
+    with caplog.at_level("WARNING"):
+        create_app(config, _StubAppRuntime())  # type: ignore[arg-type]
+    assert "non-loopback" in caplog.text
+    assert "HARNESS_API_KEY" in caplog.text

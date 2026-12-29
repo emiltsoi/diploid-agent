@@ -233,7 +233,7 @@ def test_hindsight_recall_kind_falls_back_with_kind(tmp_path: Path) -> None:
     assert "tea" not in result
 
 
-def test_hindsight_spool_flush_checks_success_and_keeps_invalid_lines(
+def test_hindsight_spool_flush_checks_success_and_quarantines_invalid_lines(
     tmp_path: Path, monkeypatch
 ) -> None:
     spool_path = tmp_path / "spool.jsonl"
@@ -268,8 +268,12 @@ def test_hindsight_spool_flush_checks_success_and_keeps_invalid_lines(
     backend._flush_spool()
 
     remaining = spool_path.read_text().splitlines()
-    assert len(remaining) == 1
-    assert "not-json" in remaining[0]
+    assert remaining == []
+    dead_letter_path = spool_path.with_name("hindsight-dead-letter.jsonl")
+    dead_entries = [json.loads(line) for line in dead_letter_path.read_text().splitlines()]
+    assert len(dead_entries) == 1
+    assert dead_entries[0]["reason"] == "malformed_json"
+    assert dead_entries[0]["item"]["raw"] == "not-json"
     assert len(posted) == 1
     assert len(posted[0]) == 2
 
@@ -1419,3 +1423,317 @@ def test_hindsight_flush_skips_when_flush_in_progress(tmp_path: Path, monkeypatc
 
     assert posted == []
     assert len(spool_path.read_text().splitlines()) == 1
+
+
+def test_short_term_no_retain_on_cache_hit_and_no_promote_tag(tmp_path: Path) -> None:
+    from diploid_agent.config import MemoryConfig
+    from diploid_agent.memory_short_term import ShortTermMemory
+
+    prompt_calls = 0
+    retained: list[tuple[str, list[str]]] = []
+
+    class FakeClient:
+        def prompt(self, request):
+            nonlocal prompt_calls
+            prompt_calls += 1
+
+            class _Res:
+                reply = "We decided on Postgres."
+
+            return _Res()
+
+    transcript = [
+        {"role": "user", "content": f"user turn {i} " + "x" * 120}
+        if j == 0
+        else {"role": "assistant", "content": f"assistant turn {i} " + "y" * 120}
+        for i in range(6)
+        for j in range(2)
+    ]
+    cfg = MemoryConfig(
+        backend="file",
+        short_term_strategy="smart",
+        short_term_turns=6,
+        min_short_term_turns=2,
+        max_short_term_chars=800,
+    )
+    stm = ShortTermMemory(
+        cfg,
+        "chat-1",
+        tmp_path,
+        load_transcript=lambda: transcript,
+        devin_client=FakeClient(),
+        retain=lambda content, tags=None: retained.append((content, list(tags or []))),
+    )
+    first = stm.summarize_and_retain()
+    assert first == "We decided on Postgres."
+    assert prompt_calls == 1
+    assert len(retained) == 1
+    assert "no-promote" in retained[0][1]
+    assert "compaction" in retained[0][1]
+    assert "chat:chat-1" in retained[0][1]
+
+    # Second call hits .cache/ — must NOT call LLM or retain() again.
+    second = stm.summarize_and_retain()
+    assert second == "We decided on Postgres."
+    assert prompt_calls == 1
+    assert len(retained) == 1
+
+
+def test_short_term_does_not_cache_failed_summary(tmp_path: Path) -> None:
+    from diploid_agent.config import MemoryConfig
+    from diploid_agent.memory_short_term import ShortTermMemory
+
+    retained: list[str] = []
+
+    class BoomClient:
+        def prompt(self, request):
+            raise RuntimeError("summary timeout")
+
+    transcript = [
+        {"role": "user", "content": f"u{i} " + "x" * 150}
+        if j == 0
+        else {"role": "assistant", "content": f"a{i} " + "y" * 150}
+        for i in range(6)
+        for j in range(2)
+    ]
+    cfg = MemoryConfig(
+        backend="file",
+        short_term_strategy="smart",
+        short_term_turns=6,
+        min_short_term_turns=2,
+        max_short_term_chars=800,
+    )
+    stm = ShortTermMemory(
+        cfg,
+        "chat-1",
+        tmp_path,
+        load_transcript=lambda: transcript,
+        devin_client=BoomClient(),
+        retain=lambda content, tags=None: retained.append(content),
+    )
+    fallback = stm.summarize_and_retain()
+    assert fallback  # returns truncated fallback text
+    assert retained == []  # failed fallback must not be retained
+    cache_dir = tmp_path / "chat-1" / ".cache"
+    assert not cache_dir.exists() or list(cache_dir.glob("*.md")) == []
+
+
+def test_short_term_should_precompute_uses_stride(tmp_path: Path) -> None:
+    from diploid_agent.config import MemoryConfig
+    from diploid_agent.memory_short_term import ShortTermMemory
+
+    transcript = [
+        {"role": "user", "content": f"u{i} " + "x" * 200}
+        if j == 0
+        else {"role": "assistant", "content": f"a{i} " + "y" * 200}
+        for i in range(10)
+        for j in range(2)
+    ]
+    cfg = MemoryConfig(
+        backend="file",
+        short_term_strategy="smart",
+        short_term_turns=10,
+        min_short_term_turns=2,
+        max_short_term_chars=400,
+        precompute_short_term_summary=True,
+        precompute_short_term_summary_min_turns=5,
+    )
+    stm = ShortTermMemory(
+        cfg,
+        "chat-1",
+        tmp_path,
+        load_transcript=lambda: transcript,
+        devin_client=object(),
+        retain=lambda *a, **k: None,
+    )
+    assert stm.should_precompute(4, "m") is False
+    assert stm.should_precompute(5, "m") is True
+    # Stride is 10 - 2 = 8, so turns 6..12 must NOT trigger every-turn precompute.
+    for turn in range(6, 13):
+        assert stm.should_precompute(turn, "m") is False
+    assert stm.should_precompute(13, "m") is True
+
+
+def test_short_term_prunes_stale_cache_on_write(tmp_path: Path) -> None:
+    import os
+    import time
+
+    from diploid_agent.config import MemoryConfig
+    from diploid_agent.memory_short_term import ShortTermMemory
+
+    cache_dir = tmp_path / "chat-1" / ".cache"
+    cache_dir.mkdir(parents=True)
+    stale = cache_dir / "short-term-summary-old.md"
+    stale.write_text("stale", encoding="utf-8")
+    old_ts = time.time() - 10 * 86400
+    os.utime(stale, (old_ts, old_ts))
+
+    class FakeClient:
+        def prompt(self, request):
+            class _Res:
+                reply = "Fresh summary."
+
+            return _Res()
+
+    transcript = [
+        {"role": "user", "content": f"u{i} " + "x" * 150}
+        if j == 0
+        else {"role": "assistant", "content": f"a{i} " + "y" * 150}
+        for i in range(6)
+        for j in range(2)
+    ]
+    cfg = MemoryConfig(
+        backend="file",
+        short_term_strategy="smart",
+        short_term_turns=6,
+        min_short_term_turns=2,
+        max_short_term_chars=800,
+        short_term_summary_cache_days=7,
+    )
+    stm = ShortTermMemory(
+        cfg,
+        "chat-1",
+        tmp_path,
+        load_transcript=lambda: transcript,
+        devin_client=FakeClient(),
+        retain=lambda *a, **k: None,
+    )
+    stm.summarize_and_retain()
+    assert not stale.exists()
+    assert len(list(cache_dir.glob("short-term-summary-*.md"))) == 1
+
+
+def test_read_transcript_tail_across_chunks_and_bad_lines(tmp_path: Path) -> None:
+    from diploid_agent.memory import _read_transcript_tail
+
+    path = tmp_path / "chat_transcript.jsonl"
+    lines = [json.dumps({"role": "user", "content": f"msg-{i}-" + "z" * 40}) for i in range(30)]
+    lines.insert(27, "not-valid-json")
+    path.write_text("\n".join(lines), encoding="utf-8")  # no trailing newline
+
+    tail = _read_transcript_tail(path, max_entries=5, chunk_size=128)
+    assert [e["content"].split("-")[1] for e in tail] == ["25", "26", "27", "28", "29"]
+
+
+def test_file_backend_partial_trailing_line_not_skipped(tmp_path: Path) -> None:
+    backend = FileMemoryBackend(tmp_path, "chat-1")
+    backend.append_transcript("u1", "a1")
+    assert len(backend.load_transcript()) == 2
+
+    # Write a partial line without trailing newline.
+    with open(backend._transcript_path, "ab") as f:
+        f.write(b'{"role": "user", "content": "u2')
+    assert len(backend.load_transcript()) == 2
+
+    # Finish the line with newline; it must NOT have been skipped by cached offset.
+    with open(backend._transcript_path, "ab") as f:
+        f.write(b'"}\n')
+    entries = backend.load_transcript()
+    assert len(entries) == 3
+    assert entries[-1] == {"role": "user", "content": "u2"}
+
+
+def test_turn_retain_buffer_char_cap_and_surrogates(tmp_path: Path) -> None:
+    from diploid_agent.memory_retention import TurnRetainBuffer
+
+    retained: list[MemoryItem] = []
+    buf_path = tmp_path / "turn-retain-buffer.jsonl"
+    buf = TurnRetainBuffer(
+        buf_path,
+        retained.extend,
+        bundle_turns=4,
+        chat_id="chat-1",
+        persona_name="test",
+        max_bundle_chars=100,
+    )
+    buf.append("a" * 60 + "\udc94", turn_number=1, session_number=1, model="m")
+    assert retained == []
+    # Persisted buffer must be valid UTF-8 with surrogate replaced.
+    assert "\\ufffd" in buf_path.read_text(encoding="utf-8")
+
+    # Second turn pushes bundle over 100 chars -> flushes turn 1 early.
+    buf.append("b" * 60, turn_number=2, session_number=1, model="m")
+    assert len(retained) == 1
+    assert retained[0].metadata["turns"] == [1]
+    assert len(buf.entries) == 1
+
+
+def test_hindsight_marks_unhealthy_on_network_error(tmp_path: Path, monkeypatch) -> None:
+    import httpx
+
+    backend = HindsightMemoryBackend(
+        base_url="http://127.0.0.1:1",
+        bank="test",
+        chat_id="chat-1",
+        sessions_root=tmp_path,
+        spool_path=tmp_path / "spool.jsonl",
+    )
+    backend._health_ok = True
+    backend._health_checked_at = 10**9
+
+    def boom(*a, **k):
+        raise httpx.ConnectError("refused")
+
+    monkeypatch.setattr(backend._client, "post", boom)
+    assert backend.recall("hello") == ""
+    assert backend._health_ok is False
+
+    # Same for _post_payloads.
+    backend._health_ok = True
+    backend._health_checked_at = 10**9
+    try:
+        backend._post_payloads([{"content": "x", "document_id": "d1"}])
+    except httpx.ConnectError:
+        pass
+    assert backend._health_ok is False
+
+
+def test_hindsight_append_system_note_without_fallback_and_tags_chat(tmp_path: Path) -> None:
+    backend = HindsightMemoryBackend(
+        base_url="http://127.0.0.1:65535",
+        bank="test",
+        chat_id="chat-1",
+        sessions_root=tmp_path,
+        spool_path=tmp_path / "spool.jsonl",
+        fallback_to_file=False,
+    )
+    backend.append_system_note("durable note")
+    assert backend.load_transcript() == [{"role": "system", "content": "durable note"}]
+    spooled = [json.loads(line) for line in (tmp_path / "spool.jsonl").read_text().splitlines()]
+    assert "chat:chat-1" in spooled[0]["tags"]
+    assert "system_note" in spooled[0]["tags"]
+
+
+def test_file_backend_and_promoted_sanitize_surrogates(tmp_path: Path) -> None:
+    from diploid_agent.config import MemoryConfig, PersonaConfig
+
+    backend = FileMemoryBackend(tmp_path, "chat-1")
+    backend.append_transcript("hi\udc94", "ok\udc80")
+    backend.append_system_note("note\udc81")
+    backend.retain([MemoryItem(content="fact\udc82", tags=["memory"])])
+    assert "\ufffd" in backend.load_memory_text()
+    entries = backend.load_transcript()
+    assert "\ufffd" in entries[0]["content"]
+    assert "\ufffd" in entries[1]["content"]
+    assert "\ufffd" in entries[2]["content"]
+
+    persona = PersonaConfig(name="test", profile_root=tmp_path / "persona")
+    persona.profile_root.mkdir(parents=True, exist_ok=True)
+    mgr = MemoryManager(
+        config=MemoryConfig(backend="file"),
+        persona=persona,
+        sessions_root=tmp_path,
+        chat_id="chat-2",
+        devin_client=object(),
+    )
+    mgr.promote("keep\udc94this")
+    assert "keep\ufffdthis" in mgr.promoted_memory_path.read_text(encoding="utf-8")
+
+
+def test_memory_backends_trim_helpers_non_positive_limit() -> None:
+    from diploid_agent.memory_backends import _trim_to_last_section, _trim_to_section
+
+    assert _trim_to_section("hello\n\nworld", 0) == ""
+    assert _trim_to_section("hello\n\nworld", -3) == ""
+    assert _trim_to_last_section("## A\nhello\n## B\nworld", 0) == ""
+    assert _trim_to_last_section("## A\nhello\n## B\nworld", -3) == ""

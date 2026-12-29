@@ -345,3 +345,85 @@ def test_scoped_mcp_invalid_json_and_batch_behavior(tmp_path: Path, monkeypatch)
 def test_scoped_mcp_server_fails_closed_for_missing_root(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="existing directory"):
         ScopedMemoryMcpServer(tmp_path / "missing")
+
+
+def test_scoped_backend_rejects_symlinks(tmp_path: Path) -> None:
+    outside = tmp_path / "outside.txt"
+    outside.write_text("top-secret", encoding="utf-8")
+    for name in ("chat_transcript.jsonl", "chat_MEMORY.md", "chat_MEMORY_archive.md"):
+        root = tmp_path / f"root-{name}"
+        root.mkdir()
+        link = root / name
+        try:
+            link.symlink_to(outside)
+        except OSError:
+            pytest.skip("symlinks not permitted in this environment")
+        with pytest.raises(ValueError, match="symlink"):
+            ScopedFileMemoryBackend(root)
+
+
+def test_scoped_mcp_validates_max_chars_bool_extra_args_and_notifications(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root = tmp_path / "seat"
+    _seed_memory_root(root)
+    with pytest.raises(ValueError, match="positive integer"):
+        ScopedMemoryMcpServer(root, max_chars=0)
+    with pytest.raises(ValueError, match="positive integer"):
+        ScopedMemoryMcpServer(root, max_chars=-10)
+    with pytest.raises(ValueError, match="positive integer"):
+        ScopedMemoryMcpServer(root, max_chars=True)
+
+    responses = _exchange(
+        monkeypatch,
+        [
+            "bad-request",
+            {"jsonrpc": "2.0", "id": 1, "method": "ping", "params": ["nope"]},
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "scoped_memory_recall", "arguments": ["nope"]},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "scoped_memory_recall",
+                    "arguments": {"query": "x", "max_tokens": True},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "scoped_memory_recall",
+                    "arguments": {"query": "x", "unexpected": 1},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "scoped_memory_status",
+                    "arguments": {"extra": True},
+                },
+            },
+            {"jsonrpc": "2.0", "method": "notifications/unknown", "params": {}},
+            {"jsonrpc": "2.0", "method": "no_id_notification"},
+        ],
+        root,
+    )
+    assert len(responses) == 6
+    assert "Invalid request" in responses[0]["error"]["message"]
+    assert "Invalid params" in responses[1]["error"]["message"]
+    assert "Invalid arguments" in responses[2]["error"]["message"]
+    assert responses[3]["result"]["isError"] is True
+    assert "max_tokens" in responses[3]["result"]["content"][0]["text"]
+    assert responses[4]["result"]["isError"] is True
+    assert "Unexpected arguments" in responses[4]["result"]["content"][0]["text"]
+    assert responses[5]["result"]["isError"] is True
+    assert "Unexpected arguments" in responses[5]["result"]["content"][0]["text"]

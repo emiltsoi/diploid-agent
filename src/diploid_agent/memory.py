@@ -43,6 +43,68 @@ __all__ = [
 ]
 
 
+def _read_transcript_tail(
+    path: Path,
+    max_entries: int,
+    chunk_size: int = 65536,
+) -> list[dict[str, Any]]:
+    """Read and parse up to the last ``max_entries`` JSONL records from EOF."""
+    if max_entries <= 0:
+        return []
+    try:
+        file_size = path.stat().st_size
+    except OSError:
+        return []
+    if file_size == 0:
+        return []
+
+    with open(path, "rb") as f:
+        pos = file_size
+        buf = b""
+        lines: list[bytes] = []
+        while pos > 0:
+            read_size = min(chunk_size, pos)
+            pos -= read_size
+            f.seek(pos)
+            buf = f.read(read_size) + buf
+            split_lines = buf.split(b"\n")
+            if pos > 0:
+                buf = split_lines[0]
+                complete = split_lines[1:]
+            else:
+                buf = b""
+                complete = split_lines
+            lines = complete + lines
+            non_empty = sum(1 for ln in lines if ln.strip())
+            if non_empty >= max_entries:
+                entries: list[dict[str, Any]] = []
+                for ln in reversed(lines):
+                    if not ln.strip():
+                        continue
+                    try:
+                        entries.append(json.loads(ln.decode("utf-8", errors="replace")))
+                    except json.JSONDecodeError:
+                        continue
+                    if len(entries) >= max_entries:
+                        break
+                if len(entries) >= max_entries or pos == 0:
+                    entries.reverse()
+                    return entries
+
+    entries = []
+    for ln in reversed(lines):
+        if not ln.strip():
+            continue
+        try:
+            entries.append(json.loads(ln.decode("utf-8", errors="replace")))
+        except json.JSONDecodeError:
+            continue
+        if len(entries) >= max_entries:
+            break
+    entries.reverse()
+    return entries
+
+
 class MemoryManager:
     """Coordinates transcript, retention, summarization, and recall."""
 
@@ -108,6 +170,7 @@ class MemoryManager:
             chat_id,
             self.sessions_root,
             load_transcript=self._load_transcript,
+            load_transcript_tail=lambda n: self._load_transcript(tail=n),
             devin_client=devin_client,
             retain=self.retain,
         )
@@ -215,12 +278,14 @@ class MemoryManager:
         """Load the promoted memory pocket, always capped tightly."""
         return self._promoted.promoted_memory(max_chars)
 
-    def _load_transcript(self) -> list[dict[str, Any]]:
+    def _load_transcript(self, tail: int | None = None) -> list[dict[str, Any]]:
         path = self._transcript_path
         if not path.exists():
             return []
+        if tail is not None:
+            return _read_transcript_tail(path, tail)
         entries: list[dict[str, Any]] = []
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
             if line.strip():
                 try:
                     entries.append(json.loads(line))
@@ -445,9 +510,11 @@ class MemoryManager:
     ) -> None:
         """Summarize the last N turns and retain to the active backend and the file mirror."""
 
-        transcript = self._load_transcript()
-        n = self.memory_config.n_turns_summarization
-        n = min(n * 2, len(transcript)) if n else 0
+        n_turns = self.memory_config.n_turns_summarization
+        if not n_turns:
+            return
+        transcript = self._load_transcript(tail=n_turns * 2)
+        n = min(n_turns * 2, len(transcript))
         if n <= 0:
             return
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from concurrent.futures import TimeoutError
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from diploid_agent.transport.interactive import (
     extract_ask_block,
@@ -18,6 +18,7 @@ from diploid_agent.transport.telegram.formatting import (
     _error_reply,
     _format_thought,
 )
+from diploid_agent.transport.telegram_format import _prefix_within_utf16_limit, utf16_len
 
 if TYPE_CHECKING:
     from diploid_agent.transport.telegram.poller import TelegramPoller
@@ -75,13 +76,36 @@ class StreamDisplay:
         self.last_side_effect_seen = ""
         self.last_growth_at = self.turn_start_at = time.monotonic()
         self.last_edit_at = self.turn_start_at
+        self._uneditable_resends = 0
 
     def _send_placeholder(self, text: str) -> int | None:
         return self.poller._send_message(
             self.chat_id,
             text,
             reply_to_message_id=self.reply_to_message_id,
+            sweep_keyboard=False,
         )
+
+    def _edit_message(self, message_id: int, text: str) -> Literal["ok", "uneditable", "error"]:
+        """Edit a live placeholder, distinguishing permanent 400 uneditable errors."""
+        ok = self.poller._edit_message_text(self.chat_id, message_id, text)
+        if ok is False:
+            uneditable = getattr(self.poller, "_uneditable_messages", ())
+            if (self.chat_id, message_id) in uneditable:
+                return "uneditable"
+            return "error"
+        return "ok"
+
+    def _handle_uneditable_main(self) -> None:
+        """Stop retrying an uneditable main placeholder; allow at most 1 resend per turn."""
+        self.message_id = None
+        if self._uneditable_resends < 1:
+            self._uneditable_resends += 1
+            fresh_id = self._send_placeholder(_REPLY_PLACEHOLDER)
+            if fresh_id is not None:
+                self.message_id = fresh_id
+                self.last_text_sent = _REPLY_PLACEHOLDER
+                self.poller._save_placeholder_state(self.chat_id, self.message_id, self.thought_id)
 
     def _idle_placeholder(self) -> str:
         """Placeholder body while no reply text is streaming.
@@ -155,7 +179,7 @@ class StreamDisplay:
             self.tail_text = self._uncommitted_tail(self.display_text)
             # Drop the paragraph seam so the new message does not open with
             # blank lines; committed_display still tracks the raw slice.
-            self.visible = self.tail_text[:4096].lstrip("\n")
+            self.visible = _prefix_within_utf16_limit(self.tail_text, 4096).lstrip("\n")
             if self.config.tool_progress:
                 self.side_effect = status.get("last_side_effect") or ""
         else:
@@ -177,10 +201,13 @@ class StreamDisplay:
         if self.message_id is not None and self.display_text:
             # If the visible text changed, the model is still writing.
             if self.visible and self.visible != self.last_text_sent:
-                self.poller._edit_message_text(self.chat_id, self.message_id, self.visible)
-                self.last_text_sent = self.visible
-                self.last_growth_at = now
-                edited = True
+                edit_status = self._edit_message(self.message_id, self.visible)
+                if edit_status == "ok":
+                    self.last_text_sent = self.visible
+                    self.last_growth_at = now
+                    edited = True
+                elif edit_status == "uneditable":
+                    self._handle_uneditable_main()
             elif self.visible and self._should_commit(self.tail_text, now - self.last_growth_at):
                 # No new text: the visible tail we already showed has been
                 # sitting idle long enough to be its own message. We use the
@@ -191,14 +218,14 @@ class StreamDisplay:
                 # fresh one so the rest of the reply can stream below it.
                 # committed_display accumulates every shown chunk so later
                 # tails stay suffixes of display_text.
-                shown = self.tail_text[:4096]
+                shown = _prefix_within_utf16_limit(self.tail_text, 4096)
                 self.committed_display = (
                     self.committed_display + shown
                     if self.committed_display
                     and self.display_text.startswith(self.committed_display)
                     else shown
                 )
-                if self.committed_raw_ok and len(self.tail_text) <= 4096:
+                if self.committed_raw_ok and utf16_len(self.tail_text) <= 4096:
                     self.committed_text = self.text
                 else:
                     # The displayed commit hit the 4096 cap (or a prior
@@ -227,18 +254,24 @@ class StreamDisplay:
             and self.side_effect != self.last_side_effect_seen
         ):
             body = self._idle_placeholder()
-            self.poller._edit_message_text(self.chat_id, self.message_id, body)
-            self.last_text_sent = body
-            edited = True
+            edit_status = self._edit_message(self.message_id, body)
+            if edit_status == "ok":
+                self.last_text_sent = body
+                edited = True
+            elif edit_status == "uneditable":
+                self._handle_uneditable_main()
 
         if self.thought_id is not None:
             thought = status.get("thought_text", "")
             if thought:
                 visible = _format_thought(thought)
                 if visible and visible != self.last_thought_sent:
-                    self.poller._edit_message_text(self.chat_id, self.thought_id, visible)
-                    self.last_thought_sent = visible
-                    edited = True
+                    edit_status = self._edit_message(self.thought_id, visible)
+                    if edit_status == "ok":
+                        self.last_thought_sent = visible
+                        edited = True
+                    elif edit_status == "uneditable":
+                        self.thought_id = None
                 self.last_thought = thought
         if edited:
             self.last_edit_at = now
@@ -247,19 +280,28 @@ class StreamDisplay:
             # knows the harness is still alive.
             elapsed = now - self.turn_start_at
             if self.message_id is not None:
-                base = self.tail_text[:4096].lstrip("\n") or self._idle_placeholder()
+                base = (
+                    _prefix_within_utf16_limit(self.tail_text, 4096).lstrip("\n")
+                    or self._idle_placeholder()
+                )
                 heartbeat = _build_heartbeat_text(base, elapsed)
                 if heartbeat != self.last_text_sent:
-                    self.poller._edit_message_text(self.chat_id, self.message_id, heartbeat)
-                    self.last_text_sent = heartbeat
-                    edited = True
+                    edit_status = self._edit_message(self.message_id, heartbeat)
+                    if edit_status == "ok":
+                        self.last_text_sent = heartbeat
+                        edited = True
+                    elif edit_status == "uneditable":
+                        self._handle_uneditable_main()
             if self.thought_id is not None:
                 base = _format_thought(self.last_thought) if self.last_thought else _THINKING_PREFIX
                 heartbeat = _build_heartbeat_text(base, elapsed)
                 if heartbeat != self.last_thought_sent:
-                    self.poller._edit_message_text(self.chat_id, self.thought_id, heartbeat)
-                    self.last_thought_sent = heartbeat
-                    edited = True
+                    edit_status = self._edit_message(self.thought_id, heartbeat)
+                    if edit_status == "ok":
+                        self.last_thought_sent = heartbeat
+                        edited = True
+                    elif edit_status == "uneditable":
+                        self.thought_id = None
             # Reset the timer even if we had no placeholder to update, so a
             # failed sendMessage cannot turn this loop into a tight poll.
             self.last_edit_at = now

@@ -57,6 +57,7 @@
   <select id="chatSel"><option value="">— choose session —</option></select>
   <span id="side"></span>
   <span id="status">offline</span>
+  <button id="clearKey" title="Clear API key">clear key</button>
 </header>
 <div id="log"></div>
 <div id="composer">
@@ -66,30 +67,60 @@
 </div>
 <div id="setup" class="hidden">
   <span class="title">the Common Room</span>
-  <input id="baseUrl" placeholder="http://127.0.0.1:4003" value="http://127.0.0.1:4003">
+  <input id="baseUrl" placeholder="http://127.0.0.1:4003" value="">
   <input id="apiKey" type="password" placeholder="X-API-Key">
   <button id="connect">enter</button>
 </div>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
-let BASE = localStorage.getItem("cr_base") || "";
-let KEY = localStorage.getItem("cr_key") || "";
+const DEFAULT_BASE = (window.location.origin && window.location.origin.startsWith("http"))
+  ? window.location.origin
+  : "http://127.0.0.1:4003";
+// Migrate/remove any legacy API key from localStorage; keep keys session-scoped.
+localStorage.removeItem("cr_key");
+let BASE = (localStorage.getItem("cr_base") || DEFAULT_BASE).replace(/\/$/, "");
+let KEY = sessionStorage.getItem("cr_key") || "";
 let chatId = "";
 let lastSeq = 0;
-let liveTimer = null, eventTimer = null;
+let liveTimer = null, eventTimer = null, connectTimer = null;
+let eventsAbort = null, turnAbort = null;
+let connecting = false;
 const live = { text: "", side: "", running: false };
+
+$("baseUrl").value = BASE;
+
+function stopLoops() {
+  clearTimeout(liveTimer); liveTimer = null;
+  clearTimeout(eventTimer); eventTimer = null;
+  clearTimeout(connectTimer); connectTimer = null;
+  if (eventsAbort) { eventsAbort.abort(); eventsAbort = null; }
+  if (turnAbort) { turnAbort.abort(); turnAbort = null; }
+}
 
 if (!BASE || !KEY) { $("setup").classList.remove("hidden"); }
 else { connect(); }
 
 $("connect").onclick = () => {
-  BASE = $("baseUrl").value.replace(/\/$/, "");
+  BASE = ($("baseUrl").value || DEFAULT_BASE).replace(/\/$/, "");
   KEY = $("apiKey").value;
   localStorage.setItem("cr_base", BASE);
-  localStorage.setItem("cr_key", KEY);
+  sessionStorage.setItem("cr_key", KEY);
+  localStorage.removeItem("cr_key");
   $("setup").classList.add("hidden");
+  stopLoops();
   connect();
+};
+
+$("clearKey").onclick = () => {
+  stopLoops();
+  KEY = "";
+  chatId = "";
+  sessionStorage.removeItem("cr_key");
+  localStorage.removeItem("cr_key");
+  $("apiKey").value = "";
+  $("status").textContent = "offline";
+  $("setup").classList.remove("hidden");
 };
 
 async function api(path, opts) {
@@ -97,11 +128,18 @@ async function api(path, opts) {
     ...opts,
     headers: { "X-API-Key": KEY, "Content-Type": "application/json", ...(opts||{}).headers },
   });
-  if (r.status === 403) { $("setup").classList.remove("hidden"); throw new Error("auth"); }
+  if (r.status === 403) {
+    stopLoops();
+    $("setup").classList.remove("hidden");
+    throw new Error("auth");
+  }
   return r.json();
 }
 
 async function connect() {
+  if (connecting) return;
+  connecting = true;
+  clearTimeout(connectTimer); connectTimer = null;
   try {
     const data = await api("/chats");
     const sel = $("chatSel");
@@ -118,17 +156,22 @@ async function connect() {
     $("status").textContent = "connected";
   } catch (e) {
     $("status").textContent = "unreachable — " + e.message;
-    setTimeout(connect, 5000);
+    if (e.message !== "auth") {
+      connectTimer = setTimeout(connect, 5000);
+    }
+  } finally {
+    connecting = false;
   }
 }
 
 $("chatSel").onchange = pickChat;
 
 function pickChat() {
+  stopLoops();
   chatId = $("chatSel").value;
   lastSeq = 0;
+  agentBubble = null;
   $("log").innerHTML = "";
-  clearTimeout(liveTimer); clearTimeout(eventTimer);
   if (!chatId) return;
   pollEvents();
   pollTurn();
@@ -150,10 +193,13 @@ let agentBubble = null;
 
 async function pollEvents() {
   if (!chatId) return;
+  const activeChat = chatId;
+  eventsAbort = new AbortController();
+  const { signal } = eventsAbort;
   try {
-    const r = await api(`/events/${chatId}?since=${lastSeq}&wait=30`);
+    const r = await api(`/events/${encodeURIComponent(activeChat)}?since=${lastSeq}&wait=30`, { signal });
     // An in-flight poll can resolve after a chat switch — drop it.
-    if (r.chat_id !== chatId) return;
+    if (r.chat_id !== chatId || signal.aborted) return;
     for (const ev of r.events || []) {
       lastSeq = Math.max(lastSeq, ev.seq);
       const p = ev.payload || {};
@@ -171,8 +217,9 @@ async function pollEvents() {
       }
     }
     if (r.truncated) addMsg("sys", "", "…missed events…");
-    eventTimer = setTimeout(pollEvents, 0);
+    eventTimer = setTimeout(pollEvents, 100);
   } catch (e) {
+    if (e.name === "AbortError") return;
     $("status").textContent = "events lost — " + e.message;
     eventTimer = setTimeout(pollEvents, 3000);
   }
@@ -180,9 +227,12 @@ async function pollEvents() {
 
 async function pollTurn() {
   if (!chatId) return;
+  const activeChat = chatId;
+  turnAbort = new AbortController();
+  const { signal } = turnAbort;
   try {
-    const t = await api(`/turn/${chatId}?wait=30`);
-    if (t.chat_id !== chatId) return;
+    const t = await api(`/turn/${encodeURIComponent(activeChat)}?wait=30`, { signal });
+    if (t.chat_id !== chatId || signal.aborted) return;
     if (t.status === "running") {
       if (!agentBubble) agentBubble = addMsg("agent", "…", "");
       agentBubble.innerHTML = "";
@@ -191,13 +241,15 @@ async function pollTurn() {
       agentBubble.appendChild(document.createTextNode(t.message_text || "…"));
       $("side").textContent = t.last_side_effect || "";
       $("status").textContent = "thinking…";
+      liveTimer = setTimeout(pollTurn, 250);
     } else {
       agentBubble = null;
       $("side").textContent = "";
       $("status").textContent = "idle";
+      liveTimer = setTimeout(pollTurn, 2500);
     }
-    liveTimer = setTimeout(pollTurn, 0);
   } catch (e) {
+    if (e.name === "AbortError") return;
     liveTimer = setTimeout(pollTurn, 3000);
   }
 }

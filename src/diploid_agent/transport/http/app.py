@@ -10,10 +10,11 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hmac
+import logging
 from pathlib import Path
 
 import uvicorn
-from fastapi import FastAPI, Header, HTTPException, status
+from fastapi import FastAPI, Header, HTTPException, Request, status
 
 from diploid_agent.config import Config
 from diploid_agent.runtime.agent_runtime import AgentRuntime
@@ -36,10 +37,61 @@ from diploid_agent.transport.http.routes import (
     register_webhook,
 )
 
+logger = logging.getLogger(__name__)
 
-def create_app(config: Config, runtime: RuntimeAPI | None = None) -> FastAPI:
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_QUIET_ACCESS_PREFIXES = ("/outbox/", "/turn/", "/events/")
+_QUIET_ACCESS_EXACT = frozenset({"/outbox", "/health"})
+
+
+class _AccessLogNoiseFilter(logging.Filter):
+    """Suppress routine 200 OK access logs for high-frequency polling endpoints."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 5:
+            method = str(args[1])
+            path = str(args[2]).split("?", 1)[0]
+            status_code = args[4]
+            return not (
+                method == "GET"
+                and status_code == 200
+                and (path in _QUIET_ACCESS_EXACT or path.startswith(_QUIET_ACCESS_PREFIXES))
+            )
+        msg = record.getMessage()
+        if '"GET ' in msg and '" 200' in msg:
+            for exact in _QUIET_ACCESS_EXACT:
+                if f'"GET {exact} ' in msg or f'"GET {exact}?' in msg:
+                    return False
+            for prefix in _QUIET_ACCESS_PREFIXES:
+                if f'"GET {prefix}' in msg:
+                    return False
+        return True
+
+
+def _install_access_log_filter() -> None:
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, _AccessLogNoiseFilter) for f in access_logger.filters):
+        access_logger.addFilter(_AccessLogNoiseFilter())
+
+
+def create_app(
+    config: Config,
+    runtime: RuntimeAPI | None = None,
+    *,
+    enable_docs: bool = False,
+) -> FastAPI:
     runtime = runtime or AgentRuntime(config)
     command_handler = CommandHandler(runtime=runtime)
+
+    api_key = (config.secrets.harness_api_key if config.secrets else None) or None
+    listen_host = config.harness.listen_host if config.harness else "127.0.0.1"
+    if api_key is None and listen_host not in _LOOPBACK_HOSTS:
+        logger.warning(
+            "HTTP transport configured for non-loopback host %s without HARNESS_API_KEY; "
+            "endpoints are unauthenticated",
+            listen_host,
+        )
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -49,10 +101,19 @@ def create_app(config: Config, runtime: RuntimeAPI | None = None) -> FastAPI:
         finally:
             runtime.shutdown()
 
-    app = FastAPI(title="diploid-agent", lifespan=lifespan)
+    docs_kwargs = {} if enable_docs else {"docs_url": None, "redoc_url": None, "openapi_url": None}
+    app = FastAPI(title="diploid-agent", lifespan=lifespan, **docs_kwargs)
     app.state.runtime = runtime
     # Backward-compatible alias used by existing tests.
     app.state.harness = runtime
+
+    @app.middleware("http")
+    async def _ui_security_headers(request: Request, call_next):
+        response = await call_next(request)
+        if request.url.path == "/ui":
+            response.headers.setdefault("X-Content-Type-Options", "nosniff")
+            response.headers.setdefault("X-Frame-Options", "DENY")
+        return response
 
     def _require_api_key(
         x_api_key: str | None = Header(None, alias="X-API-Key"),
@@ -63,7 +124,7 @@ def create_app(config: Config, runtime: RuntimeAPI | None = None) -> FastAPI:
         for uptime probes (it returns only status booleans). Mesh ingress
         POSTs are separately authenticated by the signed mesh envelope.
         """
-        token = config.secrets.harness_api_key if config.secrets else None
+        token = (config.secrets.harness_api_key if config.secrets else None) or None
         if token is None:
             return
         if x_api_key is None or not hmac.compare_digest(x_api_key, token):
@@ -102,6 +163,7 @@ class HttpTransport(Transport):
     def start(self, runtime: RuntimeAPI | None = None) -> None:
         if runtime is not None:
             self._runtime = runtime
+        _install_access_log_filter()
         self._app = create_app(self._config, self._runtime)
         uvicorn.run(
             self._app,

@@ -231,3 +231,83 @@ def test_update_task_board_rejects_non_telegram_chat_id(tmp_path) -> None:
     assert notifier.update_task_board("mesh:peer", "☐ a") is False
     assert notifier.update_task_board("not-a-chat", "☐ a") is False
     client.post.assert_not_called()
+
+
+def test_update_task_board_unlinks_state_when_missing_and_resend_fails(tmp_path) -> None:
+    client = MagicMock()
+    client.post.side_effect = [
+        _tg_response({"ok": True, "result": {"message_id": 42}}),
+        _tg_response(
+            {
+                "ok": False,
+                "error_code": 400,
+                "description": "Bad Request: message to edit not found",
+            },
+            status=400,
+        ),
+        _tg_response({"ok": False, "error_code": 400, "description": "Bad Request"}, status=400),
+    ]
+    notifier = TelegramNotifier("test-token", client=client, state_dir=tmp_path)
+    assert notifier.update_task_board("12345", "☐ a") is True
+    board_path = tmp_path / "12345.board.json"
+    assert board_path.exists()
+
+    assert notifier.update_task_board("12345", "◐ a") is False
+    assert not board_path.exists()
+
+
+def test_telegram_notifier_post_does_not_hold_lock_across_http_call() -> None:
+    lock_held: list[bool] = []
+    client = MagicMock()
+
+    notifier = TelegramNotifier("test-token", client=client)
+
+    def fake_post(url: str, *, data=None):
+        acquired = notifier._lock.acquire(blocking=False)
+        lock_held.append(not acquired)
+        if acquired:
+            notifier._lock.release()
+        return _tg_response({"ok": True, "result": {"message_id": 1}})
+
+    client.post.side_effect = fake_post
+    assert notifier.send("12345", "hi") == 1
+    assert lock_held == [False]
+
+
+def test_telegram_notifier_close_stops_typing_and_closes_client() -> None:
+    client = MagicMock()
+    client.post.return_value = _tg_response({"ok": True, "result": True})
+    notifier = TelegramNotifier("test-token", client=client)
+    notifier.begin_typing("12345")
+    notifier.close()
+    assert notifier._typing_threads == {}
+    client.close.assert_called_once()
+
+
+def test_telegram_notifier_redacts_token_on_request_error(monkeypatch, caplog) -> None:
+    secret_token = ":".join(["123456789", "FAKE" + "x" * 22])
+    client = MagicMock()
+    client.post.side_effect = httpx.ConnectError(
+        f"Failed connecting to https://api.telegram.org/bot{secret_token}/sendMessage"
+    )
+    monkeypatch.setattr("diploid_agent.notifier.time.sleep", lambda *_: None)
+
+    notifier = TelegramNotifier(secret_token, client=client)
+    with caplog.at_level("WARNING"):
+        assert notifier.send("12345", "hello") is None
+    assert secret_token not in caplog.text
+    assert "bot<REDACTED>" in caplog.text
+
+
+def test_webhook_notifier_handles_204_and_non_json_200() -> None:
+    req = httpx.Request("POST", "http://example.com/webhook")
+    client = MagicMock()
+    client.post.side_effect = [
+        httpx.Response(204, request=req),
+        httpx.Response(200, text="ok", request=req),
+    ]
+    notifier = WebhookNotifier("http://example.com/webhook", client=client)
+    assert notifier.send("chat-1", "a") is None
+    assert notifier.send("chat-1", "b") is None
+    notifier.close()
+    client.close.assert_called_once()
