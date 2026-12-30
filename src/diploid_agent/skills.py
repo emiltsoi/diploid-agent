@@ -46,6 +46,49 @@ def _safe_child_path(base: Path, name: str) -> Path:
     return target
 
 
+def _compact_skill_description(description: str | None, desc_chars: int) -> str:
+    """First line of a skill description, hard-capped for the compact index."""
+    desc_lines = (description or "").strip().splitlines()
+    line = desc_lines[0].strip() if desc_lines else ""
+    if not line:
+        return "no description"
+    if desc_chars > 0 and len(line) > desc_chars:
+        return line[:desc_chars].rstrip() + "…"
+    return line
+
+
+_SKILLS_INDEX_HEADER = "## Available skills"
+_SKILLS_INDEX_FOOTER = "Say `/skills` for full descriptions."
+
+
+def _skills_index_overflow_tail(hidden: int) -> str:
+    return f"… +{hidden} more — call `skills_index` (MCP) for the full catalog"
+
+
+def _bounded_compact_index(entries: list[str], index_max_chars: int | None) -> str:
+    """Render the compact described index within ``index_max_chars``.
+
+    Entries are emitted whole only — never a partially-rendered entry. When
+    the full list fits, the block keeps the ``/skills`` pointer footer; when
+    it does not, a ``… +N more`` tail with the true hidden count points at
+    the ``skills_index`` MCP tool instead. ``index_max_chars`` counts the
+    whole rendered block, header and tail included; ``None``/``0`` means
+    uncapped. A cap too small for even the tail degrades to header + tail.
+    """
+    full = f"{_SKILLS_INDEX_HEADER}\n\n" + "\n".join(entries) + f"\n{_SKILLS_INDEX_FOOTER}"
+    if not index_max_chars or index_max_chars <= 0 or len(full) <= index_max_chars:
+        return full
+    for shown in range(len(entries) - 1, -1, -1):
+        tail = _skills_index_overflow_tail(len(entries) - shown)
+        block = f"{_SKILLS_INDEX_HEADER}\n\n"
+        if shown:
+            block += "\n".join(entries[:shown]) + "\n"
+        block += tail
+        if len(block) <= index_max_chars:
+            return block
+    return f"{_SKILLS_INDEX_HEADER}\n\n{_skills_index_overflow_tail(len(entries))}"
+
+
 @dataclass
 class Skill:
     """A loaded skill."""
@@ -473,11 +516,17 @@ class SkillManager:
         compact: bool = False,
         relevant_only: bool = False,
         message: str | None = None,
+        desc_chars: int | None = None,
+        index_max_chars: int | None = None,
     ) -> str | None:
         """Build a prompt-friendly index of available skills.
 
-        In compact mode only active/relevant skills are listed as slash tags,
-        with a pointer to `/skills` for the full catalog.
+        In compact mode only active/relevant skills are listed. With
+        ``desc_chars`` unset/``0`` they render as a names-only one-liner with
+        a pointer to `/skills`; with ``desc_chars > 0`` each entry renders as
+        ``/{name} — {description}`` truncated to ``desc_chars``, and the whole
+        block (header included) is capped at ``index_max_chars`` with a
+        ``… +N more`` tail naming the true hidden count when entries overflow.
         """
         skills = self.list_skills(chat_id)
         if not skills:
@@ -498,11 +547,18 @@ class SkillManager:
                     names = [n for n in names if n in matched]
                 elif relevant_only:
                     names = [n for n in names if n in active]
-            return (
-                f"## Available skills\n\n"
-                f"{', '.join(f'/{n}' for n in names)}. "
-                "Say `/skills` for full descriptions."
-            )
+            if not desc_chars or desc_chars <= 0:
+                return (
+                    f"{_SKILLS_INDEX_HEADER}\n\n"
+                    f"{', '.join(f'/{n}' for n in names)}. "
+                    f"{_SKILLS_INDEX_FOOTER}"
+                )
+            by_name = {s.name: s for s in skills}
+            entries = [
+                f"/{n} — {_compact_skill_description(by_name[n].description, desc_chars)}"
+                for n in names
+            ]
+            return _bounded_compact_index(entries, index_max_chars)
 
         lines: list[str] = ["## Available skills", ""]
         for skill in skills:
@@ -516,6 +572,34 @@ class SkillManager:
             if skill.name in active:
                 lines.append(f"  - invoke: say `{slash}` or a trigger phrase")
 
+        return "\n".join(lines)
+
+    def skill_catalog_text(
+        self,
+        chat_id: str | None = None,
+        enabled: set[str] | None = None,
+    ) -> str | None:
+        """Full untruncated skills catalog — the ``skills_index`` MCP tool surface.
+
+        Every discovered skill renders as ``- /name (enabled|disabled) — full
+        description`` plus non-default triggers; nothing is truncated, so this
+        is the read-more surface for whatever the compact index elides. When
+        ``enabled`` is ``None`` the enabled-state marker is omitted rather
+        than guessed.
+        """
+        skills = self.list_skills(chat_id)
+        if not skills:
+            return None
+        lines = ["## Skill catalog"]
+        for skill in skills:
+            state = (
+                ""
+                if enabled is None
+                else f" ({'enabled' if skill.name in enabled else 'disabled'})"
+            )
+            lines.append(f"- /{skill.name}{state} — {skill.description or 'no description'}")
+            if skill.triggers and not all(t in ("user", "model") for t in skill.triggers):
+                lines.append(f"  - triggers: {', '.join(skill.triggers)}")
         return "\n".join(lines)
 
     def active_skills_text(self, active: set[str], chat_id: str | None = None) -> str | None:

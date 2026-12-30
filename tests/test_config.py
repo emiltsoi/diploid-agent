@@ -1080,6 +1080,21 @@ def test_config_numeric_bounds() -> None:
             CronCallSpec(type="script", command="echo ok", timeout_seconds=bad_timeout)
 
 
+def test_skills_index_bounds_defaults() -> None:
+    from diploid_agent.config import HarnessConfig
+
+    cfg = HarnessConfig()
+    assert cfg.skills_index_desc_chars == 60
+    assert cfg.skills_index_max_chars == 1400
+    assert HarnessConfig(skills_index_desc_chars=0).skills_index_desc_chars == 0
+    assert HarnessConfig(skills_index_max_chars=0).skills_index_max_chars == 0
+    for bad in (-1, -120):
+        with pytest.raises(ValueError):
+            HarnessConfig(skills_index_desc_chars=bad)
+        with pytest.raises(ValueError):
+            HarnessConfig(skills_index_max_chars=bad)
+
+
 def test_engine_config_timeout_ordering_validation() -> None:
     from diploid_agent.config import EngineConfig
 

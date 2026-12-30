@@ -114,6 +114,14 @@ class RuntimeMcpSkills:
                 lines.append(f"- /{skill.name} ({state}) — {skill.description or 'no description'}")
             return "\n".join(lines)
 
+    def skills_index(self, chat_id: str) -> str:
+        """Full untruncated skill catalog — the ``skills_index`` MCP tool body."""
+        with self._lock:
+            catalog = self.skills.skill_catalog_text(
+                chat_id, enabled=self._active_skill_names(chat_id)
+            )
+            return catalog or "No skills available."
+
     def skill_enable(self, chat_id: str, name: str) -> str:
         with self._lock:
             record = self._chat_store.active_record(chat_id)

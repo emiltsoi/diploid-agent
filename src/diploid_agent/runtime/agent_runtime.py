@@ -917,6 +917,9 @@ class AgentRuntime(RuntimeAPI):
     def skill_list(self, chat_id: str) -> str:
         return self._mcp_skills.skill_list(chat_id)
 
+    def skills_index(self, chat_id: str) -> str:
+        return self._mcp_skills.skills_index(chat_id)
+
     def skill_enable(self, chat_id: str, name: str) -> str:
         return self._mcp_skills.skill_enable(chat_id, name)
 
