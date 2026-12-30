@@ -232,6 +232,117 @@ def test_build_follow_up_includes_recall_when_enabled(tmp_path: Path, monkeypatc
     assert kwargs_seen[0].get("include_short_term") is False
 
 
+def _small_mode_record(tmp_path: Path) -> SessionRecord:
+    """A record that lands in "small" soul mode via the turn-budget fallback.
+
+    With no context window configured, ``_soul_mode`` falls back to the
+    ``reinject_soul_turns`` turn budget: turn 25 > 20 forces "small" without
+    triggering a fresh session.
+    """
+    return SessionRecord(
+        chat_id="chat-1",
+        session_number=1,
+        session_id="session-1",
+        model="swe-1-7",
+        persona="test-pilot",
+        cwd=str(tmp_path),
+        created_at=time.time(),
+        updated_at=time.time(),
+        turn_number=25,
+    )
+
+
+def test_build_follow_up_small_mode_caps_recall(tmp_path: Path, monkeypatch) -> None:
+    """Small soul mode + recall_on_follow_up caps recall at recall_small_mode_chars."""
+    builder = _make_builder(tmp_path)
+    builder.config.harness.memory.recall_on_follow_up = True
+    builder.config.harness.memory.recall_small_mode_chars = 123
+    kwargs_seen: list[dict[str, Any]] = []
+
+    def fake_recall(
+        _self, user_message: str, model: str | None = None, **kwargs: Any
+    ) -> RecallResult:
+        kwargs_seen.append(kwargs)
+        return _fake_recall_result()
+
+    monkeypatch.setattr(MemoryManager, "recall_context", fake_recall)
+    pctx = builder.build_follow_up("chat-1", "still there?", record=_small_mode_record(tmp_path))
+
+    assert kwargs_seen
+    assert kwargs_seen[0].get("max_chars") == 123
+    assert "RECALL" in pctx.prompt
+    assert pctx.slots.get("recall") == ["## Chat memory\n\n### Recalled\n\nRECALL"]
+
+
+def test_build_follow_up_small_mode_recall_uncapped_by_default(tmp_path: Path, monkeypatch) -> None:
+    """Small soul mode + recall_on_follow_up with no cap keeps full recall."""
+    builder = _make_builder(tmp_path)
+    builder.config.harness.memory.recall_on_follow_up = True
+    # recall_small_mode_chars stays None → unbounded recall.
+    kwargs_seen: list[dict[str, Any]] = []
+
+    def fake_recall(
+        _self, user_message: str, model: str | None = None, **kwargs: Any
+    ) -> RecallResult:
+        kwargs_seen.append(kwargs)
+        return _fake_recall_result()
+
+    monkeypatch.setattr(MemoryManager, "recall_context", fake_recall)
+    pctx = builder.build_follow_up("chat-1", "still there?", record=_small_mode_record(tmp_path))
+
+    assert kwargs_seen
+    assert kwargs_seen[0].get("max_chars") is None
+    assert kwargs_seen[0].get("include_short_term") is False
+    assert "RECALL" in pctx.prompt
+
+
+def test_build_follow_up_small_mode_floor_runs_bounded_recall(tmp_path: Path, monkeypatch) -> None:
+    """Small soul mode with recall off still runs a bounded recall floor."""
+    builder = _make_builder(tmp_path)
+    # recall_on_follow_up stays False; recall_floor_chars > 0 lifts the floor.
+    builder.config.harness.memory.recall_floor_chars = 77
+    kwargs_seen: list[dict[str, Any]] = []
+
+    def fake_recall(
+        _self, user_message: str, model: str | None = None, **kwargs: Any
+    ) -> RecallResult:
+        kwargs_seen.append(kwargs)
+        return _fake_recall_result()
+
+    monkeypatch.setattr(MemoryManager, "recall_context", fake_recall)
+    pctx = builder.build_follow_up("chat-1", "still there?", record=_small_mode_record(tmp_path))
+
+    assert kwargs_seen
+    assert kwargs_seen[0].get("max_chars") == 77
+    assert kwargs_seen[0].get("include_short_term") is False
+    assert kwargs_seen[0].get("max_tokens") == (
+        builder.config.harness.memory.fresh_auto_recall_max_results * 150
+    )
+    assert "RECALL" in pctx.prompt
+    assert pctx.slots.get("recall") == ["## Chat memory\n\n### Recalled\n\nRECALL"]
+    # The floor injects no short-term tail — the live session holds it.
+    assert "### Recent turns" not in pctx.prompt
+
+
+def test_build_follow_up_small_mode_no_floor_skips_recall(tmp_path: Path, monkeypatch) -> None:
+    """Small soul mode with recall off and floor=0 keeps the no-recall default."""
+    builder = _make_builder(tmp_path)
+    # Defaults: recall_on_follow_up False, recall_floor_chars 0.
+    calls: list[str] = []
+
+    def fake_recall(
+        _self, user_message: str, model: str | None = None, **kwargs: Any
+    ) -> RecallResult:
+        calls.append(user_message)
+        return _fake_recall_result()
+
+    monkeypatch.setattr(MemoryManager, "recall_context", fake_recall)
+    pctx = builder.build_follow_up("chat-1", "still there?", record=_small_mode_record(tmp_path))
+
+    assert not calls
+    assert pctx.slots.get("recall") == []
+
+
 def test_build_follow_up_resumed_rehydration_skips_short_term_tail(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -1404,6 +1515,50 @@ def test_build_follow_up_fresh_runs_tiny_recall_without_trigger(
     pctx = builder.build_follow_up("chat-1", "how are you?", record=record)
     assert pctx.force_new_session
     assert "## Recalled" not in pctx.prompt
+    assert calls
+    assert calls[0][1].get("max_chars") == builder.config.harness.memory.fresh_auto_recall_max_chars
+    assert calls[0][1].get("include_short_term") is False
+
+
+def test_build_follow_up_fresh_ignores_small_mode_recall_knobs(tmp_path: Path, monkeypatch) -> None:
+    """Fresh compact mode keeps its own auto-recall cap; small-mode knobs don't apply."""
+    profile_root = tmp_path / "profile"
+    profile_root.mkdir()
+    (profile_root / "SOUL.md").write_text("# SOUL")
+    (profile_root / "AGENTS.md").write_text("# AGENTS")
+    (profile_root / "MEMORY.md").write_text("We value kindness.")
+
+    builder = _make_builder_with_profile_root(tmp_path, profile_root)
+    builder.config.harness.memory.recall_small_mode_chars = 33
+    builder.config.harness.memory.recall_floor_chars = 77
+
+    record = SessionRecord(
+        chat_id="chat-1",
+        session_number=1,
+        session_id="session-1",
+        model="swe-1-7",
+        persona="test-pilot",
+        cwd=str(tmp_path),
+        created_at=time.time(),
+        updated_at=time.time(),
+        turn_number=5,
+        cumulative_metrics={"total_tokens": 950},
+        last_turn_metrics={"input_tokens": 950},
+    )
+    builder.config.engine.context_window = 1000
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_recall_context(
+        self, user_message: str, model: str | None = None, **kwargs: Any
+    ) -> RecallResult:
+        calls.append((user_message, kwargs))
+        return RecallResult(text="", truncated=False, memory_path=None, limit=0, loaded=0, total=0)
+
+    monkeypatch.setattr(MemoryManager, "recall_context", fake_recall_context)
+
+    pctx = builder.build_follow_up("chat-1", "how are you?", record=record)
+    assert pctx.force_new_session
     assert calls
     assert calls[0][1].get("max_chars") == builder.config.harness.memory.fresh_auto_recall_max_chars
     assert calls[0][1].get("include_short_term") is False

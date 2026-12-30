@@ -235,6 +235,37 @@ class ContextBuilder:
             trigger.lower() in lower for trigger in self.config.harness.memory.fresh_recall_triggers
         )
 
+    def _bounded_auto_recall(
+        self,
+        mgr: MemoryManager,
+        formatted: str,
+        effective_model: str,
+        *,
+        max_chars: int,
+        max_results: int,
+    ) -> RecallResult:
+        """Run a bounded long-term-only recall and strip the backend heading.
+
+        Shared by the fresh-mode auto recall and the small-mode recall floor.
+        ``max_results`` caps the backend retrieval budget at
+        ``max_results * 150`` tokens.
+        """
+        auto_recall = mgr.recall_context(
+            formatted or "current threads and open state",
+            model=effective_model,
+            max_chars=max_chars,
+            max_tokens=max_results * 150,
+            include_short_term=False,
+        )
+        return RecallResult(
+            text=self._strip_recall_heading(auto_recall.text),
+            truncated=auto_recall.truncated,
+            memory_path=auto_recall.memory_path,
+            limit=auto_recall.limit,
+            loaded=len(auto_recall.text),
+            total=auto_recall.total,
+        )
+
     def _load_recall_and_short_term(
         self,
         mgr: MemoryManager,
@@ -246,11 +277,14 @@ class ContextBuilder:
     ) -> tuple[RecallResult, str]:
         """Load recall and short-term context for first or follow-up prompts.
 
-        The four modes are:
+        The modes are:
 
         - explicit memory query in compact/fresh mode: capped full recall;
         - fresh compact mode: tiny auto recall plus a short-term tail;
-        - full soul or ``recall_on_follow_up``: full long-term recall;
+        - full soul or ``recall_on_follow_up``: full long-term recall —
+        in ``small`` soul mode, capped by ``recall_small_mode_chars`` when set;
+        - ``small`` soul mode with recall disabled: a bounded recall floor
+        when ``recall_floor_chars`` > 0;
         - everything else: no recall.
 
         ``include_short_term`` is forwarded to the full-recall branch so a
@@ -269,20 +303,12 @@ class ContextBuilder:
                 "",
             )
         if soul_mode == "fresh":
-            auto_recall = mgr.recall_context(
-                formatted or "current threads and open state",
-                model=effective_model,
+            recall = self._bounded_auto_recall(
+                mgr,
+                formatted,
+                effective_model,
                 max_chars=self.config.harness.memory.fresh_auto_recall_max_chars,
-                max_tokens=self.config.harness.memory.fresh_auto_recall_max_results * 150,
-                include_short_term=False,
-            )
-            recall = RecallResult(
-                text=self._strip_recall_heading(auto_recall.text),
-                truncated=auto_recall.truncated,
-                memory_path=auto_recall.memory_path,
-                limit=auto_recall.limit,
-                loaded=len(auto_recall.text),
-                total=auto_recall.total,
+                max_results=self.config.harness.memory.fresh_auto_recall_max_results,
             )
             short_term = mgr.compaction_context(model=effective_model)
             if short_term and is_compact:
@@ -296,7 +322,26 @@ class ContextBuilder:
                 mgr.recall_context(
                     formatted,
                     model=effective_model,
+                    max_chars=(
+                        self.config.harness.memory.recall_small_mode_chars
+                        if soul_mode == "small"
+                        else None
+                    ),
                     include_short_term=include_short_term,
+                ),
+                "",
+            )
+        if soul_mode == "small" and self.config.harness.memory.recall_floor_chars > 0:
+            # Under pressure the live session already holds the transcript, so
+            # the floor re-injects only a bounded long-term recall slice —
+            # mirroring the fresh auto-recall path but with no short-term tail.
+            return (
+                self._bounded_auto_recall(
+                    mgr,
+                    formatted,
+                    effective_model,
+                    max_chars=self.config.harness.memory.recall_floor_chars,
+                    max_results=self.config.harness.memory.fresh_auto_recall_max_results,
                 ),
                 "",
             )

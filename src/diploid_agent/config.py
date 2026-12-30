@@ -982,6 +982,14 @@ class MemoryConfig(BaseModel):
     fresh_recall_max_results: int = 3
     fresh_auto_recall_max_chars: int = 512
     fresh_auto_recall_max_results: int = 1
+    # Bounds for recall under "small" soul mode (mid-pressure follow-ups).
+    # When recall would still run (recall_on_follow_up), cap the recalled text
+    # to this many chars; None keeps the unbounded full-recall behavior.
+    recall_small_mode_chars: int | None = None
+    # When recall would NOT run (recall_on_follow_up off), run a bounded recall
+    # of this size instead, mirroring the fresh-mode auto-recall path;
+    # 0 keeps the current no-recall behavior.
+    recall_floor_chars: int = 0
     max_compact_promoted_chars: int = 512
     auto_promote_enabled: bool = True
     auto_promote_tags: list[str] = Field(

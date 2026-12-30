@@ -138,6 +138,14 @@ def test_memory_config_recall_on_follow_up_defaults_to_false() -> None:
     assert MemoryConfig().recall_on_follow_up is False
 
 
+def test_memory_config_small_mode_recall_bounds_default_off() -> None:
+    from diploid_agent.config import MemoryConfig
+
+    cfg = MemoryConfig()
+    assert cfg.recall_small_mode_chars is None
+    assert cfg.recall_floor_chars == 0
+
+
 def _write_identity_config(
     tmp_path: Path,
     *,
