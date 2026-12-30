@@ -236,6 +236,7 @@ class AgentRuntime(RuntimeAPI):
         self.task_engine = TaskEngine(
             self.plan_manager,
             self.event_bus,
+            dispatch_store=self.dispatch_store,
             engine=self.engine,
             config=self.config,
             task_config=config.harness.task,

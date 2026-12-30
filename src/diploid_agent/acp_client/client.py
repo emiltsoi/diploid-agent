@@ -88,6 +88,7 @@ class AcpClient:
         service_name: str | None = None,
         on_service_restart: Callable[[str, str], None] | None = None,
         lifecycle_log: AcpLifecycleLog | None = None,
+        on_session_model: Callable[[str, str, list[str]], None] | None = None,
     ):
         self.substrate = substrate or default_substrate_profile()
         self.model = self.substrate.normalize_model(model)
@@ -162,7 +163,7 @@ class AcpClient:
         )
 
         self._watchdog = PromptWatchdog(self)
-        self._sessions = AcpSessionOps(self)
+        self._sessions = AcpSessionOps(self, on_session_model=on_session_model)
 
         atexit.register(self.close)
 

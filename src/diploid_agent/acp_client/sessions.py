@@ -68,8 +68,14 @@ def _extract_config_current(session_result: dict[str, Any], config_id: str) -> s
 class AcpSessionOps:
     """Session-level ACP calls bound to an ``AcpClient`` instance."""
 
-    def __init__(self, client: Any) -> None:
+    def __init__(
+        self,
+        client: Any,
+        *,
+        on_session_model: Callable[[str, str, list[str]], None] | None = None,
+    ) -> None:
         self._client = client
+        self._on_session_model = on_session_model
         # Shared mutable state; a test fake without ``_state`` is used as the
         # state namespace directly (its ``_x`` attrs stand in for the fields).
         self._state = getattr(client, "_state", None) or client
@@ -416,7 +422,7 @@ class AcpSessionOps:
         Returns a tuple of the model the session is actually running and the
         server-reported applied thought_level when known (``None`` when never
         pinned nor observed). The model is
-        ``use_model`` when the child accepts the set; on rejection it is the
+        the model-set readback (or ``use_model`` if absent); on rejection it is the
         session's ``configOptions`` ``currentValue`` when known — a rejected
         ``set_config_option`` leaves the session on whatever it already had,
         which on ``devin acp`` 3000.11.x is the server-side fallback, *not*
@@ -445,13 +451,12 @@ class AcpSessionOps:
             {"sessionId": session_id, "configId": "mode", "value": self._client.acp_mode},
             timeout=call_timeout,
         )
-        effective = use_model
         try:
-            self._invalidate_context_usage_for_config_mutation(session_id, "model")
-            await self._client._call(
-                "session/set_config_option",
-                {"sessionId": session_id, "configId": "model", "value": use_model},
-                timeout=call_timeout,
+            effective = (
+                await self._set_session_config_option(
+                    session_id, "model", use_model, timeout=call_timeout
+                )
+                or use_model
             )
         except AcpModelError:
             if self._client.substrate.requires_observed_thought_readback():
@@ -517,6 +522,9 @@ class AcpSessionOps:
         if applied_effort is not None:
             self._state._session_efforts[session_id] = applied_effort
         self._state._session_models[session_id] = effective
+        # A dedicated task engine can veto a fallback before any prompt is sent.
+        if self._on_session_model is not None:
+            self._on_session_model(use_model, effective, advertised_models)
         return effective, applied_effort
 
     async def _set_session_model(

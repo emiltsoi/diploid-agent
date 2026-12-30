@@ -15,6 +15,7 @@ from typing import Any
 
 from diploid_agent._compat import kill_process_tree, subprocess_session_kwargs
 from diploid_agent.config import Config, TaskConfig
+from diploid_agent.dispatch import DispatchStore
 from diploid_agent.engine import AcpEngine, AgentEngine, TurnRequest
 from diploid_agent.engine.factory import build_engine
 from diploid_agent.plan.manager import PlanManager
@@ -23,6 +24,11 @@ from diploid_agent.runtime.event_bus import Event, EventBus
 from diploid_agent.task.worker import WorkerPool
 
 logger = logging.getLogger(__name__)
+
+
+class _ModelMismatch(RuntimeError):
+    """An explicitly pinned subagent would run on another model."""
+
 
 _SCRUBBED_ENV_KEYS = frozenset(
     {
@@ -68,6 +74,7 @@ class TaskEngine:
         event_bus: EventBus,
         *,
         engine: AgentEngine | None = None,
+        dispatch_store: DispatchStore | None = None,
         model: str | None = None,
         acp_timeout: float | None = None,
         config: Config | None = None,
@@ -81,6 +88,7 @@ class TaskEngine:
         self.plan_manager = plan_manager
         self.event_bus = event_bus
         self.engine = engine
+        self._dispatch_store = dispatch_store
         self._model = model
         self._acp_timeout = acp_timeout
         self.config = config
@@ -320,6 +328,27 @@ class TaskEngine:
         if self.config is None:
             return "ACP engine not configured", "", -1, {"stop_reason": "failed"}
 
+        def on_session_model(target: str, effective: str, advertised: list[str] | None) -> None:
+            if not task.dispatch_id or self._dispatch_store is None:
+                return
+            dispatch = self._dispatch_store.set_effective_model(task.dispatch_id, effective)
+            # Only the dispatch distinguishes a caller pin from an inherited model.
+            # Compare the normalized target, not membership in the curated picker.
+            if dispatch and dispatch.requested_model and target != effective:
+                if advertised is None and self.engine is not None:
+                    try:
+                        advertised = self.engine.list_models()
+                    except Exception:
+                        logger.debug("Could not list subagent models", exc_info=True)
+                message = (
+                    f"Subagent model rejected: requested {dispatch.requested_model!r}, "
+                    f"effective {effective!r}."
+                )
+                if advertised:
+                    message += f" Advertised models: {', '.join(advertised)}."
+                raise _ModelMismatch(message)
+
+        is_subagent = task.type == TaskType.SUBAGENT
         owned_engine = self.engine is None or isinstance(self.engine, AcpEngine)
         if owned_engine:
             api_key = self.config.secrets.windsurf_api_key if self.config.secrets else None
@@ -333,6 +362,7 @@ class TaskEngine:
                 api_key=api_key,
                 service_name=None,
                 on_service_restart=None,
+                on_session_model=on_session_model if is_subagent else None,
             )
             with self._active_lock:
                 self._active_engines[task.id] = engine
@@ -377,6 +407,11 @@ class TaskEngine:
         )
         try:
             turn_result = engine.prompt(request)
+            if is_subagent and turn_result.model and not isinstance(engine, AcpEngine):
+                # Injected engines may expose their selection only in the result.
+                on_session_model(model, turn_result.model, None)
+        except _ModelMismatch as exc:
+            return ("", str(exc), -1, {"stop_reason": "model_mismatch"})
         except TimeoutError as exc:
             logger.exception("ACP task %s timed out", task.id)
             return (str(exc), "", -1, {"stop_reason": "timeout", "timed_out": True})

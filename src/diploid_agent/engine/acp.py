@@ -75,6 +75,7 @@ class AcpEngine(AgentEngine):
         on_service_restart: Callable[[str, str], None] | None = None,
         lifecycle_log: AcpLifecycleLog | None = None,
         substrate: SubstrateProfile | None = None,
+        on_session_model: Callable[[str, str, list[str]], None] | None = None,
     ) -> None:
         self.config = config
         self.metrics = metrics
@@ -139,6 +140,7 @@ class AcpEngine(AgentEngine):
             service_name=service_name,
             on_service_restart=on_service_restart,
             lifecycle_log=lifecycle_log,
+            on_session_model=on_session_model,
         )
 
     def _to_result(self, result: AcpPromptResult) -> TurnResult:
