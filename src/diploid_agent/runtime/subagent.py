@@ -78,7 +78,8 @@ class RuntimeSubagent:
         if record is None:
             return ChatResult(reply="No active session for this chat.")
 
-        use_model = model or self._prompts.model(record)
+        requested_model = (model or "").strip() or None
+        use_model = requested_model or self._prompts.model(record)
         started_at = time.time()
         dispatch = self.dispatch_store.add(
             chat_id,
@@ -86,6 +87,7 @@ class RuntimeSubagent:
             context=context or prompt[:200],
             dispatch_type="subagent",
             started_at=started_at,
+            requested_model=requested_model,
         )
         task = Task(
             name="subagent",
@@ -289,6 +291,8 @@ class RuntimeSubagent:
         stays PENDING until ``continue_turn`` completes it. ``FAILED`` is set for
         genuine failures so the continuation prompt can report them.
         """
+        if task.stop_reason == "model_mismatch":
+            return DispatchStatus.FAILED, task.stop_reason, False, False, False
         log = (task.log or "").lower()
         if (
             task.timed_out
@@ -379,6 +383,9 @@ class RuntimeSubagent:
                         "dispatch_id": task.dispatch_id,
                         "name": plan.name,
                         "status": status,
+                        "requested_model": dispatch.requested_model if dispatch else None,
+                        "effective_model": dispatch.effective_model if dispatch else None,
+                        "error": task.log if task.stop_reason == "model_mismatch" else None,
                         "continued": dispatch.status == DispatchStatus.COMPLETED
                         if dispatch
                         else False,

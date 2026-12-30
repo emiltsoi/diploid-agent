@@ -60,6 +60,8 @@ class Dispatch:
     partial: bool = False
     timed_out: bool = False
     full_result_path: str | None = None
+    requested_model: str | None = None
+    effective_model: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -85,6 +87,8 @@ class Dispatch:
             partial=data.get("partial", False),
             timed_out=data.get("timed_out", False),
             full_result_path=data.get("full_result_path"),
+            requested_model=data.get("requested_model"),
+            effective_model=data.get("effective_model"),
         )
 
 
@@ -174,6 +178,7 @@ class DispatchStore:
         *,
         dispatch_type: str = "dispatch",
         started_at: float | None = None,
+        requested_model: str | None = None,
     ) -> Dispatch:
         dispatch = Dispatch(
             id=f"dispatch-{uuid.uuid4().hex[:12]}",
@@ -183,6 +188,7 @@ class DispatchStore:
             context=context,
             type=dispatch_type,
             started_at=started_at,
+            requested_model=requested_model,
         )
         with self._lock:
             self._dispatches[dispatch.id] = dispatch
@@ -192,6 +198,14 @@ class DispatchStore:
     def get(self, dispatch_id: str) -> Dispatch | None:
         with self._lock:
             return self._dispatches.get(dispatch_id)
+
+    def set_effective_model(self, dispatch_id: str, model: str) -> Dispatch | None:
+        with self._lock:
+            dispatch = self._dispatches.get(dispatch_id)
+            if dispatch is not None:
+                dispatch.effective_model = model
+                self._save()
+            return dispatch
 
     def set_result(
         self,

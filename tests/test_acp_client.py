@@ -450,6 +450,31 @@ def test_apply_session_config_records_effective_model_on_rejection(monkeypatch) 
     assert client._state._session_models["s-1"] == "swe-2-high"
 
 
+async def test_apply_session_config_uses_post_set_model_readback(monkeypatch) -> None:
+    """A successful RPC can still report a different model than requested."""
+    selections = []
+    client = AcpClient(
+        agent_bin="/bin/true",
+        api_key="test-key",
+        on_session_model=lambda *args: selections.append(args),
+    )
+
+    async def fake_call(method: str, params: Any, timeout: float | None = None) -> Any:
+        if params.get("configId") == "model":
+            return {"configOptions": [{"id": "model", "currentValue": "actual"}]}
+        return {}
+
+    monkeypatch.setattr(client, "_call", fake_call)
+    applied, _ = await client._apply_session_config(
+        "s-1",
+        "requested",
+        session_result={"configOptions": [{"id": "model", "currentValue": "initial"}]},
+    )
+
+    assert applied == client._state._session_models["s-1"] == "actual"
+    assert selections == [("requested", "actual", [])]
+
+
 def test_apply_session_config_propagates_other_errors(monkeypatch) -> None:
     """Non-model rejections still fail loudly."""
     client = AcpClient(agent_bin="/bin/true", api_key="test-key")

@@ -5,13 +5,17 @@ legacy ConversationHarness by delegating turn logic to TurnController while
 keeping the service container and non-turn API on AgentRuntime.
 """
 
+import asyncio
 import json
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+import pytest
+
+from diploid_agent.acp_client import AcpClient, AcpModelError, AcpPromptResult
 from diploid_agent.config import (
     Config,
     DiploidConfig,
@@ -21,7 +25,7 @@ from diploid_agent.config import (
     PlanConfig,
     Secrets,
 )
-from diploid_agent.dispatch import DispatchStatus
+from diploid_agent.dispatch import DispatchStatus, DispatchStore
 from diploid_agent.engine.base import AgentEngine, TurnRequest, TurnResult
 from diploid_agent.engine.fake import FakeAgentEngine
 from diploid_agent.harness import ConversationHarness
@@ -148,6 +152,110 @@ def test_subagent_start_creates_dispatch_and_plan(tmp_path: Path) -> None:
     assert "subagent result" in (dispatch.result or "")
 
     runtime.shutdown()
+
+
+@pytest.fixture
+def subagent_runtime(tmp_path: Path) -> Iterator[AgentRuntime]:
+    config = _make_config(tmp_path)
+    config.harness.timer.enabled = False
+    config.harness.cron.enabled = False
+    runtime = AgentRuntime(config)
+    runtime.start()
+    try:
+        runtime.engine = FakeAgentEngine()
+        runtime.process("chat-1", "hello")
+        yield runtime
+    finally:
+        runtime.shutdown()
+
+
+def _run_subagent(runtime: AgentRuntime, model: str | None) -> WakeEvent:
+    started = runtime.subagent_start("chat-1", "do the thing", model=model)
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        wake = runtime.wake_queue.get(f"wake-{started.dispatch_id}")
+        if wake and wake.ready:
+            return wake
+        time.sleep(0.02)
+    raise AssertionError(f"Subagent {started.dispatch_id} did not finish")
+
+
+@pytest.mark.parametrize(
+    ("requested", "expected_status"),
+    [
+        ("gpt-6-3-astra-max", "failed"),
+        ("swe-2-1-max", "completed"),
+        ("swe-2.1-max", "completed"),
+        (None, "completed"),
+    ],
+)
+def test_subagent_model_rejection_uses_effective_not_picker(
+    subagent_runtime: AgentRuntime, monkeypatch, requested: str | None, expected_status: str
+) -> None:
+    runtime = subagent_runtime
+    effective = "swe-2-1-max"
+    advertised = ["swe-2-1-medium", "swe-2-1-high"]
+    prompts = []
+
+    async def call(self, method, params, **kwargs):
+        if method == "session/new":
+            return {
+                "sessionId": "soapy-wheel",
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "currentValue": effective,
+                        "options": [{"value": name} for name in advertised],
+                    }
+                ],
+            }
+        if params.get("configId") == "model":
+            raise AcpModelError(method, {"message": "Invalid model"})
+        return {}
+
+    async def prompt(self, session_id, text, **kwargs):
+        prompts.append(text)
+        return AcpPromptResult(reply="done", session_id=session_id)
+
+    monkeypatch.setattr(AcpClient, "_ensure_started", lambda self, servers: None)
+    monkeypatch.setattr(AcpClient, "_run", lambda self, coro, **kw: asyncio.run(coro))
+    monkeypatch.setattr(AcpClient, "_call", call)
+    monkeypatch.setattr(AcpClient, "_prompt", prompt)
+    wake = _run_subagent(runtime, requested)
+    (item,) = runtime.subagent_status("chat-1")["subagents"]
+    assert item["status"] == expected_status
+    dispatch = DispatchStore(runtime.config.harness.dispatch_store_path).get(item["dispatch_id"])
+    assert dispatch is not None
+    assert dispatch.requested_model == item["requested_model"] == requested
+    assert dispatch.effective_model == item["effective_model"] == effective
+    if expected_status == "failed":
+        assert prompts == []
+        assert dispatch.status == DispatchStatus.FAILED
+        assert wake.payload["result"] == item["error"] == dispatch.result
+        for name in (requested, effective, *advertised):
+            assert name in item["error"]
+        runtime.wake("chat-1", event_id=wake.id)
+        (continued,) = runtime.subagent_status("chat-1")["subagents"]
+        assert continued["continued"] and continued["status"] == "failed"
+        assert continued["error"] == item["error"]
+    else:
+        assert prompts == ["do the thing"]
+        assert dispatch.result == "done"
+
+
+def test_subagent_result_only_engine_reports_full_model_error(
+    subagent_runtime: AgentRuntime, monkeypatch
+) -> None:
+    runtime = subagent_runtime
+    child = FakeAgentEngine(models=[f"advertised-{i}" for i in range(30)])
+    monkeypatch.setattr(child, "prompt", lambda request: TurnResult(reply="wrong", model="other"))
+    runtime.task_engine.engine = child
+    wake = _run_subagent(runtime, "cancel-timeout")
+    (item,) = runtime.subagent_status("chat-1")["subagents"]
+    assert item["status"] == "failed"
+    assert item["error"] == wake.payload["result"]
+    assert "wrong" not in item["error"]
+    assert child.models[-1] in item["error"]
 
 
 def test_subagent_status_reports_running_and_completed(tmp_path: Path) -> None:
