@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.6.22 — 2026-12-30
+
+### Added
+
+- **Per-slot prompt budget** (`harness.prompt_budget`, slot name -> max chars):
+  a single config map consumed by `_apply_prompt_blocks` after
+  allow/deny/caps, so injection sizes are governed from one table instead of
+  scattered per-plugin caps. Empty default preserves current behavior.
+- **Bounded recall under pressure**: `memory.recall_small_mode_chars` caps
+  recalled text when soul mode is `small` (was binary zero-or-full);
+  `memory.recall_floor_chars` runs a bounded long-term recall slice when
+  recall is otherwise off — a floor that mirrors the fresh-mode auto-recall
+  path. Both default off.
+
+### Changed
+
+- **Unified shed-order**: `SOUL_SLOTS`, `PROMPT_REQUIRED_SLOTS`,
+  `PROTECTED_SLOTS`, and `WAKE_TRIM_STEPS` now derive from one `SLOT_TIERS`
+  table (tier, force_inject, required per slot) — force-inject semantics
+  unchanged. `working_memory` is promoted to never-shed (it holds the live
+  thread itself); equivalence to the prior ordering is pinned by a
+  baseline-fixture test.
+- **Render-matrix regression suite**: prompt assembly is exercised across
+  normal/small/full/fresh/handoff modes against real soul plugins, asserting
+  no guaranteed byte-class disappears.
+
 ## 0.6.21 — 2026-12-30
 
 ### Changed

@@ -104,8 +104,8 @@ reading it as a tutorial.
   a killed turn's number is never reused.
 - Sizes the next prompt with live chars-per-token calibration from the session's
   first-turn prompt metrics, instead of a fixed 4:1 guess; `fresh` compact mode
-  uses tiered prompt assembly with a `prompt_blocks` allowlist/denylist and a
-  capped recall escape hatch.
+  uses tiered prompt assembly with a `prompt_blocks` allowlist/denylist, a
+  per-slot `prompt_budget` cap map, and a bounded recall escape hatch.
 - Grants one bounded handoff turn before a context-pressure rebuild
   (`harness.pressure_handoff_enabled`, default on): the first trigger asks the
   live session to author its own resume state while it still holds full
