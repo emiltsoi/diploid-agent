@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.6.24 — 2026-12-31
+
+### Changed
+
+- **Subagent model pins fail loudly**: when a caller passes an explicit
+  `model` to `harness_subagent` and the spawned ACP session reports a
+  different effective model, the task now fails *before the prompt is sent*
+  (`stop_reason: model_mismatch`) instead of silently running on the spawn
+  fallback. Previously a rejected `session/set_config_option` only logged a
+  warning — e.g. `gpt-6-3-astra-max` (not a real name) dispatched as
+  `swe-2-1-max` and reported `completed`. The check compares the requested
+  pin against the post-set effective model, not the advertised picker list
+  (which is not the complete accepted set); unpinned dispatches are
+  unaffected.
+- **Dispatch rows carry model truth**: `DispatchStore` persists
+  `requested_model` (explicit pin only) and `effective_model` (post-spawn
+  readback); `harness_subagent_status` surfaces both plus the rejection
+  error naming the advertised model set.
+
 ## 0.6.23 — 2026-12-30
 
 ### Added
