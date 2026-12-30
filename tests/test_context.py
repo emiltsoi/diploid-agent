@@ -14,7 +14,7 @@ from diploid_agent.engine.fake import FakeAgentEngine
 from diploid_agent.memory import MemoryItem, MemoryManager, RecallResult
 from diploid_agent.models import PartialTurn, SessionRecord
 from diploid_agent.plugins import PluginManager
-from diploid_agent.plugins.contexts import RehydrationReason
+from diploid_agent.plugins.contexts import PromptContext, RehydrationReason
 from diploid_agent.skills import SkillManager
 
 
@@ -2287,3 +2287,438 @@ def test_reply_quote_small_limit_stays_within_budget(tmp_path: Path) -> None:
     assert len(trimmed) == 15
     assert builder.trim_reply_quote_to("a" * 100, 0) == ""
     assert builder.trim_reply_quote_to("a" * 100, -5) == ""
+
+
+# --------------------------------------------------------------- render matrix
+#
+# The injection-dedup wave's safety case: in every soul mode, no byte-class
+# the design guarantees may be absent from the rendered prompt, flag-enabled
+# dedup keeps shared content single-rendered, and prompt_budget caps bind.
+# These tests drive the real soul plugins (diploid_plugins) against fixture
+# session files, so the assertions cover the full plugin → slot → prompt path.
+
+_MATRIX_SELF_STATE_PERSONAL = "I am resuming mid-matrix, holding the dedup thread."
+_MATRIX_NEXT_SELF = "Resume the render-matrix assertions next wake."
+_MATRIX_WM_INTENT = "finish the render matrix"
+_MATRIX_WM_BUDGET = 70
+_MATRIX_RECALL_TEXT = "MATRIX RECALL TEXT"
+_MATRIX_CHAT_MEMORY = "We agreed on the matrix."
+
+
+def _matrix_session_files(tmp_path: Path) -> Path:
+    """Write the per-chat session files the soul slots render from.
+
+    The surface's ``## Personal`` section and ``- Next self:`` trailer echo
+    ``chat_self_state.md`` — exactly what ``BridgeManager.write_handoff``
+    produces — so the self_state_pointer dedup is measurable by counting.
+    """
+    chat_dir = tmp_path / "sessions" / "chat-1"
+    chat_dir.mkdir(parents=True, exist_ok=True)
+    (chat_dir / "chat_self_state.md").write_text(
+        f"{_MATRIX_SELF_STATE_PERSONAL}\n\n## next-self\n\n{_MATRIX_NEXT_SELF}\n",
+        encoding="utf-8",
+    )
+    (chat_dir / "chat_surface.md").write_text(
+        "# SURFACE — 2026-12-30\n\n"
+        "## Personal\n\n"
+        f"{_MATRIX_SELF_STATE_PERSONAL}\n\n"
+        "## Where We Left Off\n\n"
+        "- user asked: run the render matrix\n"
+        "- Continuing: matrix assertions in flight\n"
+        f"- Next self: {_MATRIX_NEXT_SELF}\n"
+        "- Body: here and settled\n",
+        encoding="utf-8",
+    )
+    (chat_dir / "chat_body_state.json").write_text(
+        json.dumps({"gaze": "on the matrix", "skin_warmth": 0.6, "updated_at": time.time()}),
+        encoding="utf-8",
+    )
+    (chat_dir / "chat_working_memory.json").write_text(
+        json.dumps(
+            {
+                "intent": _MATRIX_WM_INTENT,
+                "plan": ["assert slots", "run gates"],
+                "open_questions": ["is the floor bounded?"],
+                "notes": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return chat_dir
+
+
+def _matrix_plugins() -> list[PluginConfig]:
+    """The real soul-slot plugins, with the dedup pointer features enabled."""
+    return [
+        PluginConfig(
+            name="self_state",
+            enabled=True,
+            module="diploid_plugins.self_state",
+            prompt_slot="self_state",
+            state_file="chat_self_state.md",
+            prompt_order=10,
+        ),
+        PluginConfig(
+            name="bridge",
+            enabled=True,
+            module="diploid_plugins.bridge",
+            prompt_slot="bridge",
+            config={"self_state_pointer": True},
+            prompt_order=20,
+        ),
+        PluginConfig(
+            name="body",
+            enabled=True,
+            module="diploid_plugins.body",
+            prompt_slot="body",
+            state_file="chat_body_state.json",
+            prompt_order=30,
+        ),
+        PluginConfig(
+            name="working_memory",
+            enabled=True,
+            module="diploid_plugins.working_memory",
+            prompt_slot="working_memory",
+            state_file="chat_working_memory.json",
+            prompt_order=40,
+        ),
+    ]
+
+
+def _matrix_builder(
+    tmp_path: Path,
+    *,
+    recall_on_follow_up: bool = True,
+    recall_small_mode_chars: int | None = 321,
+    recall_floor_chars: int = 0,
+) -> ContextBuilder:
+    """A builder with the soul plugin set, recall knobs, and a slot budget."""
+    _matrix_session_files(tmp_path)
+    builder = _make_builder_with_plugins(tmp_path, _matrix_plugins())
+    builder.config.harness.memory.recall_on_follow_up = recall_on_follow_up
+    builder.config.harness.memory.recall_small_mode_chars = recall_small_mode_chars
+    builder.config.harness.memory.recall_floor_chars = recall_floor_chars
+    builder.config.harness.prompt_budget = {"working_memory": _MATRIX_WM_BUDGET}
+    return builder
+
+
+def _matrix_record(tmp_path: Path, **overrides: Any) -> SessionRecord:
+    """A low-pressure record: no context window, early turn → "normal" mode."""
+    kwargs: dict[str, Any] = {
+        "chat_id": "chat-1",
+        "session_number": 1,
+        "session_id": "session-1",
+        "model": "swe-1-7",
+        "persona": "test-pilot",
+        "cwd": str(tmp_path),
+        "created_at": time.time(),
+        "updated_at": time.time(),
+        "turn_number": 1,
+    }
+    kwargs.update(overrides)
+    return SessionRecord(**kwargs)
+
+
+def _matrix_recall(monkeypatch, text: str = _MATRIX_RECALL_TEXT) -> list[dict[str, Any]]:
+    """Stub MemoryManager.recall_context; record kwargs; return truncated text."""
+    calls: list[dict[str, Any]] = []
+
+    def fake_recall(
+        _self, user_message: str, model: str | None = None, **kwargs: Any
+    ) -> RecallResult:
+        calls.append({"user_message": user_message, **kwargs})
+        return RecallResult(
+            text=text,
+            truncated=True,
+            memory_path=None,
+            limit=999,
+            loaded=5,
+            total=50,
+        )
+
+    monkeypatch.setattr(MemoryManager, "recall_context", fake_recall)
+    return calls
+
+
+def _matrix_retain_chat_memory(builder: ContextBuilder) -> None:
+    mgr = builder.memory_factory("chat-1")
+    fb = mgr._file_backend
+    assert fb is not None
+    fb.retain([MemoryItem(content=_MATRIX_CHAT_MEMORY, tags=["memory"])])
+
+
+def _matrix_bump_working_memory(builder: ContextBuilder) -> None:
+    """Update working memory via the plugin API so the slot re-renders.
+
+    working_memory is T0 — never shed — but not force-injected, so an
+    unchanged block is still skipped by the follow-up change-detection cache.
+    Fresh content must render in every mode.
+    """
+    builder.plugin_manager.event(
+        "chat-1", "working_memory", event="update", raw_args="plan second pass"
+    )
+
+
+def _assert_soul_byte_classes(pctx: PromptContext) -> None:
+    """Every guaranteed byte-class is present; self_state renders exactly once."""
+    prompt = pctx.prompt
+    assert pctx.slots.get("self_state"), "self_state slot empty"
+    assert pctx.slots.get("bridge"), "bridge slot empty"
+    assert pctx.slots.get("body"), "body slot empty"
+    assert "## State I am resuming from" in prompt
+    # The bridge pointer replaces the Personal echo — self_state content
+    # appears exactly once even though the surface still carries a copy.
+    assert prompt.count(_MATRIX_SELF_STATE_PERSONAL) == 1
+    assert prompt.count("self_state carried below (State I am resuming from)") == 1
+    # The next-self trailer is dropped from Where We Left Off as well.
+    assert prompt.count(_MATRIX_NEXT_SELF) == 1
+    assert "- Next self:" not in prompt
+    # body_state is a force-injected soul slot.
+    assert "Current body state" in prompt
+    # working_memory is T0 — present in every mode — and prompt_budget binds.
+    wm = "\n\n".join(pctx.slots.get("working_memory") or [])
+    assert wm.startswith("## Working memory")
+    assert len(wm) <= _MATRIX_WM_BUDGET
+    assert _MATRIX_WM_INTENT in prompt
+    assert "run gates" not in prompt
+
+
+def _assert_truncation_notice(pctx: PromptContext, *, compact: bool = False) -> None:
+    """The system-notice truncation text survives in every mode.
+
+    The bounded-recall paths recompute ``loaded`` from the returned text, so
+    the stable fragments are the phrasing and the recall's own limit.
+    """
+    for text in ("was trimmed to", "characters (limit: 999)"):
+        assert text in pctx.prompt
+    assert pctx.notice and "was trimmed to" in pctx.notice
+    if compact:
+        # Compact mode renders the notice as a one-liner, not a section.
+        assert "## System notice" not in pctx.prompt
+    else:
+        assert "## System notice" in pctx.prompt
+
+
+def test_render_matrix_normal_mode(tmp_path: Path, monkeypatch) -> None:
+    """Normal mode renders every byte-class once; recall is unbounded."""
+    builder = _matrix_builder(tmp_path)
+    _matrix_retain_chat_memory(builder)
+    calls = _matrix_recall(monkeypatch)
+
+    pctx = builder.build_follow_up("chat-1", "where are we?", record=_matrix_record(tmp_path))
+
+    assert not pctx.compact
+    assert not pctx.force_new_session
+    _assert_soul_byte_classes(pctx)
+    _assert_truncation_notice(pctx)
+    # Full-recall branch — normal mode applies no small/fresh cap.
+    assert calls and calls[0].get("max_chars") is None
+    assert "### Recalled" in pctx.prompt
+    assert _MATRIX_RECALL_TEXT in pctx.prompt
+    assert "### On disk" in pctx.prompt
+    assert _MATRIX_CHAT_MEMORY in pctx.prompt
+    # No soul-reinjection notice in normal mode.
+    assert "Context pressure is high" not in pctx.prompt
+    assert "Re-injecting the full soul" not in pctx.prompt
+
+
+def test_render_matrix_normal_mode_dedups_unchanged_slots(tmp_path: Path, monkeypatch) -> None:
+    """A normal follow-up does not re-send byte-classes the session already holds."""
+    builder = _matrix_builder(tmp_path)
+    _matrix_retain_chat_memory(builder)
+    _matrix_recall(monkeypatch)
+
+    builder.build_first("chat-1", "hello", record=None)
+    pctx = builder.build_follow_up("chat-1", "and now?", record=_matrix_record(tmp_path))
+
+    # Nothing changed since the first turn — identical content is not sent twice.
+    for slot in ("self_state", "bridge", "body", "working_memory", "memory", "chat_memory"):
+        assert not pctx.slots.get(slot), f"{slot} re-sent unchanged"
+    assert _MATRIX_SELF_STATE_PERSONAL not in pctx.prompt
+    assert "Current body state" not in pctx.prompt
+    assert "## Working memory" not in pctx.prompt
+
+
+def test_render_matrix_small_mode(tmp_path: Path, monkeypatch) -> None:
+    """Small mode force-injects the soul slots and bounds recall by the cap."""
+    builder = _matrix_builder(tmp_path)
+    _matrix_retain_chat_memory(builder)
+    calls = _matrix_recall(monkeypatch)
+
+    builder.build_first("chat-1", "hello", record=None)
+    calls.clear()  # the priming turn also recalls
+    _matrix_bump_working_memory(builder)
+    pctx = builder.build_follow_up("chat-1", "still there?", record=_small_mode_record(tmp_path))
+
+    assert not pctx.compact
+    assert not pctx.force_new_session
+    # Nothing changed since build_first — the slots render only because small
+    # mode force-injects them.
+    _assert_soul_byte_classes(pctx)
+    _assert_truncation_notice(pctx)
+    assert "Context pressure is high" in pctx.prompt
+    # small + recall_on_follow_up → bounded by recall_small_mode_chars.
+    assert calls and calls[0].get("max_chars") == 321
+    assert _MATRIX_RECALL_TEXT in pctx.prompt
+    # Bulk memory classes stay home in small mode.
+    assert "generic test memory" not in pctx.prompt
+    assert pctx.slots.get("chat_memory") == []
+
+
+def test_render_matrix_small_mode_recall_floor(tmp_path: Path, monkeypatch) -> None:
+    """Small mode with recall off still injects the bounded floor slice."""
+    builder = _matrix_builder(
+        tmp_path,
+        recall_on_follow_up=False,
+        recall_small_mode_chars=None,
+        recall_floor_chars=77,
+    )
+    calls = _matrix_recall(monkeypatch)
+
+    builder.build_first("chat-1", "hello", record=None)
+    calls.clear()
+    _matrix_bump_working_memory(builder)
+    pctx = builder.build_follow_up("chat-1", "still there?", record=_small_mode_record(tmp_path))
+
+    _assert_soul_byte_classes(pctx)
+    assert "Context pressure is high" in pctx.prompt
+    # small + floor → bounded long-term slice, no short-term tail.
+    assert calls
+    assert calls[0].get("max_chars") == 77
+    assert calls[0].get("include_short_term") is False
+    assert calls[0].get("max_tokens") == (
+        builder.config.harness.memory.fresh_auto_recall_max_results * 150
+    )
+    assert "### Recalled" in pctx.prompt
+    assert _MATRIX_RECALL_TEXT in pctx.prompt
+    assert "### Recent turns" not in pctx.prompt
+
+
+def test_render_matrix_full_mode(tmp_path: Path, monkeypatch) -> None:
+    """A rehydrated follow-up re-injects the full soul; recall stays unbounded."""
+    builder = _matrix_builder(tmp_path)
+    _matrix_retain_chat_memory(builder)
+    calls = _matrix_recall(monkeypatch)
+
+    builder.build_first("chat-1", "hello", record=None)
+    calls.clear()
+    _matrix_bump_working_memory(builder)
+    pctx = builder.build_follow_up(
+        "chat-1", "resume?", record=_matrix_record(tmp_path), rehydrated=True
+    )
+
+    assert not pctx.compact
+    assert not pctx.force_new_session
+    _assert_soul_byte_classes(pctx)
+    _assert_truncation_notice(pctx)
+    assert "Re-injecting the full soul" in pctx.prompt
+    # Persona and chat memory come back with the full soul.
+    assert "generic test memory" in pctx.prompt
+    assert "### On disk" in pctx.prompt
+    assert _MATRIX_CHAT_MEMORY in pctx.prompt
+    # full → full recall; the small-mode cap does not apply.
+    assert calls and calls[0].get("max_chars") is None
+    assert _MATRIX_RECALL_TEXT in pctx.prompt
+
+
+def test_render_matrix_fresh_mode(tmp_path: Path, monkeypatch) -> None:
+    """Fresh compact mode keeps every byte-class inside the compact budget."""
+    builder = _matrix_builder(tmp_path)
+    _matrix_retain_chat_memory(builder)
+    calls = _matrix_recall(monkeypatch)
+    builder.config.engine.context_window = 1000
+
+    # Prime the plugin caches so the self_state reminder is already consumed —
+    # a real fold always follows live turns — and the note survives the
+    # 200-char compact plugin cap.
+    builder.build_first("chat-1", "hello", record=None)
+    calls.clear()
+    record = _pressure_record(
+        tmp_path,
+        cumulative_metrics={"total_tokens": 950},
+        last_turn_metrics={"input_tokens": 950},
+    )
+    pctx = builder.build_follow_up("chat-1", "how are you?", record=record)
+
+    assert pctx.force_new_session
+    assert pctx.compact
+    _assert_soul_byte_classes(pctx)
+    _assert_truncation_notice(pctx, compact=True)
+    assert pctx.prompt.count("Fresh ACP session for context pressure.") == 1
+    assert "[Context budget:" in pctx.prompt
+    # fresh → tiny bounded auto recall, long-term slice only.
+    assert calls
+    assert calls[0].get("max_chars") == builder.config.harness.memory.fresh_auto_recall_max_chars
+    assert calls[0].get("max_tokens") == (
+        builder.config.harness.memory.fresh_auto_recall_max_results * 150
+    )
+    assert calls[0].get("include_short_term") is False
+    # On-disk chat memory survives compacted, and the fresh session reloads
+    # the persona memory file (the mtime cache was reset).
+    assert "### On disk" in pctx.prompt
+    assert _MATRIX_CHAT_MEMORY in pctx.prompt
+    assert "generic test memory" in pctx.prompt
+
+
+def test_render_matrix_handoff_turn(tmp_path: Path, monkeypatch) -> None:
+    """The handoff-notice path renders the same matrix as small mode."""
+    builder = _matrix_builder(tmp_path)
+    _matrix_retain_chat_memory(builder)
+    calls = _matrix_recall(monkeypatch)
+    builder.config.harness.pressure_handoff_enabled = True
+    builder.config.engine.context_window = 100_000
+
+    builder.build_first("chat-1", "hello", record=None)
+    calls.clear()
+    _matrix_bump_working_memory(builder)
+    record = _pressure_record(tmp_path)
+    pctx = builder.build_follow_up("chat-1", "check the rollout", record=record)
+
+    assert record.pressure_handoff_done
+    assert not pctx.force_new_session
+    assert not pctx.compact
+    assert "handoff turn" in pctx.prompt
+    assert "next you needs" in pctx.prompt
+    _assert_soul_byte_classes(pctx)
+    _assert_truncation_notice(pctx)
+    # The handoff turn collapses to small soul — recall obeys the small cap.
+    assert calls and calls[0].get("max_chars") == 321
+    # The pre-existing ## next-self is never shadowed by the harness stub.
+    text = (tmp_path / "sessions" / "chat-1" / "chat_self_state.md").read_text(encoding="utf-8")
+    assert _MATRIX_NEXT_SELF in text
+    assert "<!-- harness-handoff -->" not in text
+
+
+def test_render_matrix_wake_budget_never_sheds_working_memory(tmp_path: Path, monkeypatch) -> None:
+    """Under a wake-budget trim, T0 slots survive while the bulk tiers shed."""
+    builder = _matrix_builder(tmp_path)
+    _matrix_retain_chat_memory(builder)
+    _matrix_recall(monkeypatch, text="R" * 3000)
+    builder.config.engine.context_window = 1000
+    # Budget fits the T0+required set (~530 tokens) but not the bulk tiers.
+    builder.config.harness.wake_context_token_budget = 600
+
+    builder.build_first("chat-1", "hello", record=None)
+    _matrix_bump_working_memory(builder)
+    record = _pressure_record(
+        tmp_path,
+        cumulative_metrics={"total_tokens": 950},
+        last_turn_metrics={"input_tokens": 950},
+    )
+    pctx = builder.build_follow_up("chat-1", "how are you?", record=record)
+
+    assert pctx.force_new_session
+    assert pctx.compact
+    assert "[Wake context budget:" in pctx.prompt
+    # T2/T3 bulk content sheds first.
+    assert "### Recalled" not in pctx.prompt
+    assert "### On disk" not in pctx.prompt
+    # T0 slots — the soul slots and working_memory — survive the trim.
+    assert "## Working memory" in pctx.prompt
+    assert _MATRIX_WM_INTENT in pctx.prompt
+    assert "## State I am resuming from" in pctx.prompt
+    assert "Current body state" in pctx.prompt
+    assert "self_state carried below (State I am resuming from)" in pctx.prompt
+    # The required slots survive everything.
+    assert "You are test-pilot" in pctx.prompt
+    assert "how are you?" in pctx.prompt
