@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.6.25 — 2026-12-31
+
+### Changed
+
+- **agy `read_file_allowlist` gains subtree semantics**: an allowlist entry
+  now covers itself and every descendant via component-wise `Path.parents`
+  matching — a directory entry grants the whole subtree (including entries
+  for directories that don't exist yet, e.g. a lazily-created Telegram
+  `inbox/`), a file entry still grants exactly itself, and symlinks
+  canonicalising outside the allowlisted path remain denied. Previously
+  every readable file had to be enumerated individually, which made dynamic
+  inbound files unreadable. Fail-closed rejection of non-allowlisted reads
+  is unchanged.
+
 ## 0.6.24 — 2026-12-31
 
 ### Changed
