@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.23 — 2026-12-30
+
+### Added
+
+- **Described compact skills index**: the pressure-mode `## Available skills`
+  block now renders `/{name} — {description}` entries instead of a names-only
+  list, bounded by two new config levers —
+  `harness.skills_index_desc_chars` (per-description cap, default 60; `0`
+  restores the names-only one-liner byte-for-byte) and
+  `harness.skills_index_max_chars` (whole-block cap, default 1400; `0`
+  uncapped). Overflow emits whole entries only plus a
+  `… +N more — call skills_index (MCP)` tail with the true hidden count.
+- **`skills_index` catalog surface**: `SkillManager.skill_catalog_text`
+  renders the full untruncated catalog (name, enabled state, full
+  description, triggers) behind `GET /skills/index/{chat_id}` — the
+  read-more surface for whatever the compact index elides.
+
 ## 0.6.22 — 2026-12-30
 
 ### Added
