@@ -995,6 +995,14 @@ class MemoryConfig(BaseModel):
     fresh_recall_max_results: int = 3
     fresh_auto_recall_max_chars: int = 512
     fresh_auto_recall_max_results: int = 1
+    # Bounds for recall under "small" soul mode (mid-pressure follow-ups).
+    # When recall would still run (recall_on_follow_up), cap the recalled text
+    # to this many chars; None keeps the unbounded full-recall behavior.
+    recall_small_mode_chars: int | None = None
+    # When recall would NOT run (recall_on_follow_up off), run a bounded recall
+    # of this size instead, mirroring the fresh-mode auto-recall path;
+    # 0 keeps the current no-recall behavior.
+    recall_floor_chars: int = 0
     max_compact_promoted_chars: int = 512
     auto_promote_enabled: bool = True
     auto_promote_tags: list[str] = Field(
@@ -1527,6 +1535,11 @@ class HarnessConfig(BaseModel):
     routing: RoutingConfig = Field(default_factory=RoutingConfig)
     mesh: MeshConfig = Field(default_factory=MeshConfig)
     prompt_blocks: PromptBlocksConfig = Field(default_factory=PromptBlocksConfig)
+    # Per-slot prompt size budget (slot name -> max chars) applied by
+    # ContextBuilder._apply_prompt_blocks after allow/deny/caps.  An empty map
+    # keeps current behavior; unknown slot names are ignored (forward-compat).
+    # Per-plugin ``max_prompt_chars`` is still the tighter cap where both apply.
+    prompt_budget: dict[str, int] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _set_store_paths(self) -> HarnessConfig:
