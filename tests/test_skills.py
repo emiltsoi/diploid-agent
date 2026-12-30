@@ -613,3 +613,165 @@ def test_frontmatter_crlf_and_triggers_string_and_boundary_matching(tmp_path: Pa
     assert manager.match_skills("/path/to/review", "chat-9") == set()
     assert manager.match_skills("run review now", "chat-9") == {"review"}
     assert manager.match_skills("r", "chat-9") == set()
+
+
+def _shared_manager(tmp_path: Path) -> tuple[SkillManager, Path]:
+    shared = tmp_path / "shared"
+    shared.mkdir(parents=True, exist_ok=True)
+    return (
+        SkillManager(personas_root=tmp_path, shared_root=shared, chat_cwd_root=None),
+        shared,
+    )
+
+
+def test_compact_index_renders_described_entries(tmp_path: Path) -> None:
+    """desc_chars>0 renders `/name — desc` lines with `…` on truncation."""
+    manager, shared = _shared_manager(tmp_path)
+    long_desc = "R" * 80
+    _write_skill(
+        shared / "skills",
+        "review",
+        f"---\nname: review\ndescription: {long_desc}\n---\n\nBody.\n",
+    )
+    _write_skill(
+        shared / "skills",
+        "body",
+        "---\nname: body\ndescription: Body state\n---\n\nBody.\n",
+    )
+
+    compact = manager.skill_index_text(
+        None,
+        active={"review", "body"},
+        compact=True,
+        relevant_only=True,
+        desc_chars=60,
+        index_max_chars=1400,
+    )
+    assert compact is not None
+    assert compact.startswith("## Available skills\n\n")
+    assert f"/review — {'R' * 60}…" in compact
+    assert "R" * 80 not in compact
+    assert "/body — Body state" in compact
+    assert compact.rstrip().endswith("Say `/skills` for full descriptions.")
+
+
+def test_compact_index_overflow_tail_true_hidden_count(tmp_path: Path) -> None:
+    """index_max_chars overflow emits whole entries plus a `+N more` tail."""
+    manager, shared = _shared_manager(tmp_path)
+    desc = "d" * 55
+    for i in range(10):
+        _write_skill(
+            shared / "skills",
+            f"skill-{i:02d}",
+            f"---\nname: skill-{i:02d}\ndescription: {desc}\n---\n\nBody.\n",
+        )
+
+    shown = 3
+    entry_len = len(f"/skill-00 — {desc}")
+    tail = "… +7 more — call `skills_index` (MCP) for the full catalog"
+    cap = len("## Available skills\n\n") + shown * (entry_len + 1) - 1 + 1 + len(tail)
+
+    compact = manager.skill_index_text(
+        None,
+        active={f"skill-{i:02d}" for i in range(10)},
+        compact=True,
+        relevant_only=True,
+        desc_chars=60,
+        index_max_chars=cap,
+    )
+    assert compact is not None
+    assert len(compact) <= cap
+    lines = compact.splitlines()
+    entry_lines = [line for line in lines if line.startswith("/")]
+    assert len(entry_lines) == shown
+    # Entries are emitted whole only — every shown line is a complete entry.
+    for line in entry_lines:
+        assert line.endswith(desc)
+    assert lines[-1] == tail
+    assert "Say `/skills`" not in compact
+
+
+def test_compact_index_desc_chars_zero_is_names_only(tmp_path: Path) -> None:
+    """desc_chars=0 restores the byte-identical names-only one-liner."""
+    manager, shared = _shared_manager(tmp_path)
+    _write_skill(
+        shared / "skills",
+        "review",
+        "---\nname: review\ndescription: Review staged changes\n---\n\nBody.\n",
+    )
+    _write_skill(
+        shared / "skills",
+        "body",
+        "---\nname: body\ndescription: Body state\n---\n\nBody.\n",
+    )
+    active = {"review", "body"}
+    baseline = manager.skill_index_text(None, active=active, compact=True, relevant_only=True)
+    zeroed = manager.skill_index_text(
+        None,
+        active=active,
+        compact=True,
+        relevant_only=True,
+        desc_chars=0,
+        index_max_chars=1400,
+    )
+    assert baseline is not None
+    # Byte-identical to the names-only path — the literal shape of the old
+    # one-liner (`/a, /b. Say '/skills' …`) is preserved.
+    assert zeroed == baseline
+    assert zeroed.startswith("## Available skills\n\n/")
+    assert ". Say `/skills` for full descriptions." in zeroed
+    assert "—" not in zeroed
+
+
+def test_compact_index_missing_description(tmp_path: Path) -> None:
+    """A skill without description renders `no description` in compact mode."""
+    manager, shared = _shared_manager(tmp_path)
+    _write_skill(
+        shared / "skills",
+        "nodesc",
+        "---\nname: nodesc\n---\n\nBody.\n",
+    )
+    compact = manager.skill_index_text(
+        None,
+        active={"nodesc"},
+        compact=True,
+        relevant_only=True,
+        desc_chars=60,
+        index_max_chars=1400,
+    )
+    assert compact is not None
+    assert "/nodesc — no description" in compact
+
+
+def test_skill_catalog_text_full_untruncated(tmp_path: Path) -> None:
+    """The shared catalog renderer returns every skill with full description
+    and enabled state — the `skills_index` MCP tool body."""
+    manager, shared = _shared_manager(tmp_path)
+    long_desc = "R" * 200
+    _write_skill(
+        shared / "skills",
+        "review",
+        f"---\nname: review\ndescription: {long_desc}\ntriggers:\n  - review staged\n---\n\nBody.\n",
+    )
+    _write_skill(
+        shared / "skills",
+        "body",
+        "---\nname: body\n---\n\nBody.\n",
+    )
+
+    catalog = manager.skill_catalog_text(None, enabled={"review"})
+    assert catalog is not None
+    assert catalog.startswith("## Skill catalog")
+    assert f"- /review (enabled) — {long_desc}" in catalog
+    assert "triggers: review staged" in catalog
+    assert "- /body (disabled) — no description" in catalog
+
+    # enabled=None omits the state marker rather than guessing.
+    unmarked = manager.skill_catalog_text(None)
+    assert unmarked is not None
+    assert "- /review — " in unmarked
+
+    empty_root = tmp_path / "empty"
+    empty_root.mkdir()
+    empty = SkillManager(personas_root=empty_root, shared_root=empty_root, chat_cwd_root=None)
+    assert empty.skill_catalog_text(None) is None

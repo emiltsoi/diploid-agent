@@ -34,6 +34,19 @@ def register_skills(
             return ChatResponse(reply=raw.get("reply", ""))
         return ChatResponse(reply=raw)
 
+    @app.get("/skills/index/{chat_id}", dependencies=[Depends(_require_api_key)])
+    def skills_index_get(chat_id: str) -> ChatResponse:
+        raw = command_handler.call(
+            method="skills_index",
+            chat_id=chat_id,
+            http_path="/skills/index/{chat_id}",
+            http_method="GET",
+            catch=False,
+        )
+        if isinstance(raw, dict):
+            return ChatResponse(reply=raw.get("reply", ""))
+        return ChatResponse(reply=raw)
+
     @app.post("/skill", dependencies=[Depends(_require_api_key)])
     def skill_post(req: SkillCommandRequest) -> ChatResponse:
         if req.command == "list":

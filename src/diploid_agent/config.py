@@ -1540,6 +1540,14 @@ class HarnessConfig(BaseModel):
     # keeps current behavior; unknown slot names are ignored (forward-compat).
     # Per-plugin ``max_prompt_chars`` is still the tighter cap where both apply.
     prompt_budget: dict[str, int] = Field(default_factory=dict)
+    # Compact skills-index bounds.  ``skills_index_desc_chars`` caps each
+    # entry's description (0 restores the names-only one-liner);
+    # ``skills_index_max_chars`` caps the whole rendered block including the
+    # header and tail (0 = uncapped).  Keep ``prompt_budget["skills"]`` at or
+    # above ``skills_index_max_chars`` — the budget is the shed cap applied to
+    # the whole slot after this shapes the content.
+    skills_index_desc_chars: int = Field(default=60, ge=0)
+    skills_index_max_chars: int = Field(default=1400, ge=0)
 
     @model_validator(mode="after")
     def _set_store_paths(self) -> HarnessConfig:

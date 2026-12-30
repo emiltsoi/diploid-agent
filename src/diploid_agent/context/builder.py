@@ -646,6 +646,8 @@ class ContextBuilder:
                 compact=compact,
                 relevant_only=compact,
                 message=message,
+                desc_chars=self.config.harness.skills_index_desc_chars,
+                index_max_chars=self.config.harness.skills_index_max_chars,
             )
 
             if not (message and index and active):

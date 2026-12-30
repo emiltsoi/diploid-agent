@@ -396,6 +396,21 @@ def test_skill_get_list(client):
     assert data["reply"] == "No skills available."
 
 
+def test_skills_index_get(client, tmp_path: Path):
+    """The skills_index route returns the full untruncated catalog text."""
+    skill_dir = tmp_path / "shared" / "skills" / "review"
+    skill_dir.mkdir(parents=True)
+    skill_dir.joinpath("SKILL.md").write_text(
+        "---\nname: review\ndescription: Review staged changes\n---\n\nBody.\n",
+        encoding="utf-8",
+    )
+    response = client.get("/skills/index/skill-test")
+    assert response.status_code == 200
+    reply = response.json()["reply"]
+    assert "## Skill catalog" in reply
+    assert "- /review (disabled) — Review staged changes" in reply
+
+
 def test_state_event(client: TestClient) -> None:
     response = client.post(
         "/state",
