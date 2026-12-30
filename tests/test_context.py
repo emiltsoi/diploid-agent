@@ -1693,6 +1693,90 @@ def test_prompt_blocks_caps_slot(tmp_path: Path) -> None:
     assert "We value kindness" in pctx.prompt
 
 
+def test_prompt_budget_caps_matching_slot(tmp_path: Path) -> None:
+    """A prompt_budget entry truncates the matching slot to the cap."""
+    builder = _make_builder(tmp_path)
+    builder.config.harness.prompt_budget = {"memory": 10}
+    slots = {
+        "identity": ["id"],
+        "memory": ["x" * 100],
+        "user": ["hello"],
+    }
+
+    out = builder._apply_prompt_blocks(slots, False)
+
+    assert out["memory"] == ["x" * 10]
+    # Uncapped slots are untouched.
+    assert out["identity"] == ["id"]
+    assert out["user"] == ["hello"]
+
+
+def test_prompt_budget_empty_default_leaves_slots_untouched(tmp_path: Path) -> None:
+    """The default empty prompt_budget preserves current behavior."""
+    builder = _make_builder(tmp_path)
+    slots = {"memory": ["x" * 100], "user": ["hello"]}
+
+    out = builder._apply_prompt_blocks({k: list(v) for k, v in slots.items()}, False)
+
+    assert out == slots
+
+
+def test_prompt_budget_ignores_unknown_slot_names(tmp_path: Path) -> None:
+    """Budget entries for unknown/absent slots are ignored silently."""
+    builder = _make_builder(tmp_path)
+    builder.config.harness.prompt_budget = {"nonexistent_slot": 5}
+    slots = {"memory": ["x" * 100], "user": ["hello"]}
+
+    out = builder._apply_prompt_blocks(slots, False)
+
+    assert out["memory"] == ["x" * 100]
+    assert out["user"] == ["hello"]
+
+
+def test_prompt_budget_deny_still_wins(tmp_path: Path) -> None:
+    """A prompt_blocks deny removes the slot even when prompt_budget caps it."""
+    builder = _make_builder(tmp_path)
+    builder.config.harness.prompt_blocks.deny = ["metrics"]
+    builder.config.harness.prompt_budget = {"metrics": 10, "memory": 10}
+    slots = {
+        "identity": ["id"],
+        "metrics": ["m" * 100],
+        "memory": ["x" * 100],
+        "user": ["hello"],
+    }
+
+    out = builder._apply_prompt_blocks(slots, False)
+
+    assert "metrics" not in out
+    assert out["memory"] == ["x" * 10]
+
+
+def test_prompt_budget_min_with_plugin_max_prompt_chars(tmp_path: Path) -> None:
+    """The tighter of prompt_budget and the plugin's max_prompt_chars wins."""
+    cfg = PluginConfig(
+        name="mood",
+        enabled=True,
+        state_file="mood.json",
+        prompt_slot="body",
+        prompt_template="Mood: {mood}",
+        max_prompt_chars=60,
+    )
+    builder = _make_builder_with_plugins(tmp_path, [cfg])
+    chat_dir = tmp_path / "sessions" / "chat-1"
+    chat_dir.mkdir(parents=True, exist_ok=True)
+    (chat_dir / "mood.json").write_text(json.dumps({"mood": "x" * 500}))
+
+    # Budget tighter than the plugin cap: the budget truncates the slot.
+    builder.config.harness.prompt_budget = {"body": 30}
+    pctx = builder.build_first("chat-1", "hello", record=None)
+    assert pctx.slots.get("body") == ["Mood: " + "x" * 24]
+
+    # Plugin cap tighter than the budget: the plugin cap still binds.
+    builder.config.harness.prompt_budget = {"body": 400}
+    pctx = builder.build_first("chat-1", "hello", record=None)
+    assert pctx.slots.get("body") == ["Mood: " + "x" * 54]
+
+
 def test_interrupted_turn_anchor_skips_empty_partial() -> None:
     """An empty partial turn produces no interrupted-turn anchor."""
     assert ContextBuilder.interrupted_turn_anchor(None, None) is None

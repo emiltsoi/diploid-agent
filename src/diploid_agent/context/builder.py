@@ -414,7 +414,8 @@ class ContextBuilder:
     ) -> dict[str, list[str]]:
         """Apply per-persona allowlist/denylist/caps to prompt slots."""
         pb = self.config.harness.prompt_blocks
-        if not pb.allow and not pb.deny and not pb.caps:
+        budget = self.config.harness.prompt_budget
+        if not pb.allow and not pb.deny and not pb.caps and not budget:
             return slots
 
         force = force_slots or set()
@@ -436,6 +437,12 @@ class ContextBuilder:
                         slots[slot] = [trimmed]
                     else:
                         slots.pop(slot, None)
+                        continue
+            budget_cap = budget.get(slot)
+            if budget_cap is not None and slots.get(slot):
+                joined = "\n\n".join(slots[slot])
+                if len(joined) > budget_cap:
+                    slots[slot] = [joined[:budget_cap]]
         return slots
 
     def _estimate_prompt_tokens(self, prompt: str, record: SessionRecord | None) -> int:

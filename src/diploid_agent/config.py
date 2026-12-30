@@ -1514,6 +1514,11 @@ class HarnessConfig(BaseModel):
     routing: RoutingConfig = Field(default_factory=RoutingConfig)
     mesh: MeshConfig = Field(default_factory=MeshConfig)
     prompt_blocks: PromptBlocksConfig = Field(default_factory=PromptBlocksConfig)
+    # Per-slot prompt size budget (slot name -> max chars) applied by
+    # ContextBuilder._apply_prompt_blocks after allow/deny/caps.  An empty map
+    # keeps current behavior; unknown slot names are ignored (forward-compat).
+    # Per-plugin ``max_prompt_chars`` is still the tighter cap where both apply.
+    prompt_budget: dict[str, int] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _set_store_paths(self) -> HarnessConfig:
