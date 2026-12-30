@@ -764,6 +764,7 @@ class AgySubstrateProfile:
             resolved_read_paths.append(candidate.resolve())
         if len(set(resolved_read_paths)) != len(resolved_read_paths):
             raise ValueError("agy read_file_allowlist paths must resolve distinctly")
+        # Each entry covers itself and its descendants, even if it doesn't exist yet.
         self.read_file_allowlist = frozenset(resolved_read_paths)
 
     def prepare_substrate_home(self, sandbox: Any) -> None:
@@ -1028,13 +1029,15 @@ class AgySubstrateProfile:
         )
 
     def permission_decision(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Allow only exact scoped reads; otherwise fail closed."""
+        """Allow only reads at or below an allowlisted path; otherwise fail closed."""
         options = params.get("options") if isinstance(params, dict) else None
         if self.read_file_allowlist:
             self._log_scoped_permission_request(params)
         read_path = self._scoped_read_permission_path(params)
         if read_path is not None:
-            if read_path in self.read_file_allowlist:
+            if read_path in self.read_file_allowlist or any(
+                parent in self.read_file_allowlist for parent in read_path.parents
+            ):
                 allow_id = self._allow_once_option_id(options)
                 if allow_id is not None:
                     logger.warning("agy permission allow_once read_file path=%s", read_path)

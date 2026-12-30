@@ -1099,6 +1099,47 @@ def test_agy_scoped_read_allowlist_allows_exact_read_once(tmp_path: Path) -> Non
     assert decision == {"outcome": {"outcome": "selected", "optionId": "allow-once"}}
 
 
+@pytest.mark.parametrize(
+    ("relative_path", "option_id"),
+    [
+        ("inbox/nested/attachment.txt", "allow-once"),
+        ("inbox", "allow-once"),
+        ("inbox-archive/attachment.txt", "reject-once"),
+        (".", "reject-once"),
+        ("private.txt", "reject-once"),
+        ("inbox/link.txt", "reject-once"),
+    ],
+)
+def test_agy_scoped_read_allowlist_directory_boundaries(
+    tmp_path: Path, relative_path: str, option_id: str
+) -> None:
+    inbox = tmp_path / "inbox"
+    (inbox / "nested").mkdir(parents=True)
+    (inbox / "nested" / "attachment.txt").touch()
+    (tmp_path / "inbox-archive").mkdir()
+    (tmp_path / "inbox-archive" / "attachment.txt").touch()
+    private = tmp_path / "private.txt"
+    private.touch()
+    (inbox / "link.txt").symlink_to(private)
+    profile = _agy_test_profile(tmp_path, read_file_allowlist=[inbox])
+
+    decision = profile.permission_decision(_read_permission_params(tmp_path / relative_path))
+
+    assert decision == {"outcome": {"outcome": "selected", "optionId": option_id}}
+
+
+def test_agy_scoped_read_allowlist_allows_child_of_lazily_created_directory(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    profile = _agy_test_profile(tmp_path, read_file_allowlist=[inbox])
+    inbox.mkdir()
+    attachment = inbox / "attachment.txt"
+    attachment.touch()
+
+    decision = profile.permission_decision(_read_permission_params(attachment))
+
+    assert decision == {"outcome": {"outcome": "selected", "optionId": "allow-once"}}
+
+
 def test_agy_scoped_read_allowlist_resolves_lexical_alias_but_not_sibling(tmp_path: Path) -> None:
     persona = tmp_path / "persona"
     persona.mkdir()
