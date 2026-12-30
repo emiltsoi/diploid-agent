@@ -1828,6 +1828,101 @@ def test_trim_slots_last_resort_sweeps_soul_slots(tmp_path: Path) -> None:
     assert "soul" not in prompt
 
 
+_SLOT_TIERS_BASELINE = Path(__file__).parent / "fixtures" / "slot_tiers_baseline.json"
+
+
+def test_slot_tiers_derive_legacy_constants() -> None:
+    """Derived constants match the pre-unification hardcoded values.
+
+    The baseline was captured from the old SOUL_SLOTS / PROMPT_REQUIRED_SLOTS /
+    PROTECTED_SLOTS / WAKE_TRIM_STEPS before the SLOT_TIERS refactor. The only
+    approved delta: ``working_memory`` is promoted to never-shed T0, so it
+    leaves trim step 3 and joins PROTECTED_SLOTS.
+    """
+    baseline = json.loads(_SLOT_TIERS_BASELINE.read_text())
+
+    assert ContextBuilder.SOUL_SLOTS == frozenset(baseline["SOUL_SLOTS"])
+    assert ContextBuilder.PROMPT_REQUIRED_SLOTS == frozenset(baseline["PROMPT_REQUIRED_SLOTS"])
+    assert ContextBuilder.WAKE_TRIM_STEPS == [
+        frozenset(slot for slot in step if slot != "working_memory")
+        for step in baseline["WAKE_TRIM_STEPS"]
+    ]
+    assert ContextBuilder.PROTECTED_SLOTS == frozenset(baseline["PROTECTED_SLOTS"]) | {
+        "working_memory"
+    }
+
+
+def test_slot_tiers_table_matches_legacy_classification() -> None:
+    """Every slot's table entry matches its legacy tier/force_inject/required flags."""
+    baseline = json.loads(_SLOT_TIERS_BASELINE.read_text())
+
+    legacy_tier: dict[str, int] = {slot: 0 for slot in baseline["PROTECTED_SLOTS"]}
+    for tier, step in enumerate(baseline["WAKE_TRIM_STEPS"], start=1):
+        for slot in step:
+            legacy_tier[slot] = tier
+    # The one approved behavior change.
+    legacy_tier["working_memory"] = 0
+
+    assert set(ContextBuilder.SLOT_TIERS) == set(legacy_tier)
+    for slot, spec in ContextBuilder.SLOT_TIERS.items():
+        assert spec.tier == legacy_tier[slot]
+        assert spec.force_inject == (slot in baseline["SOUL_SLOTS"])
+        assert spec.required == (slot in baseline["PROMPT_REQUIRED_SLOTS"])
+
+
+def test_every_rendered_slot_has_a_tier() -> None:
+    """Every slot in PROMPT_SLOT_ORDER has a SLOT_TIERS entry."""
+    assert set(ContextBuilder.PROMPT_SLOT_ORDER) <= set(ContextBuilder.SLOT_TIERS)
+
+
+def test_working_memory_is_never_shed() -> None:
+    """working_memory is T0/protected but not force-injected."""
+    assert ContextBuilder.SLOT_TIERS["working_memory"].tier == 0
+    assert "working_memory" in ContextBuilder.PROTECTED_SLOTS
+    assert "working_memory" not in ContextBuilder.SOUL_SLOTS
+    assert all("working_memory" not in step for step in ContextBuilder.WAKE_TRIM_STEPS)
+
+
+def test_trim_slots_preserves_working_memory(tmp_path: Path) -> None:
+    """working_memory survives every tiered trim step."""
+    builder = _make_builder(tmp_path)
+    slots = {
+        "identity": ["id"],
+        "system_notice": ["notice"],
+        "user": ["hello"],
+        "metrics": ["m"],
+        "memory": ["mem " * 2000],
+        "recall": ["recall " * 2000],
+        "working_memory": ["wm"],
+    }
+
+    trimmed, _prompt = builder._trim_slots_to_budget(slots, None, 50)
+
+    assert trimmed["metrics"] == []
+    assert trimmed["memory"] == []
+    assert trimmed["recall"] == []
+    assert trimmed["working_memory"] == ["wm"]
+
+
+def test_trim_slots_last_resort_still_sweeps_working_memory(tmp_path: Path) -> None:
+    """T0-but-not-required slots are swept when protected slots alone exceed the budget."""
+    builder = _make_builder(tmp_path)
+    slots = {
+        "identity": ["id"],
+        "system_notice": ["notice"],
+        "user": ["hello"],
+        "self_narrative": ["soul " * 5000],
+        "working_memory": ["wm"],
+    }
+
+    trimmed, _prompt = builder._trim_slots_to_budget(slots, None, 10)
+
+    assert trimmed["working_memory"] == []
+    assert trimmed["self_narrative"] == []
+    assert trimmed["identity"] == ["id"]
+    assert trimmed["user"] == ["hello"]
+
+
 def test_prompt_blocks_caps_slot(tmp_path: Path) -> None:
     """A prompt_blocks cap trims an over-long slot."""
     profile_root = tmp_path / "profile"

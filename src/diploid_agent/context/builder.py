@@ -11,7 +11,7 @@ import logging
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NamedTuple
 
 from diploid_agent.acp_client.lifecycle import AcpLifecycleLog
 from diploid_agent.config import Config
@@ -42,38 +42,81 @@ from diploid_agent.skills import SkillManager
 logger = logging.getLogger(__name__)
 
 
+class SlotTier(NamedTuple):
+    """Shed-order and injection policy for a prompt slot.
+
+    ``tier`` is the wake-budget shed tier: 0 means the slot is never shed by
+    the tiered trimmer, while 1..4 are dropped in ascending order.
+    ``force_inject`` marks a slot that is re-rendered despite
+    ``first_prompt_only`` and the follow-up block cache. ``required`` marks
+    a slot that must always render, even under a denylist or the last-resort
+    budget sweep.
+    """
+
+    tier: int
+    force_inject: bool = False
+    required: bool = False
+
+
 class ContextBuilder:
     """Assemble first-turn and follow-up prompts from persona, memory, and slots."""
 
+    # Single source of truth for prompt-slot policy. The tier is the shed
+    # order for the wake-budget trimmer (T0 never sheds; T1..T4 drop in
+    # order). force_inject recreates the former SOUL_SLOTS membership:
+    # forced slots are re-rendered despite first_prompt_only and the
+    # follow-up block cache. required slots must always render.
+    SLOT_TIERS: ClassVar[dict[str, SlotTier]] = {
+        # Required slots — always rendered, even under a denylist.
+        "identity": SlotTier(0, required=True),
+        "system_notice": SlotTier(0, required=True),
+        "user": SlotTier(0, required=True),
+        "continuation": SlotTier(0, required=True),
+        # Soul slots — cheap, identity-defining plugin slots force-injected
+        # whenever the ACP session is under context pressure. Promoted memory
+        # is included because it is the user-curated "me" pocket that must
+        # survive compact/fresh mode.
+        "self_narrative": SlotTier(0, force_inject=True),
+        "self_state": SlotTier(0, force_inject=True),
+        "body": SlotTier(0, force_inject=True),
+        "authorship": SlotTier(0, force_inject=True),
+        "wake": SlotTier(0, force_inject=True),
+        "bridge": SlotTier(0, force_inject=True),
+        "mesh": SlotTier(0, force_inject=True),
+        "promoted": SlotTier(0, force_inject=True),
+        # Never shed but not force-injected: the working-memory scratchpad is
+        # small and holds the agent's live plan state.
+        "working_memory": SlotTier(0),
+        # T1 — dropped first.
+        "metrics": SlotTier(1),
+        # T2 — bulk memory content.
+        "memory": SlotTier(2),
+        "chat_memory": SlotTier(2),
+        "persistent_memory": SlotTier(2),
+        # T3.
+        "recall": SlotTier(3),
+        "checkpoint": SlotTier(3),
+        # T4 — dropped last before the last-resort sweep.
+        "skills": SlotTier(4),
+        "cron": SlotTier(4),
+    }
+
     # Plugin slots that are cheap and identity-defining; they are forced into
     # the prompt whenever the ACP session is under context pressure.
-    # Promoted memory is included because it is the user-curated "me" pocket
-    # that must survive compact/fresh mode.
+    # Derived from SLOT_TIERS.
     SOUL_SLOTS: frozenset[str] = frozenset(
-        {
-            "self_narrative",
-            "self_state",
-            "body",
-            "authorship",
-            "wake",
-            "bridge",
-            "mesh",
-            "promoted",
-        }
+        slot for slot, spec in SLOT_TIERS.items() if spec.force_inject
     )
 
     # Slots that must always be rendered, even when an allowlist/denylist is active.
     PROMPT_REQUIRED_SLOTS: frozenset[str] = frozenset(
-        {
-            "identity",
-            "system_notice",
-            "user",
-            "continuation",
-        }
+        slot for slot, spec in SLOT_TIERS.items() if spec.required
     )
 
     # Slots that must survive the tiered wake-budget trimmer.
-    PROTECTED_SLOTS: frozenset[str] = PROMPT_REQUIRED_SLOTS | SOUL_SLOTS
+    PROTECTED_SLOTS: frozenset[str] = frozenset(
+        slot for slot, spec in SLOT_TIERS.items() if spec.tier == 0
+    )
 
     # Rehydration reasons that create a fresh ACP child and should use the
     # compact prompt layout to avoid dumping the full conversation context.
@@ -116,11 +159,12 @@ class ContextBuilder:
     # context before higher-value context. Only non-protected slots are listed —
     # PROTECTED_SLOTS survive every step; if they alone exceed the budget the
     # last-resort sweep in _trim_slots_to_budget drops all non-required slots.
+    # Derived from SLOT_TIERS: step N clears the slots with tier N.
     WAKE_TRIM_STEPS: ClassVar[list[frozenset[str]]] = [
-        frozenset({"metrics"}),
-        frozenset({"memory", "chat_memory", "persistent_memory"}),
-        frozenset({"recall", "working_memory", "checkpoint"}),
-        frozenset({"skills", "cron"}),
+        frozenset(slot for slot, spec in SLOT_TIERS.items() if spec.tier == 1),
+        frozenset(slot for slot, spec in SLOT_TIERS.items() if spec.tier == 2),
+        frozenset(slot for slot, spec in SLOT_TIERS.items() if spec.tier == 3),
+        frozenset(slot for slot, spec in SLOT_TIERS.items() if spec.tier == 4),
     ]
 
     def __init__(

@@ -1,0 +1,51 @@
+{
+  "SOUL_SLOTS": [
+    "authorship",
+    "body",
+    "bridge",
+    "mesh",
+    "promoted",
+    "self_narrative",
+    "self_state",
+    "wake"
+  ],
+  "PROMPT_REQUIRED_SLOTS": [
+    "continuation",
+    "identity",
+    "system_notice",
+    "user"
+  ],
+  "PROTECTED_SLOTS": [
+    "authorship",
+    "body",
+    "bridge",
+    "continuation",
+    "identity",
+    "mesh",
+    "promoted",
+    "self_narrative",
+    "self_state",
+    "system_notice",
+    "user",
+    "wake"
+  ],
+  "WAKE_TRIM_STEPS": [
+    [
+      "metrics"
+    ],
+    [
+      "chat_memory",
+      "memory",
+      "persistent_memory"
+    ],
+    [
+      "checkpoint",
+      "recall",
+      "working_memory"
+    ],
+    [
+      "cron",
+      "skills"
+    ]
+  ]
+}
