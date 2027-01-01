@@ -421,6 +421,8 @@ class AgyHttpMcpDelivery:
         sanitized = {key: raw[key] for key in grant.env_allowlist if key in raw}
         if grant.allow_harness_url and "HARNESS_URL" in raw:
             sanitized["HARNESS_URL"] = raw["HARNESS_URL"]
+        if grant.harness_credential_scopes and "DIPLOID_HARNESS_BROKER_TOKEN" in raw:
+            sanitized["DIPLOID_HARNESS_BROKER_TOKEN"] = raw["DIPLOID_HARNESS_BROKER_TOKEN"]
         if grant.allow_harness_api_key and "HARNESS_API_KEY" in raw:
             sanitized["HARNESS_API_KEY"] = raw["HARNESS_API_KEY"]
         elif (

@@ -2018,3 +2018,93 @@ def test_operator_permissions_numeric_bounds() -> None:
     for bad_pending in (0, -1, 2, 17):
         with pytest.raises(ValueError):
             OperatorPermissionsConfig(max_pending_per_chat=bad_pending)
+
+
+def test_agy_mcp_grant_rejects_broker_token_in_env_allowlist() -> None:
+    with pytest.raises(ValueError, match="harness env keys"):
+        AgyMcpServerGrantConfig(
+            **_stdio_grant_kwargs(env_allowlist=["DIPLOID_HARNESS_BROKER_TOKEN"])
+        )
+
+
+def test_agy_mcp_credential_scope_requires_single_seatbelt_stdio_scope() -> None:
+    base = _seatbelt_stdio_grant_kwargs(
+        capability_classes=["memory-read", "memory-write"],
+        accept_provider_data_exposure=True,
+        accept_memory_write_risk=True,
+    )
+    grant = AgyMcpServerGrantConfig(**base, harness_credential_scopes=["memory"])
+    assert grant.harness_credential_scopes == ["memory"]
+
+    with pytest.raises(ValueError, match="at most one harness credential scope"):
+        AgyMcpServerGrantConfig(**base, harness_credential_scopes=["memory", "mesh-runtime"])
+    with pytest.raises(ValueError, match="seatbelt-backed stdio"):
+        AgyMcpServerGrantConfig(**_stdio_grant_kwargs(), harness_credential_scopes=["memory"])
+
+
+def test_agy_mesh_runtime_scope_uses_positive_tool_allowlist() -> None:
+    base = _seatbelt_stdio_grant_kwargs(
+        capability_classes=["mesh"],
+        accept_external_side_effects=True,
+    )
+    grant = AgyMcpServerGrantConfig(
+        **base,
+        tools=["mesh_send", "mesh_status", "mesh_list", "mesh_thread"],
+        harness_credential_scopes=["mesh-runtime"],
+    )
+    assert grant.tools == ["mesh_send", "mesh_status", "mesh_list", "mesh_thread"]
+
+    for tools in ([], ["mesh_send", "mesh_register"], ["mesh_health"]):
+        with pytest.raises(ValueError, match="mesh-runtime credential grants"):
+            AgyMcpServerGrantConfig(
+                **base,
+                tools=tools,
+                harness_credential_scopes=["mesh-runtime"],
+            )
+
+
+def test_operator_permissions_scoped_broker_requires_loopback_transport(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    grant = {
+        "name": "diploid-memory",
+        "purpose": "memory broker test",
+        "transport": "stdio",
+        "capability_classes": ["memory-read", "memory-write"],
+        "command_pin": "/bin/python",
+        "args_pin": ["-m", "diploid_agent.memory_mcp"],
+        "tools": ["memory_recall", "memory_retain", "memory_promote", "memory_status"],
+        "accept_provider_data_exposure": True,
+        "accept_memory_write_risk": True,
+        "harness_credential_scopes": ["memory"],
+        "child_containment": {"backend": "seatbelt"},
+    }
+    engine_overrides = {
+        "substrate": {
+            "kind": "agy",
+            "seat_root": str(tmp_path / "seat"),
+            "state_layout": "isolated-seat",
+            "mcp_policy": {"trust_class": "t3-high-trust-persistent", "grants": [grant]},
+        }
+    }
+    config_path = _write_operator_permissions_config(
+        tmp_path,
+        monkeypatch,
+        {"enabled": True, "operator_chat_id": 111, "operator_user_id": 222},
+        secrets_text="HARNESS_API_KEY=test-key\n",
+        harness_overrides={"listen_host": "0.0.0.0"},
+        engine_overrides=engine_overrides,
+    )
+    with pytest.raises(ValueError, match="scoped broker credentials require loopback"):
+        Config.load(config_path)
+
+    (tmp_path / "loopback").mkdir(exist_ok=True)
+    config_path = _write_operator_permissions_config(
+        tmp_path / "loopback",
+        monkeypatch,
+        {"enabled": True, "operator_chat_id": 111, "operator_user_id": 222},
+        secrets_text="HARNESS_API_KEY=test-key\n",
+        harness_overrides={"listen_host": "127.0.0.1"},
+        engine_overrides=engine_overrides,
+    )
+    Config.load(config_path)

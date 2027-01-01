@@ -51,9 +51,13 @@ class MemoryMcpServer:
         self.chat_id = chat_id
         self.harness_url = harness_url.rstrip("/")
         headers: dict[str, str] = {}
-        api_key = os.environ.get("HARNESS_API_KEY")
-        if api_key:
-            headers["X-API-Key"] = api_key
+        self._broker_token = os.environ.get("DIPLOID_HARNESS_BROKER_TOKEN")
+        if self._broker_token:
+            headers["X-Broker-Token"] = self._broker_token
+        else:
+            api_key = os.environ.get("HARNESS_API_KEY")
+            if api_key:
+                headers["X-API-Key"] = api_key
         self._client = httpx.Client(
             base_url=self.harness_url,
             headers=headers,
@@ -61,6 +65,9 @@ class MemoryMcpServer:
             # backend budget (hindsight.timeout, default 120s) plus overhead.
             timeout=150.0,
         )
+
+    def _endpoint(self, legacy_path: str, broker_path: str) -> str:
+        return broker_path if self._broker_token else legacy_path
 
     def _request(
         self,
@@ -190,7 +197,7 @@ class MemoryMcpServer:
                 if raw_max <= 0:
                     return _tool_result(req_id, "max_tokens must be positive", is_error=True)
                 body["max_tokens"] = raw_max
-            result = self._request("POST", "/recall", body)
+            result = self._request("POST", self._endpoint("/recall", "/broker/memory/recall"), body)
             text = result.get("reply") or json.dumps(result, ensure_ascii=False)
             return _tool_result(req_id, text, is_error="error" in result)
 
@@ -202,19 +209,27 @@ class MemoryMcpServer:
             }
             if "context" in arguments:
                 body["context"] = arguments["context"]
-            result = self._request("POST", "/retain", body)
+            result = self._request("POST", self._endpoint("/retain", "/broker/memory/retain"), body)
             text = result.get("reply") or json.dumps(result, ensure_ascii=False)
             return _tool_result(req_id, text, is_error="error" in result)
 
         if name == "memory_promote":
             body = {"chat_id": self.chat_id, "message": arguments.get("fact", "")}
-            result = self._request("POST", "/promote", body)
+            result = self._request(
+                "POST", self._endpoint("/promote", "/broker/memory/promote"), body
+            )
             text = result.get("reply") or json.dumps(result, ensure_ascii=False)
             return _tool_result(req_id, text, is_error="error" in result)
 
         if name == "memory_status":
             encoded_chat_id = quote(self.chat_id, safe="")
-            result = self._request("GET", f"/status/{encoded_chat_id}")
+            result = self._request(
+                "GET",
+                self._endpoint(
+                    f"/status/{encoded_chat_id}",
+                    f"/broker/memory/status/{encoded_chat_id}",
+                ),
+            )
             text = json.dumps(result, ensure_ascii=False, indent=2)
             return _tool_result(req_id, text, is_error="error" in result)
 

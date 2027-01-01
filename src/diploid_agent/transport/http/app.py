@@ -21,6 +21,7 @@ from diploid_agent.runtime.agent_runtime import AgentRuntime
 from diploid_agent.transport.base import OutboundMessage, RuntimeAPI, Transport
 from diploid_agent.transport.command_handler import CommandHandler
 from diploid_agent.transport.http.routes import (
+    register_broker,
     register_chat,
     register_config,
     register_cron,
@@ -136,6 +137,7 @@ def create_app(
                 detail="Invalid or missing X-API-Key",
             )
 
+    register_broker(app, runtime, command_handler, config)
     register_health(app, runtime, command_handler, config, _require_api_key)
     register_cron(app, runtime, command_handler, config, _require_api_key)
     register_events(app, runtime, command_handler, _require_api_key)

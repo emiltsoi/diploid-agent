@@ -408,7 +408,10 @@ class AgentRuntime(RuntimeAPI):
         # Ingress handlers for pluggable transport protocols (e.g. mesh).
         self._ingress_handlers: dict[str, IngressHandler] = {}
 
-        self.mcp = McpManager(config)
+        from diploid_agent.harness_broker import HarnessBrokerCredentialIssuer
+
+        self.broker_credentials = HarnessBrokerCredentialIssuer()
+        self.mcp = McpManager(config, broker_issuer=self.broker_credentials)
         self.skills = SkillManager(
             personas_root=Path(self.config.persona.profile_root).parent,
             shared_root=self.config.harness.skills.shared_root,
@@ -1253,6 +1256,10 @@ class AgentRuntime(RuntimeAPI):
     def memory(self, chat_id: str) -> str:
         """Return the per-chat memory content."""
         return self._actions.memory(chat_id)
+
+    def memory_stats(self, chat_id: str) -> dict[str, Any]:
+        """Return backend statistics for one chat memory namespace."""
+        return self._memory_manager(chat_id).stats()
 
     def summarize(self, chat_id: str) -> ChatResult:
         """Trigger a manual summarization for a chat."""

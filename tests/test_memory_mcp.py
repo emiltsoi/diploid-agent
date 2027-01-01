@@ -272,3 +272,53 @@ def test_memory_mcp_guards_invalid_types_and_notifications(monkeypatch) -> None:
     assert "max_tokens" in responses[3]["result"]["content"][0]["text"]
     assert responses[4]["result"]["isError"] is True
     assert "max_tokens" in responses[4]["result"]["content"][0]["text"]
+
+
+@respx.mock
+def test_memory_mcp_prefers_broker_token_and_routes(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DIPLOID_HARNESS_BROKER_TOKEN", "broker-token-123")
+    monkeypatch.setenv("HARNESS_API_KEY", "general-key")
+    legacy = respx.post("http://127.0.0.1:4003/recall").mock(
+        return_value=Response(200, json={"reply": "legacy"})
+    )
+    broker = respx.post("http://127.0.0.1:4003/broker/memory/recall").mock(
+        return_value=Response(200, json={"reply": "broker"})
+    )
+    responses = _exchange(
+        monkeypatch,
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "memory_recall", "arguments": {"query": "x"}},
+            }
+        ],
+    )
+    assert broker.called
+    assert not legacy.called
+    assert broker.calls[0].request.headers["X-Broker-Token"] == "broker-token-123"
+    assert "X-API-Key" not in broker.calls[0].request.headers
+    assert "broker" in responses[0]["result"]["content"][0]["text"]
+
+
+@respx.mock
+def test_memory_mcp_broker_status_uses_memory_broker_route(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DIPLOID_HARNESS_BROKER_TOKEN", "broker-token-123")
+    route = respx.get("http://127.0.0.1:4003/broker/memory/status/chat-1").mock(
+        return_value=Response(200, json={"backend": "file"})
+    )
+    responses = _exchange(
+        monkeypatch,
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "memory_status", "arguments": {}},
+            }
+        ],
+    )
+    assert route.called
+    assert route.calls[0].request.headers["X-Broker-Token"] == "broker-token-123"
+    assert not responses[0]["result"]["isError"]

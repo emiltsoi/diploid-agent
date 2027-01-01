@@ -1,5 +1,6 @@
 """HTTP route registration functions."""
 
+from .broker import register_broker
 from .chat import register_chat
 from .config import register_config
 from .cron import register_cron
@@ -17,6 +18,7 @@ from .state import register_state
 from .webhook import register_webhook
 
 __all__ = [
+    "register_broker",
     "register_chat",
     "register_config",
     "register_cron",

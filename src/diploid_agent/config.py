@@ -43,7 +43,9 @@ class Secrets(BaseModel):
 
 
 _AGY_MCP_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_AGY_MCP_HARNESS_ENV_KEYS = {"HARNESS_URL", "HARNESS_API_KEY"}
+AGY_HARNESS_BROKER_TOKEN_ENV = "DIPLOID_HARNESS_BROKER_TOKEN"
+_AGY_MCP_HARNESS_ENV_KEYS = {"HARNESS_URL", "HARNESS_API_KEY", AGY_HARNESS_BROKER_TOKEN_ENV}
+_AGY_MESH_RUNTIME_TOOLS = frozenset({"mesh_send", "mesh_status", "mesh_list", "mesh_thread"})
 
 AgyMcpTrustClass = Literal[
     "t0-ephemeral",
@@ -51,6 +53,8 @@ AgyMcpTrustClass = Literal[
     "t2-trusted-persistent",
     "t3-high-trust-persistent",
 ]
+AgyHarnessCredentialScope = Literal["memory", "mesh-runtime"]
+
 AgyMcpCapabilityClass = Literal[
     "local-read",
     "local-write",
@@ -214,6 +218,7 @@ class AgyMcpServerGrantConfig(BaseModel):
     env_allowlist: list[str] = Field(default_factory=list)
     allow_harness_url: bool = False
     allow_harness_api_key: bool = False
+    harness_credential_scopes: list[AgyHarnessCredentialScope] = Field(default_factory=list)
     accept_unsandboxed_child: bool = False
     child_containment: AgyMcpChildContainmentConfig = Field(
         default_factory=AgyMcpChildContainmentConfig
@@ -292,6 +297,17 @@ class AgyMcpServerGrantConfig(BaseModel):
                 raise ValueError("agy MCP harness env keys require their explicit boolean grants")
         return v
 
+    @field_validator("harness_credential_scopes")
+    @classmethod
+    def _validate_harness_credential_scopes(
+        cls, v: list[AgyHarnessCredentialScope]
+    ) -> list[AgyHarnessCredentialScope]:
+        if len(set(v)) != len(v):
+            raise ValueError("agy MCP harness_credential_scopes must not contain duplicates")
+        if len(v) > 1:
+            raise ValueError("agy MCP v1 grants may carry at most one harness credential scope")
+        return v
+
     @field_validator("request_timeout_s")
     @classmethod
     def _validate_request_timeout(cls, v: float | None) -> float | None:
@@ -333,6 +349,18 @@ class AgyMcpServerGrantConfig(BaseModel):
         containment_explicit = "child_containment" in self.model_fields_set
         containment = self.child_containment
         capabilities = set(self.capability_classes)
+
+        if self.harness_credential_scopes:
+            if self.transport != "stdio" or self.child_containment.backend != "seatbelt":
+                raise ValueError(
+                    "agy MCP harness credential scopes require seatbelt-backed stdio containment"
+                )
+            if self.harness_credential_scopes[0] == "mesh-runtime" and (
+                not self.tools or any(tool not in _AGY_MESH_RUNTIME_TOOLS for tool in self.tools)
+            ):
+                raise ValueError(
+                    "mesh-runtime credential grants allow only mesh_send, mesh_status, mesh_list, and mesh_thread"
+                )
 
         if "*" in self.tools:
             raise ValueError(
@@ -604,6 +632,7 @@ class AgyMcpPolicyConfig(BaseModel):
                     "env_allowlist_sha256": _canonical_sha256(sorted(grant.env_allowlist)),
                     "allow_harness_url": grant.allow_harness_url,
                     "allow_harness_api_key": grant.allow_harness_api_key,
+                    "harness_credential_scopes": list(grant.harness_credential_scopes),
                     "request_timeout_present": grant.request_timeout_s is not None,
                     "tool_timeouts_count": len(grant.tool_timeouts),
                     "launch_pins": {
@@ -1872,6 +1901,17 @@ def _validate_enabled_operator_permissions(config: Config) -> None:
     _validate_operator_audit_path(config)
 
 
+def _validate_scoped_broker_loopback(config: Config) -> None:
+    """Scoped broker bearer routes must never be exposed off-loopback."""
+    substrate = config.engine.substrate
+    policy = substrate.mcp_policy
+    if policy is None or not any(grant.harness_credential_scopes for grant in policy.grants):
+        return
+    listen_host = (config.harness.listen_host or "").strip().strip("[]")
+    if listen_host not in {"127.0.0.1", "::1", "localhost"}:
+        raise ValueError("agy MCP scoped broker credentials require loopback listen_host")
+
+
 class HarnessConfig(BaseModel):
     sessions_root: Path = Path("sessions")
     session_store_path: Path = Path("sessions.jsonl")
@@ -2002,6 +2042,7 @@ class Config(BaseModel):
 
     @model_validator(mode="after")
     def _validate_operator_permissions_when_enabled(self) -> Config:
+        _validate_scoped_broker_loopback(self)
         _validate_enabled_operator_permissions(self)
         return self
 
