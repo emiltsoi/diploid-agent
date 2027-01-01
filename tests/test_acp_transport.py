@@ -802,6 +802,14 @@ def test_run_background_does_not_clobber_foreground_inflight_or_health() -> None
     try:
         fg_thread.start()
         assert fg_entered.wait(timeout=2.0)
+        # The coroutine can begin before the submitting thread has registered
+        # foreground in-flight state. Wait for that registration explicitly so
+        # this test verifies the race-free invariant rather than scheduler timing.
+        import time
+
+        registration_deadline = time.monotonic() + 2.0
+        while transport._inflight_future is None and time.monotonic() < registration_deadline:
+            time.sleep(0.01)
         fg_future = transport._inflight_future
         fg_deadline = transport._inflight_deadline
         assert fg_future is not None
