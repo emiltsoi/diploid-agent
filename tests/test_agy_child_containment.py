@@ -254,6 +254,41 @@ def test_network_none_denies_loopback_and_literal_localhost_endpoint_allows(tmp_
         thread.join(timeout=1)
 
 
+def test_localhost_hostname_resolution_inside_strict_profile(tmp_path: Path) -> None:
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    stopping = False
+
+    def accept() -> None:
+        while not stopping:
+            try:
+                listener.settimeout(0.2)
+                conn, _ = listener.accept()
+                conn.close()
+            except OSError:
+                pass
+
+    thread = threading.Thread(target=accept, daemon=True)
+    thread.start()
+    code = (
+        "import socket\n"
+        f"try:\n s=socket.create_connection(('localhost',{port}),timeout=2); print('open'); s.close()\n"
+        "except Exception as e: print(type(e).__name__)"
+    )
+    try:
+        endpoint_config = AgyMcpChildContainmentConfig(
+            python_runtime=True, network="endpoints", endpoints=[f"localhost:{port}"]
+        )
+        _, _, resolved = _python_probe(tmp_path / "resolved", code, endpoint_config)
+        assert resolved.stdout.strip() == "open"
+    finally:
+        stopping = True
+        listener.close()
+        thread.join(timeout=1)
+
+
 def test_numeric_and_non_loopback_endpoints_fail_closed(tmp_path: Path) -> None:
     for endpoint in ("127.0.0.1:443", "192.0.2.1:443", "example.test:443"):
         with pytest.raises(ValueError, match="only literal localhost"):
@@ -263,6 +298,97 @@ def test_numeric_and_non_loopback_endpoints_fail_closed(tmp_path: Path) -> None:
                     python_runtime=True, network="endpoints", endpoints=[endpoint]
                 ),
             )
+
+
+@pytest.mark.parametrize("key", ["HARNESS_URL", "HARNESS_API_KEY"])
+def test_https_outbound_rejects_harness_env(tmp_path: Path, key: str) -> None:
+    with pytest.raises(ValueError, match="require child network=harness or endpoints"):
+        _render(
+            tmp_path / key.lower(),
+            env={key: "fixture"},
+            config=AgyMcpChildContainmentConfig(
+                python_runtime=True,
+                network="https-outbound",
+            ),
+        )
+
+
+def test_https_outbound_emits_remote_tcp_443(tmp_path: Path) -> None:
+    _, rendered = _render(
+        tmp_path / "https-outbound",
+        config=AgyMcpChildContainmentConfig(
+            python_runtime=True,
+            network="https-outbound",
+        ),
+    )
+
+    profile_text = Path(rendered.spec_entry["profile_path"]).read_text()
+    assert '(remote tcp "*:443")' in profile_text
+
+
+def test_peer_endpoints_accept_literal_ipv4_and_emit_remote_tcp(tmp_path: Path) -> None:
+    _, rendered = _render(
+        tmp_path / "peer-ok",
+        config=AgyMcpChildContainmentConfig(
+            python_runtime=True,
+            network="endpoints",
+            endpoints=["localhost:8646"],
+            peer_endpoints=["192.0.2.10:4003"],
+        ),
+    )
+
+    profile_text = Path(rendered.spec_entry["profile_path"]).read_text()
+    assert '(remote tcp "localhost:8646")' in profile_text
+    assert '(remote tcp "*:4003")' in profile_text
+
+
+def test_peer_endpoints_reject_hostnames_and_non_endpoints_network(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(ValueError, match="literal IPv4"):
+        _render(
+            tmp_path / "peer-hostname",
+            config=AgyMcpChildContainmentConfig(
+                python_runtime=True,
+                network="endpoints",
+                peer_endpoints=["peer.local:4003"],
+            ),
+        )
+    with pytest.raises(ValueError, match="peer_endpoints require network=endpoints"):
+        AgyMcpChildContainmentConfig(
+            python_runtime=True,
+            network="harness",
+            peer_endpoints=["192.0.2.10:4003"],
+        )
+
+
+def test_harness_env_allowed_under_endpoints_when_endpoint_declared(
+    tmp_path: Path,
+) -> None:
+    _, rendered = _render(
+        tmp_path / "harness-ok",
+        env={
+            "HARNESS_URL": "http://localhost:4005",
+            "HARNESS_API_KEY": "key",
+        },
+        config=AgyMcpChildContainmentConfig(
+            python_runtime=True,
+            network="endpoints",
+            endpoints=["localhost:4005", "localhost:8646"],
+        ),
+    )
+    assert rendered.env["HARNESS_API_KEY"] == "key"
+
+    with pytest.raises(ValueError, match="not declared in child containment"):
+        _render(
+            tmp_path / "harness-undeclared",
+            env={"HARNESS_URL": "http://localhost:9999"},
+            config=AgyMcpChildContainmentConfig(
+                python_runtime=True,
+                network="endpoints",
+                endpoints=["localhost:4005"],
+            ),
+        )
 
 
 def test_harness_env_network_coherence_fails_closed(tmp_path: Path) -> None:

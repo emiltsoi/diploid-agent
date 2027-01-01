@@ -82,6 +82,7 @@ class SubstrateHome:
     state_layout: AgyStateLayout
     containment: Literal["sandbox-exec", "none"] = "sandbox-exec"
     writable_roots: tuple[AgyWritableRoot, ...] | list[AgyWritableRoot] | None = None
+    extra_writable_paths: tuple[Path, ...] | list[str | Path] | None = None
     path_env: str = _SAFE_POSIX_PATH
     operator_home_dir: Path = field(init=False, repr=False)
 
@@ -115,6 +116,7 @@ class SubstrateHome:
             raise ValueError("substrate home PATH allowlist value is invalid")
 
         object.__setattr__(self, "writable_roots", self._validate_writable_roots())
+        object.__setattr__(self, "extra_writable_paths", self._validate_extra_writable_paths())
 
     def _validate_writable_roots(self) -> tuple[AgyWritableRoot, ...]:
         required: tuple[AgyWritableRoot, ...] = (
@@ -137,6 +139,20 @@ class SubstrateHome:
                 f"agy {self.state_layout} containment requires exactly: {required_text}"
             )
         return tuple(value for value in _WRITABLE_ROOT_ORDER if value in values)
+
+    def _validate_extra_writable_paths(self) -> tuple[Path, ...]:
+        resolved_paths: list[Path] = []
+        for raw_path in self.extra_writable_paths or []:
+            candidate = Path(raw_path).expanduser()
+            if not candidate.is_absolute():
+                raise ValueError("agy extra writable paths must be absolute")
+            if candidate.is_symlink():
+                raise ValueError("agy extra writable paths must not be symlinks")
+            resolved = candidate.resolve()
+            if resolved in resolved_paths:
+                raise ValueError("agy extra writable paths must resolve distinctly")
+            resolved_paths.append(resolved)
+        return tuple(resolved_paths)
 
     @property
     def home_dir(self) -> Path:
@@ -229,6 +245,7 @@ class SubstrateHome:
         writable_paths: list[Path] = []
         for root in self.writable_roots:
             writable_paths.extend(self._writable_root_paths(root))
+        writable_paths.extend(self.extra_writable_paths)
         allowed = "\n".join(f"  (subpath {_seatbelt_string(str(path))})" for path in writable_paths)
         return (
             "(version 1)\n"

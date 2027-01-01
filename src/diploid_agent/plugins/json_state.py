@@ -10,6 +10,7 @@ from typing import Any
 from diploid_agent.config import PluginConfig
 from diploid_agent.plugins.base import StatePlugin
 from diploid_agent.runtime.plugin_runtime import PluginRuntime
+from diploid_agent.text import trim_to_boundary
 
 # Match only escaped braces or simple flat identifier placeholders so templates
 # can never trigger attribute/index traversal (e.g. ``{x.__class__}``).
@@ -84,5 +85,5 @@ class JsonStatePlugin(StatePlugin):
         if missing:
             return None
         if max_chars is not None and len(block) > max_chars:
-            block = block[:max_chars]
+            block = trim_to_boundary(block, max_chars)
         return block or None

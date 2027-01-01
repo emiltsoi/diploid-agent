@@ -29,6 +29,7 @@ from diploid_agent.acp_client.substrate import (
 from diploid_agent.config import EngineConfig
 from diploid_agent.context_window import ContextWindowResolution, resolve_context_window
 from diploid_agent.engine.base import AgentEngine, TurnRequest, TurnResult
+from diploid_agent.lanes import LANE_UNKNOWN, LaneClass
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +77,8 @@ class AcpEngine(AgentEngine):
         lifecycle_log: AcpLifecycleLog | None = None,
         substrate: SubstrateProfile | None = None,
         on_session_model: Callable[[str, str, list[str]], None] | None = None,
+        operator_permission_bridge: Any | None = None,
+        harness_api_key: str | None = None,
     ) -> None:
         self.config = config
         self.metrics = metrics
@@ -88,6 +91,8 @@ class AcpEngine(AgentEngine):
                 auth_method=config.substrate.auth_method,
                 mcp_policy=config.substrate.mcp_policy,
                 read_file_allowlist=config.substrate.read_file_allowlist,
+                write_file_allowlist=config.substrate.write_file_allowlist,
+                harness_api_key=harness_api_key,
             )
             if config.substrate.kind == "agy"
             else default_substrate_profile()
@@ -141,6 +146,7 @@ class AcpEngine(AgentEngine):
             on_service_restart=on_service_restart,
             lifecycle_log=lifecycle_log,
             on_session_model=on_session_model,
+            operator_permission_bridge=operator_permission_bridge,
         )
 
     def _to_result(self, result: AcpPromptResult) -> TurnResult:
@@ -167,6 +173,7 @@ class AcpEngine(AgentEngine):
         soft_timeout: float | None = None,
         timeout: float | None = None,
         chat_id: str | None = None,
+        lane_class: LaneClass = LANE_UNKNOWN,
         background: bool = False,
         on_chunk: Callable[[str], None] | None = None,
         on_update: Callable[[dict[str, Any]], None] | None = None,
@@ -182,6 +189,7 @@ class AcpEngine(AgentEngine):
             soft_timeout=soft_timeout,
             timeout=timeout,
             chat_id=chat_id,
+            lane_class=lane_class,
             background=background,
             on_chunk=on_chunk,
             on_update=on_update,
@@ -196,6 +204,8 @@ class AcpEngine(AgentEngine):
         model: str | None = None,
         soft_timeout: float | None = None,
         timeout: float | None = None,
+        chat_id: str | None = None,
+        lane_class: LaneClass = LANE_UNKNOWN,
         background: bool = False,
         on_chunk: Callable[[str], None] | None = None,
         on_update: Callable[[dict[str, Any]], None] | None = None,
@@ -210,6 +220,8 @@ class AcpEngine(AgentEngine):
             model=model,
             soft_timeout=soft_timeout,
             timeout=timeout,
+            chat_id=chat_id,
+            lane_class=lane_class,
             background=background,
             on_chunk=on_chunk,
             on_update=on_update,
@@ -237,6 +249,7 @@ class AcpEngine(AgentEngine):
                 soft_timeout=request.soft_timeout,
                 timeout=request.timeout,
                 chat_id=request.chat_id,
+                lane_class=request.lane_class,
                 background=request.background,
                 on_chunk=on_chunk,
                 on_update=on_update,
@@ -249,6 +262,8 @@ class AcpEngine(AgentEngine):
                 model=request.model,
                 soft_timeout=request.soft_timeout,
                 timeout=request.timeout,
+                chat_id=request.chat_id,
+                lane_class=request.lane_class,
                 background=request.background,
                 on_chunk=on_chunk,
                 on_update=on_update,

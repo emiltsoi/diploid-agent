@@ -9,6 +9,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
+from diploid_agent.lanes import LANE_FOREGROUND_CHAT
 from diploid_agent.models import ChatResult
 from diploid_agent.runtime.outbox import _is_telegram_chat_id
 from diploid_agent.transport.command_handler import _coerce_chat_result
@@ -147,6 +148,7 @@ class TurnWorker(threading.Thread):
                     reply_to_is_bot=chat_input.reply_to_is_bot,
                     reply_to_message_id=chat_input.reply_to_message_id,
                     notify=False,
+                    lane_class=LANE_FOREGROUND_CHAT,
                 )
                 return {
                     "reply": getattr(result, "reply", ""),

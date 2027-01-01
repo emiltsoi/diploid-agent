@@ -33,7 +33,12 @@ BRIDGE_AUTH_HEADER = "X-Diploid-Mcp-Bridge-Token"
 _MAX_POST_BYTES = 8 * 1024 * 1024
 _POLICY_DENY_CODE = -32040
 _LIFECYCLE_REQUEST_METHODS = {"initialize", "ping"}
-_LIFECYCLE_NOTIFICATION_METHODS = {"notifications/initialized", "notifications/cancelled"}
+_LIFECYCLE_NOTIFICATION_METHODS = {
+    "notifications/initialized",
+    "notifications/cancelled",
+    "notifications/roots/list_changed",
+    "notifications/progress",
+}
 
 
 class DuplicateMcpRequestIdError(RuntimeError):

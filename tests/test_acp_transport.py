@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -712,6 +713,50 @@ def test_reader_skips_non_dict_and_treats_null_id_as_notification() -> None:
     assert len(routed_updates) == 1
     assert len(handled_requests) == 1
     assert handled_requests[0]["id"] == 1
+
+
+def test_real_short_lived_child_eof_invalidates_generation_once() -> None:
+    class _Bridge:
+        def __init__(self) -> None:
+            self.cancelled: list[int] = []
+            self.finalized: list[int] = []
+
+        def cancel_transport_generation(self, generation: int) -> None:
+            self.cancelled.append(generation)
+
+        def finalize_transport_generation(self, generation: int) -> None:
+            self.finalized.append(generation)
+
+    async def run() -> list[int]:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "pass",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
+        assert proc.returncode == 0
+
+        bridge = _Bridge()
+        transport = AcpTransport(FakeClient(), operator_permission_bridge=bridge)
+        transport.generation = 7
+        transport._proc = proc
+        transport._reader_task = asyncio.create_task(transport._reader())
+        transport._reader_task.add_done_callback(transport._on_reader_done)
+        transport._stderr_task = asyncio.create_task(transport._stderr_drain())
+        transport._stderr_task.add_done_callback(transport._on_drain_done)
+
+        await asyncio.wait_for(transport._reader_task, timeout=2.0)
+        await asyncio.wait_for(transport._stderr_task, timeout=2.0)
+        for _ in range(100):
+            if bridge.cancelled:
+                break
+            await asyncio.sleep(0.01)
+        return bridge.cancelled
+
+    assert asyncio.run(run()) == [7]
 
 
 def test_run_background_does_not_clobber_foreground_inflight_or_health() -> None:

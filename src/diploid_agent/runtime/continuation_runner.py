@@ -25,6 +25,7 @@ from diploid_agent._compat import kill_process_tree, safe_dir_name, subprocess_s
 from diploid_agent.acp_client.utils import _normalize_model, _resolve_agent_bin
 from diploid_agent.config import Config
 from diploid_agent.engine import TurnRequest
+from diploid_agent.lanes import LANE_CONTINUATION_OR_RESUMED
 from diploid_agent.models import WakeEvent
 from diploid_agent.runtime.continuation_journal import ContinuationJournal
 from diploid_agent.runtime.continuation_probes import CONTINUATION_PROBE_NAMES
@@ -808,6 +809,7 @@ class ContinuationRunner:
                     soft_timeout=soft_timeout,
                     timeout=hard_timeout,
                     chat_id=row.chat_id,
+                    lane_class=LANE_CONTINUATION_OR_RESUMED,
                     background=True,
                 )
             )

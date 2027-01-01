@@ -1,6 +1,9 @@
 """Tests for configuration loading."""
 
 import json
+import os
+import shutil
+import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -13,6 +16,7 @@ from diploid_agent.config import (
     AgyMcpPolicyConfig,
     AgyMcpServerGrantConfig,
     Config,
+    OperatorPermissionsConfig,
     PersonaConfig,
     SubstrateConfig,
     TelegramConfig,
@@ -477,6 +481,7 @@ def test_agy_mcp_stdio_grant_seatbelt_rejects_unsandboxed_acceptance() -> None:
     "containment",
     [
         {"backend": "none", "network": "endpoints", "endpoints": ["localhost:8900"]},
+        {"backend": "none", "network": "endpoints", "peer_endpoints": ["192.0.2.10:4003"]},
         {"backend": "none", "read_roots": ["/tmp"]},
         {"backend": "none", "write_roots": ["/tmp"]},
         {"backend": "none", "python_runtime": True},
@@ -662,6 +667,12 @@ def test_agy_mcp_t1_accepts_only_contained_stdio_local_read() -> None:
     [
         {"child_containment": {"backend": "none"}, "accept_unsandboxed_child": True},
         {"child_containment": {"network": "endpoints", "endpoints": ["localhost:8900"]}},
+        {
+            "child_containment": {
+                "network": "endpoints",
+                "peer_endpoints": ["192.0.2.10:4003"],
+            }
+        },
         {"child_containment": {"write_roots": ["/tmp"]}, "capability_classes": ["local-write"]},
         {"allow_harness_api_key": True},
     ],
@@ -784,6 +795,24 @@ def test_agy_mcp_direct_http_capability_restrictions() -> None:
         allow_unfiltered_http=True,
     )
     assert grant.transport == "http"
+
+
+def test_agy_mcp_policy_evidence_summary_counts_peer_endpoints() -> None:
+    grant = AgyMcpServerGrantConfig(
+        **_seatbelt_stdio_grant_kwargs(
+            child_containment={
+                "network": "endpoints",
+                "endpoints": ["localhost:4005"],
+                "peer_endpoints": ["192.0.2.10:4003"],
+            }
+        )
+    )
+    policy = AgyMcpPolicyConfig(trust_class="t3-high-trust-persistent", grants=[grant])
+
+    containment = policy.evidence_summary()["grants"][0]["child_containment"]
+
+    assert containment["endpoint_count"] == 1
+    assert containment["peer_endpoint_count"] == 1
 
 
 def test_agy_mcp_policy_digest_and_evidence_summary_are_privacy_minimized() -> None:
@@ -1173,3 +1202,819 @@ def test_config_load_rejects_non_dict_harness_or_telegram(
     config_path.write_text(yaml.safe_dump(payload), encoding="utf-8")
     with pytest.raises(ValueError, match=match):
         Config.load(config_path)
+
+
+def _write_operator_permissions_config(
+    tmp_path: Path,
+    monkeypatch: Any,
+    operator_permissions: dict[str, Any] | None,
+    *,
+    secrets_text: str | None = None,
+    harness_overrides: dict[str, Any] | None = None,
+    engine_overrides: dict[str, Any] | None = None,
+) -> Path:
+    for key in ("WINDSURF_API_KEY", "HARNESS_API_KEY", "ACP_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    if secrets_text is not None:
+        (tmp_path / "secrets.env").write_text(secrets_text, encoding="utf-8")
+
+    harness_data: dict[str, Any] = {
+        "sessions_root": str(tmp_path / "sessions"),
+        "session_store_path": str(tmp_path / "sessions.jsonl"),
+    }
+    harness_data.update(harness_overrides or {})
+    if operator_permissions is not None:
+        harness_data["operator_permissions"] = operator_permissions
+    engine_data: dict[str, Any] = {
+        "bin": "/bin/devin",
+        "substrate": {
+            "kind": "agy",
+            "seat_root": str(tmp_path / "seat"),
+            "state_layout": "isolated-seat",
+        },
+    }
+    engine_data.update(engine_overrides or {})
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "diploid": engine_data,
+                "persona": {"name": "test-pilot", "profile_root": str(tmp_path / "profile")},
+                "harness": harness_data,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return config_path
+
+
+def test_operator_permissions_defaults_disabled_and_store_adjacent(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    config_path = _write_operator_permissions_config(tmp_path, monkeypatch, None)
+
+    config = Config.load(config_path)
+    operator_permissions = config.harness.operator_permissions
+
+    assert operator_permissions.enabled is False
+    assert operator_permissions.backend == "telegram"
+    assert operator_permissions.request_ttl_seconds == 180.0
+    assert operator_permissions.max_pending_per_chat == 1
+    assert operator_permissions.repeat_suppression_seconds == 600.0
+    assert operator_permissions.dynamic_read_file is False
+    assert operator_permissions.operator_chat_id == 0
+    assert operator_permissions.operator_user_id == 0
+    assert operator_permissions.protected_paths == []
+    assert operator_permissions.audit_path == tmp_path / "permission-events.jsonl"
+    assert not operator_permissions.audit_path.exists()
+
+
+def test_operator_permissions_disabled_skips_operator_and_audit_validation(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    audit_path = tmp_path / "missing-parent" / "permission-events.jsonl"
+    config_path = _write_operator_permissions_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "enabled": False,
+            "operator_chat_id": 0,
+            "operator_user_id": 0,
+            "audit_path": str(audit_path),
+            "protected_paths": ["relative-path"],
+        },
+    )
+
+    config = Config.load(config_path)
+
+    assert config.harness.operator_permissions.operator_chat_id == 0
+    assert config.harness.operator_permissions.protected_paths == ["relative-path"]
+    assert not audit_path.parent.exists()
+
+
+def test_operator_identity_lives_in_merged_harness_config_slice(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Runtime and poller share Config.load(...).harness.operator_permissions."""
+    config_path = _write_operator_permissions_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "enabled": True,
+            "operator_chat_id": 111,
+            "operator_user_id": 222,
+        },
+        secrets_text="HARNESS_API_KEY=test-key\n",
+    )
+
+    config = Config.load(config_path)
+
+    assert config.harness.operator_permissions.operator_chat_id == 111
+    assert config.harness.operator_permissions.operator_user_id == 222
+    assert config.secrets is not None
+    assert config.secrets.harness_api_key == "test-key"
+    assert (
+        config.harness.operator_permissions.audit_path
+        == (tmp_path / "permission-events.jsonl").resolve()
+    )
+
+
+@pytest.mark.parametrize("zero_field", ["operator_chat_id", "operator_user_id"])
+def test_operator_permissions_enabled_rejects_zero_operator_ids(
+    tmp_path: Path, monkeypatch: Any, zero_field: str
+) -> None:
+    operator_permissions = {
+        "enabled": True,
+        "operator_chat_id": 111,
+        "operator_user_id": 222,
+    }
+    operator_permissions[zero_field] = 0
+    config_path = _write_operator_permissions_config(
+        tmp_path,
+        monkeypatch,
+        operator_permissions,
+        secrets_text="HARNESS_API_KEY=test-key\n",
+    )
+
+    with pytest.raises(ValueError, match=f"{zero_field} must be nonzero"):
+        Config.load(config_path)
+
+
+@pytest.mark.parametrize(
+    "secrets_text",
+    [None, "", "HARNESS_API_KEY=   \n"],
+)
+def test_operator_permissions_enabled_rejects_missing_or_empty_api_key(
+    tmp_path: Path, monkeypatch: Any, secrets_text: str | None
+) -> None:
+    config_path = _write_operator_permissions_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "enabled": True,
+            "operator_chat_id": 111,
+            "operator_user_id": 222,
+        },
+        secrets_text=secrets_text,
+    )
+
+    with pytest.raises(ValueError, match="non-empty HARNESS_API_KEY"):
+        Config.load(config_path)
+
+
+def test_operator_permissions_validation_error_does_not_echo_secrets(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    secret = "operator-permissions-test-canary"
+    config_path = _write_operator_permissions_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "enabled": True,
+            "operator_chat_id": 0,
+            "operator_user_id": 222,
+        },
+        secrets_text=f"HARNESS_API_KEY={secret}\n",
+    )
+
+    with pytest.raises(ValueError, match="operator_chat_id must be nonzero") as excinfo:
+        Config.load(config_path)
+    assert secret not in str(excinfo.value)
+
+
+def test_operator_permissions_enabled_rejects_audit_path_inside_agent_writable_root(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    seat_root = tmp_path / "seat"
+    config_path = _write_operator_permissions_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "enabled": True,
+            "operator_chat_id": 111,
+            "operator_user_id": 222,
+            "audit_path": str(seat_root / "workspace" / "permission-events.jsonl"),
+        },
+        secrets_text="HARNESS_API_KEY=test-key\n",
+        engine_overrides={
+            "substrate": {
+                "kind": "agy",
+                "seat_root": str(seat_root),
+                "state_layout": "isolated-seat",
+            }
+        },
+    )
+
+    with pytest.raises(ValueError, match="outside agent-writable roots"):
+        Config.load(config_path)
+
+
+def _require_system_volumes_tmp_alias() -> Path:
+    alias = Path("/") / "System" / "Volumes" / "Data" / "private" / "tmp"
+    try:
+        if os.path.samefile(Path("/tmp"), alias):
+            return alias
+    except OSError:
+        pass
+    pytest.skip("macOS /tmp firmlink alias is unavailable on this host")
+
+
+def _firmlink_test_base() -> str:
+    return f"diploid-opperm-{uuid.uuid4().hex}"
+
+
+def test_operator_permissions_enabled_rejects_audit_path_inside_write_file_allowlist(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    write_root = tmp_path / "theia-writable"
+    config_path = _write_operator_permissions_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "enabled": True,
+            "operator_chat_id": 111,
+            "operator_user_id": 222,
+            "audit_path": str(write_root / "permission-events.jsonl"),
+        },
+        secrets_text="HARNESS_API_KEY=test-key\n",
+        engine_overrides={
+            "substrate": {
+                "kind": "agy",
+                "seat_root": str(tmp_path / "seat"),
+                "state_layout": "isolated-seat",
+                "write_file_allowlist": [str(write_root)],
+            }
+        },
+    )
+
+    with pytest.raises(ValueError, match="outside agent-writable roots"):
+        Config.load(config_path)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_operator_permissions_enabled_rejects_firmlink_alias_audit_path(
+    tmp_path: Path, monkeypatch: Any, reverse: bool
+) -> None:
+    system_tmp = _require_system_volumes_tmp_alias()
+    base = _firmlink_test_base()
+    tmp_base = Path("/tmp") / base
+    data_base = system_tmp / base
+    if reverse:
+        seat_root = data_base / "seat"
+        audit_path = tmp_base / "seat" / "workspace" / "permission-events.jsonl"
+    else:
+        seat_root = tmp_base / "seat"
+        audit_path = data_base / "seat" / "workspace" / "permission-events.jsonl"
+    config_path = _write_operator_permissions_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "enabled": True,
+            "operator_chat_id": 111,
+            "operator_user_id": 222,
+            "audit_path": str(audit_path),
+        },
+        secrets_text="HARNESS_API_KEY=test-key\n",
+        engine_overrides={
+            "substrate": {
+                "kind": "agy",
+                "seat_root": str(seat_root),
+                "state_layout": "isolated-seat",
+            }
+        },
+    )
+
+    try:
+        with pytest.raises(ValueError, match="outside agent-writable roots"):
+            Config.load(config_path)
+    finally:
+        shutil.rmtree(tmp_base, ignore_errors=True)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_operator_permissions_enabled_rejects_firmlink_alias_protected_paths(
+    tmp_path: Path, monkeypatch: Any, reverse: bool
+) -> None:
+    system_tmp = _require_system_volumes_tmp_alias()
+    base = _firmlink_test_base()
+    first = Path("/tmp") / base / "protected.txt"
+    second = system_tmp / base / "protected.txt"
+    protected_paths = [str(second), str(first)] if reverse else [str(first), str(second)]
+    config_path = _write_operator_permissions_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "enabled": True,
+            "operator_chat_id": 111,
+            "operator_user_id": 222,
+            "protected_paths": protected_paths,
+        },
+        secrets_text="HARNESS_API_KEY=test-key\n",
+    )
+
+    with pytest.raises(ValueError, match="protected_paths must resolve distinctly"):
+        Config.load(config_path)
+
+
+def test_operator_permissions_enabled_rejects_firmlink_alias_mcp_write_root(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    system_tmp = _require_system_volumes_tmp_alias()
+    base = _firmlink_test_base()
+    tmp_base = Path("/tmp") / base
+    write_root = tmp_base / "mcp-write"
+    audit_path = system_tmp / base / "mcp-write" / "permission-events.jsonl"
+    grant = {
+        "name": "fixture",
+        "purpose": "offline containment test",
+        "capability_classes": ["local-write"],
+        "command_pin": "/bin/fixture",
+        "args_pin": ["--fixture"],
+        "child_containment": {"write_roots": [str(write_root)]},
+    }
+    substrate = _operator_mcp_policy(grant)
+    substrate["seat_root"] = str(tmp_path / "seat")
+    config_path = _write_operator_permissions_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "enabled": True,
+            "operator_chat_id": 111,
+            "operator_user_id": 222,
+            "audit_path": str(audit_path),
+        },
+        secrets_text="HARNESS_API_KEY=test-key\n",
+        engine_overrides={"substrate": substrate},
+    )
+
+    try:
+        with pytest.raises(ValueError, match="outside agent-writable roots"):
+            Config.load(config_path)
+    finally:
+        shutil.rmtree(tmp_base, ignore_errors=True)
+
+
+def test_operator_permissions_enabled_rejects_firmlink_alias_mcp_child_runtime(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    system_tmp = _require_system_volumes_tmp_alias()
+    base = _firmlink_test_base()
+    tmp_base = Path("/tmp") / base
+    child_root = tmp_base / "mcp-child-runtime"
+    monkeypatch.setenv("DIPLOID_AGY_MCP_CHILD_ROOT", str(child_root))
+    audit_path = system_tmp / base / "mcp-child-runtime" / "seat" / "permission-events.jsonl"
+    grant = {
+        "name": "fixture",
+        "purpose": "offline containment test",
+        "capability_classes": ["local-read"],
+        "command_pin": "/bin/fixture",
+        "args_pin": ["--fixture"],
+    }
+    substrate = _operator_mcp_policy(grant)
+    substrate["seat_root"] = str(tmp_path / "seat")
+    config_path = _write_operator_permissions_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "enabled": True,
+            "operator_chat_id": 111,
+            "operator_user_id": 222,
+            "audit_path": str(audit_path),
+        },
+        secrets_text="HARNESS_API_KEY=test-key\n",
+        engine_overrides={"substrate": substrate},
+    )
+
+    try:
+        with pytest.raises(ValueError, match="outside agent-writable roots"):
+            Config.load(config_path)
+    finally:
+        shutil.rmtree(tmp_base, ignore_errors=True)
+
+
+def test_operator_permissions_enabled_rejects_firmlink_alias_shared_operator_gemini(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import pwd
+
+    system_tmp = _require_system_volumes_tmp_alias()
+    base = _firmlink_test_base()
+    tmp_base = Path("/tmp") / base
+    operator_home = tmp_base / "operator-home"
+
+    class _PasswdEntry:
+        pw_dir = str(operator_home)
+
+    monkeypatch.setattr(pwd, "getpwuid", lambda _uid: _PasswdEntry())
+    audit_path = system_tmp / base / "operator-home" / ".gemini" / "permission-events.jsonl"
+    config_path = _write_operator_permissions_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "enabled": True,
+            "operator_chat_id": 111,
+            "operator_user_id": 222,
+            "audit_path": str(audit_path),
+        },
+        secrets_text="HARNESS_API_KEY=test-key\n",
+        engine_overrides={
+            "substrate": {
+                "kind": "agy",
+                "seat_root": str(tmp_path / "seat"),
+                "state_layout": "shared-operator",
+            }
+        },
+    )
+
+    try:
+        with pytest.raises(ValueError, match="outside agent-writable roots"):
+            Config.load(config_path)
+    finally:
+        shutil.rmtree(tmp_base, ignore_errors=True)
+
+
+def test_operator_permissions_enabled_rejects_hard_linked_audit_file(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    audit_path = tmp_path / "permission-events.jsonl"
+    audit_path.write_text("", encoding="utf-8")
+    os.link(audit_path, tmp_path / "permission-events-link.jsonl")
+    config_path = _write_operator_permissions_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "enabled": True,
+            "operator_chat_id": 111,
+            "operator_user_id": 222,
+        },
+        secrets_text="HARNESS_API_KEY=test-key\n",
+    )
+
+    with pytest.raises(ValueError, match="must not be hard-linked"):
+        Config.load(config_path)
+
+
+def test_operator_permissions_enabled_rejects_case_variant_audit_path_inside_writable_root(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    seat_root = tmp_path / "SeatRootCase"
+    variant_root = Path(str(seat_root).replace("SeatRootCase", "seatrootcase"))
+    config_path = _write_operator_permissions_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "enabled": True,
+            "operator_chat_id": 111,
+            "operator_user_id": 222,
+            "audit_path": str(variant_root / "workspace" / "permission-events.jsonl"),
+        },
+        secrets_text="HARNESS_API_KEY=test-key\n",
+        engine_overrides={
+            "substrate": {
+                "kind": "agy",
+                "seat_root": str(seat_root),
+                "state_layout": "isolated-seat",
+            }
+        },
+    )
+
+    with pytest.raises(ValueError, match="outside agent-writable roots"):
+        Config.load(config_path)
+
+
+@pytest.mark.parametrize(
+    "substrate",
+    [
+        {"kind": "devin"},
+        {
+            "kind": "agy",
+            "seat_root": "SEAT_ROOT",
+            "state_layout": "isolated-seat",
+            "containment": "none",
+        },
+    ],
+)
+def test_operator_permissions_enabled_rejects_uncontained_or_nonagy_substrate(
+    tmp_path: Path, monkeypatch: Any, substrate: dict[str, Any]
+) -> None:
+    if substrate.get("seat_root") == "SEAT_ROOT":
+        substrate = {**substrate, "seat_root": str(tmp_path / "seat")}
+    config_path = _write_operator_permissions_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "enabled": True,
+            "operator_chat_id": 111,
+            "operator_user_id": 222,
+        },
+        secrets_text="HARNESS_API_KEY=test-key\n",
+        engine_overrides={"substrate": substrate},
+    )
+
+    with pytest.raises(ValueError, match="containment='sandbox-exec'"):
+        Config.load(config_path)
+
+
+def _operator_mcp_policy(grant: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "kind": "agy",
+        "seat_root": "SEAT_ROOT",
+        "state_layout": "isolated-seat",
+        "mcp_policy": {
+            "trust_class": "t2-trusted-persistent",
+            "grants": [grant],
+        },
+    }
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_operator_permissions_enabled_rejects_unsandboxed_stdio_mcp_child(
+    tmp_path: Path, monkeypatch: Any, enabled: bool
+) -> None:
+    grant = {
+        "name": "fixture",
+        "purpose": "offline containment test",
+        "capability_classes": ["local-read"],
+        "command_pin": "/bin/fixture",
+        "args_pin": ["--fixture"],
+        "accept_unsandboxed_child": True,
+        "child_containment": {"backend": "none"},
+    }
+    substrate = _operator_mcp_policy(grant)
+    substrate["seat_root"] = str(tmp_path / "seat")
+    config_path = _write_operator_permissions_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "enabled": enabled,
+            "operator_chat_id": 111 if enabled else 0,
+            "operator_user_id": 222 if enabled else 0,
+        },
+        secrets_text="HARNESS_API_KEY=test-key\n",
+        engine_overrides={"substrate": substrate},
+    )
+
+    if enabled:
+        with pytest.raises(ValueError, match="seatbelt child containment"):
+            Config.load(config_path)
+    else:
+        Config.load(config_path)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_operator_permissions_enabled_rejects_harness_api_key_injection(
+    tmp_path: Path, monkeypatch: Any, enabled: bool
+) -> None:
+    grant = {
+        "name": "fixture",
+        "purpose": "offline containment test",
+        "capability_classes": ["local-read"],
+        "command_pin": "/bin/fixture",
+        "args_pin": ["--fixture"],
+        "allow_harness_url": True,
+        "allow_harness_api_key": True,
+        "child_containment": {"network": "harness"},
+    }
+    substrate = _operator_mcp_policy(grant)
+    substrate["seat_root"] = str(tmp_path / "seat")
+    config_path = _write_operator_permissions_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "enabled": enabled,
+            "operator_chat_id": 111 if enabled else 0,
+            "operator_user_id": 222 if enabled else 0,
+        },
+        secrets_text="HARNESS_API_KEY=test-key\n",
+        engine_overrides={"substrate": substrate},
+    )
+
+    if enabled:
+        with pytest.raises(ValueError, match="forbids HARNESS_API_KEY injection"):
+            Config.load(config_path)
+    else:
+        Config.load(config_path)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_operator_permissions_enabled_rejects_direct_http_mcp_grants(
+    tmp_path: Path, monkeypatch: Any, enabled: bool
+) -> None:
+    grant = {
+        "name": "remote",
+        "purpose": "offline trust boundary test",
+        "transport": "http",
+        "capability_classes": ["local-read"],
+        "allow_unfiltered_http": True,
+    }
+    substrate = _operator_mcp_policy(grant)
+    substrate["seat_root"] = str(tmp_path / "seat")
+    config_path = _write_operator_permissions_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "enabled": enabled,
+            "operator_chat_id": 111 if enabled else 0,
+            "operator_user_id": 222 if enabled else 0,
+        },
+        secrets_text="HARNESS_API_KEY=test-key\n",
+        engine_overrides={"substrate": substrate},
+    )
+
+    if enabled:
+        with pytest.raises(ValueError, match="direct HTTP MCP"):
+            Config.load(config_path)
+    else:
+        Config.load(config_path)
+
+
+def test_operator_permissions_enabled_rejects_audit_path_inside_mcp_child_runtime(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    child_root = tmp_path / "agy-mcp-children"
+    monkeypatch.setenv("DIPLOID_AGY_MCP_CHILD_ROOT", str(child_root))
+    grant = {
+        "name": "fixture",
+        "purpose": "offline containment test",
+        "capability_classes": ["local-read"],
+        "command_pin": "/bin/fixture",
+        "args_pin": ["--fixture"],
+    }
+    substrate = _operator_mcp_policy(grant)
+    substrate["seat_root"] = str(tmp_path / "seat")
+    config_path = _write_operator_permissions_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "enabled": True,
+            "operator_chat_id": 111,
+            "operator_user_id": 222,
+            "audit_path": str(child_root / "seat" / "permission-events.jsonl"),
+        },
+        secrets_text="HARNESS_API_KEY=test-key\n",
+        engine_overrides={"substrate": substrate},
+    )
+
+    with pytest.raises(ValueError, match="outside agent-writable roots"):
+        Config.load(config_path)
+
+
+def test_operator_permissions_malformed_typed_secret_does_not_echo_value(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    config_path = _write_operator_permissions_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "enabled": True,
+            "operator_chat_id": 111,
+            "operator_user_id": 222,
+        },
+    )
+    data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    data["secrets"] = {"HARNESS_API_KEY": 123456789}
+    config_path.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+    with pytest.raises(TypeError, match="must be a string") as excinfo:
+        Config.load(config_path)
+    assert "123456789" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize("bad_value", [123456789, ["canary-list-secret"]])
+def test_operator_permissions_direct_config_malformed_secret_does_not_echo_value(
+    bad_value: Any,
+) -> None:
+    with pytest.raises(TypeError, match="secret values must be strings") as excinfo:
+        Config(
+            persona={"name": "test-pilot", "profile_root": "/tmp/profile"},
+            secrets={"HARNESS_API_KEY": bad_value},
+        )
+    assert "123456789" not in str(excinfo.value)
+    assert "canary-list-secret" not in str(excinfo.value)
+
+
+def test_operator_permissions_enabled_rejects_unusable_audit_parent(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    blocker = tmp_path / "blocked"
+    blocker.write_text("not a directory", encoding="utf-8")
+    config_path = _write_operator_permissions_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "enabled": True,
+            "operator_chat_id": 111,
+            "operator_user_id": 222,
+            "audit_path": str(blocker / "permission-events.jsonl"),
+        },
+        secrets_text="HARNESS_API_KEY=test-key\n",
+    )
+
+    with pytest.raises(ValueError, match="parent cannot be created/used"):
+        Config.load(config_path)
+
+
+def test_operator_permissions_enabled_normalizes_protected_paths(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    target = tmp_path / "protected" / "secret.txt"
+    target.parent.mkdir()
+    target.write_text("probe", encoding="utf-8")
+    (target.parent / "nested").mkdir()
+    lexical = target.parent / "nested" / ".." / "secret.txt"
+    config_path = _write_operator_permissions_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "enabled": True,
+            "operator_chat_id": 111,
+            "operator_user_id": 222,
+            "protected_paths": [str(lexical)],
+        },
+        secrets_text="HARNESS_API_KEY=test-key\n",
+    )
+
+    config = Config.load(config_path)
+
+    assert config.harness.operator_permissions.protected_paths == [str(target.resolve())]
+
+
+def test_operator_permissions_enabled_rejects_case_variant_duplicate_protected_paths(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    target = tmp_path / "ProtectedSecret.txt"
+    variant = tmp_path / "protectedsecret.txt"
+    config_path = _write_operator_permissions_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "enabled": True,
+            "operator_chat_id": 111,
+            "operator_user_id": 222,
+            "protected_paths": [str(target), str(variant)],
+        },
+        secrets_text="HARNESS_API_KEY=test-key\n",
+    )
+
+    with pytest.raises(ValueError, match="protected_paths must resolve distinctly"):
+        Config.load(config_path)
+
+
+def test_operator_permissions_enabled_rejects_relative_protected_path(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    config_path = _write_operator_permissions_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "enabled": True,
+            "operator_chat_id": 111,
+            "operator_user_id": 222,
+            "protected_paths": ["relative-secret"],
+        },
+        secrets_text="HARNESS_API_KEY=test-key\n",
+    )
+
+    with pytest.raises(ValueError, match="protected_paths entries must be absolute"):
+        Config.load(config_path)
+
+
+def test_operator_permissions_enabled_rejects_duplicate_resolved_protected_paths(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    target = tmp_path / "protected" / "secret.txt"
+    target.parent.mkdir()
+    target.write_text("probe", encoding="utf-8")
+    lexical = target.parent / ".." / "protected" / "secret.txt"
+    config_path = _write_operator_permissions_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "enabled": True,
+            "operator_chat_id": 111,
+            "operator_user_id": 222,
+            "protected_paths": [str(target), str(lexical)],
+        },
+        secrets_text="HARNESS_API_KEY=test-key\n",
+    )
+
+    with pytest.raises(ValueError, match="protected_paths must resolve distinctly"):
+        Config.load(config_path)
+
+
+def test_operator_permissions_config_is_extra_forbid() -> None:
+    with pytest.raises(ValueError):
+        OperatorPermissionsConfig(unknown_field=True)
+
+
+def test_operator_permissions_numeric_bounds() -> None:
+    for bad_ttl in (0.0, -1.0, float("inf"), float("nan"), 3600.1):
+        with pytest.raises(ValueError):
+            OperatorPermissionsConfig(request_ttl_seconds=bad_ttl)
+    for bad_suppression in (0.0, -1.0, float("inf"), float("nan"), 86400.1):
+        with pytest.raises(ValueError):
+            OperatorPermissionsConfig(repeat_suppression_seconds=bad_suppression)
+    for bad_pending in (0, -1, 2, 17):
+        with pytest.raises(ValueError):
+            OperatorPermissionsConfig(max_pending_per_chat=bad_pending)

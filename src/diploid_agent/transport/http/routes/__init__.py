@@ -7,6 +7,7 @@ from .events import register_events
 from .health import register_health
 from .mesh import register_mesh
 from .models import register_models
+from .permissions import register_permissions
 from .plans import register_plans
 from .plugins import register_plugins
 from .runtime import register_runtime
@@ -23,6 +24,7 @@ __all__ = [
     "register_health",
     "register_mesh",
     "register_models",
+    "register_permissions",
     "register_plans",
     "register_plugins",
     "register_runtime",

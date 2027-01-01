@@ -1191,6 +1191,205 @@ def test_agy_scoped_read_allowlist_requires_allow_once_not_allow_always(tmp_path
     }
 
 
+def test_agy_scoped_write_allowlist_allows_exact_write_once(tmp_path: Path) -> None:
+    allowed = tmp_path / "persona" / "journal"
+    profile = _agy_test_profile(tmp_path, write_file_allowlist=[allowed])
+    target = allowed / "2026-12-31.md"
+
+    decision = profile.permission_decision(_write_permission_params(target))
+
+    assert decision == {"outcome": {"outcome": "selected", "optionId": "allow-once"}}
+
+
+def test_agy_scoped_write_allowlist_directory_boundaries(tmp_path: Path) -> None:
+    persona = tmp_path / "persona"
+    profile = _agy_test_profile(tmp_path, write_file_allowlist=[persona])
+
+    for relative, option_id in (
+        ("persona/notes/x.md", "allow-once"),
+        ("persona", "allow-once"),
+        ("persona-evil/x.md", "reject-once"),
+        (".", "reject-once"),
+    ):
+        decision = profile.permission_decision(_write_permission_params(tmp_path / relative))
+        assert decision == {"outcome": {"outcome": "selected", "optionId": option_id}}
+
+
+def test_agy_scoped_write_allowlist_never_implies_read_or_ambiguous_write(
+    tmp_path: Path,
+) -> None:
+    allowed = tmp_path / "persona"
+    profile = _agy_test_profile(tmp_path, write_file_allowlist=[allowed])
+    target = allowed / "SOUL.md"
+
+    assert profile.permission_decision(
+        _write_permission_params(target, kind="read", name="read_file")
+    ) == {"outcome": {"outcome": "selected", "optionId": "reject-once"}}
+    assert profile.permission_decision(_write_permission_params(target, name="run_command")) == {
+        "outcome": {"outcome": "selected", "optionId": "reject-once"}
+    }
+
+
+def test_agy_write_allowlist_rejects_symlink_entry(tmp_path: Path) -> None:
+    target = tmp_path / "target"
+    target.mkdir()
+    link = tmp_path / "linked-target"
+    link.symlink_to(target, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="write_file_allowlist.*must not be symlinks"):
+        _agy_test_profile(tmp_path, write_file_allowlist=[link])
+
+
+def test_agy_scoped_write_allowlist_renders_seatbelt_subpaths(tmp_path: Path) -> None:
+    persona = tmp_path / "persona"
+    home = _agy_test_profile(tmp_path, write_file_allowlist=[persona]).substrate_home
+
+    profile_text = home.profile_text()
+
+    assert f"(subpath {json.dumps(str(persona.resolve()))})" in profile_text
+
+
+def _write_permission_params(
+    path: Path,
+    *,
+    kind: str = "edit",
+    name: str | None = "write_file",
+) -> dict[str, Any]:
+    return _read_permission_params(path, kind=kind, name=name)
+
+
+def _mcp_permission_params(
+    server: str | None,
+    tool: str | None,
+    *,
+    options: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    raw_input: dict[str, Any] = {}
+    if server is not None:
+        raw_input["serverName"] = server
+    if tool is not None:
+        raw_input["toolName"] = tool
+    return {
+        "sessionId": "s-1",
+        "toolCall": {
+            "toolCallId": "call-1",
+            "kind": "execute",
+            "name": "call_mcp_tool",
+            "rawInput": raw_input,
+        },
+        "options": options
+        or [
+            {"optionId": "allow-once", "kind": "allow_once"},
+            {"optionId": "reject-once", "kind": "reject_once"},
+        ],
+    }
+
+
+def _mcp_policy_with(tool_names: list[str]) -> AgyMcpPolicyConfig:
+    fixture = Path(__file__).parents[1] / "probes" / "synthetic_mcp_server.py"
+    return AgyMcpPolicyConfig(
+        trust_class="t3-high-trust-persistent",
+        grants=[
+            AgyMcpServerGrantConfig(
+                name="diploid-memory",
+                purpose="permission mediation fixture",
+                capability_classes=["memory-read"],
+                command_pin=sys.executable,
+                args_pin=[str(fixture)],
+                accept_provider_data_exposure=True,
+                child_containment={"backend": "seatbelt", "python_runtime": True},
+                tools=tool_names,
+            )
+        ],
+    )
+
+
+def test_agy_permission_decision_allows_granted_mcp_call(tmp_path: Path) -> None:
+    profile = _agy_test_profile(
+        tmp_path, mcp_policy=_mcp_policy_with(["memory_status", "memory_recall"])
+    )
+
+    decision = profile.permission_decision(
+        _mcp_permission_params("diploid-memory", "memory_status")
+    )
+
+    assert decision == {"outcome": {"outcome": "selected", "optionId": "allow-once"}}
+
+
+def test_agy_permission_decision_rejects_ungranted_mcp_tool(tmp_path: Path) -> None:
+    profile = _agy_test_profile(tmp_path, mcp_policy=_mcp_policy_with(["memory_status"]))
+
+    decision = profile.permission_decision(
+        _mcp_permission_params("diploid-memory", "memory_retain")
+    )
+
+    assert decision == {"outcome": {"outcome": "selected", "optionId": "reject-once"}}
+
+
+def test_agy_permission_decision_rejects_ungranted_mcp_server(tmp_path: Path) -> None:
+    profile = _agy_test_profile(tmp_path, mcp_policy=_mcp_policy_with(["memory_status"]))
+
+    decision = profile.permission_decision(_mcp_permission_params("diploid-mesh", "mesh_send"))
+
+    assert decision == {"outcome": {"outcome": "selected", "optionId": "reject-once"}}
+
+
+def test_agy_permission_decision_rejects_expired_mcp_grant(tmp_path: Path) -> None:
+    policy = _mcp_policy_with(["memory_status"])
+    policy.grants[0].expires_at = datetime.now(UTC) - timedelta(hours=1)
+    with pytest.raises(ValueError, match="expired"):
+        _agy_test_profile(tmp_path, mcp_policy=policy)
+
+
+def test_agy_permission_decision_rejects_mcp_call_without_allow_once(tmp_path: Path) -> None:
+    profile = _agy_test_profile(tmp_path, mcp_policy=_mcp_policy_with(["memory_status"]))
+    params = _mcp_permission_params(
+        "diploid-memory",
+        "memory_status",
+        options=[
+            {"optionId": "allow-always", "kind": "allow_always"},
+            {"optionId": "reject-once", "kind": "reject_once"},
+        ],
+    )
+
+    assert profile.permission_decision(params) == {
+        "outcome": {"outcome": "selected", "optionId": "reject-once"}
+    }
+
+
+def test_agy_permission_decision_rejects_unparseable_mcp_call(tmp_path: Path) -> None:
+    profile = _agy_test_profile(tmp_path, mcp_policy=_mcp_policy_with(["memory_status"]))
+
+    decision = profile.permission_decision(_mcp_permission_params("diploid-memory", None))
+
+    assert decision == {"outcome": {"outcome": "selected", "optionId": "reject-once"}}
+
+
+def test_agy_permission_decision_allows_mcp_display_name_form(tmp_path: Path) -> None:
+    profile = _agy_test_profile(tmp_path, mcp_policy=_mcp_policy_with(["memory_status"]))
+    params = _mcp_permission_params(None, None)
+    params["toolCall"]["name"] = "mcp(diploid-memory/memory_status)"
+    params["toolCall"]["rawInput"] = {}
+
+    decision = profile.permission_decision(params)
+
+    assert decision == {"outcome": {"outcome": "selected", "optionId": "allow-once"}}
+
+
+def test_agy_permission_decision_allows_pascal_case_mcp_args(tmp_path: Path) -> None:
+    profile = _agy_test_profile(tmp_path, mcp_policy=_mcp_policy_with(["memory_status"]))
+    params = _mcp_permission_params(None, None)
+    params["toolCall"]["rawInput"] = {
+        "ServerName": "diploid-memory",
+        "ToolName": "memory_status",
+        "Arguments": {},
+    }
+
+    decision = profile.permission_decision(params)
+
+    assert decision == {"outcome": {"outcome": "selected", "optionId": "allow-once"}}
+
+
 def test_acp_engine_wires_agy_read_file_allowlist(tmp_path: Path) -> None:
     agent_bin = tmp_path / "agy"
     agent_bin.write_text("#!/bin/sh\n")
@@ -1212,6 +1411,31 @@ def test_acp_engine_wires_agy_read_file_allowlist(tmp_path: Path) -> None:
     engine = AcpEngine(config)
 
     assert engine.substrate.read_file_allowlist == frozenset({allowed.resolve()})
+    engine.substrate.mcp_delivery.close()
+
+
+def test_acp_engine_wires_agy_write_file_allowlist(tmp_path: Path) -> None:
+    agent_bin = tmp_path / "agy"
+    agent_bin.write_text("#!/bin/sh\n")
+    agent_bin.chmod(0o755)
+    allowed = tmp_path / "persona"
+    config = EngineConfig(
+        kind="acp",
+        bin=str(agent_bin),
+        model="gemini-4-neon",
+        permission_mode="default",
+        substrate={
+            "kind": "agy",
+            "seat_root": tmp_path / "seat",
+            "state_layout": "isolated-seat",
+            "write_file_allowlist": [allowed],
+        },
+    )
+
+    engine = AcpEngine(config)
+
+    assert engine.substrate.write_file_allowlist == frozenset({allowed.resolve()})
+    assert engine.substrate.substrate_home.extra_writable_paths == (allowed.resolve(),)
     engine.substrate.mcp_delivery.close()
 
 

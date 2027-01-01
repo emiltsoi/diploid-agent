@@ -10,6 +10,7 @@ import os
 import queue
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -27,7 +28,12 @@ from diploid_agent.acp_client.errors import (
     AcpTransportError,
     _acp_error_from_response,
 )
+from diploid_agent.acp_client.operator_permission_bridge import (
+    AcpPermissionProvenance,
+    OperatorPermissionBridgeTaskState,
+)
 from diploid_agent.acp_client.state import _StateAttr
+from diploid_agent.lanes import LANE_FOREGROUND_CHAT
 from diploid_agent.sanitize import sanitize_json_value
 
 logger = logging.getLogger(__name__)
@@ -80,12 +86,22 @@ class AcpTransport:
         self,
         client: Any,
         on_request: Callable[[dict[str, Any]], Any] | None = None,
+        operator_permission_bridge: Any | None = None,
     ) -> None:
         self._client = client
         # Shared mutable state; a test fake without ``_state`` is used as the
         # state namespace directly (its ``_x`` attrs stand in for the fields).
         self._state = getattr(client, "_state", None) or client
         self._on_request = on_request
+        self._operator_permission_bridge = operator_permission_bridge
+        self._operator_permission_tasks: dict[
+            asyncio.Task[None], OperatorPermissionBridgeTaskState
+        ] = {}
+        # Generation ids are deliberately unnamespaced in T4 because the
+        # control-plane design has one front transport per coordinator. T5 must
+        # preserve that singleton or namespace generations by transport identity
+        # before any multi-client/shared-coordinator use.
+        self._operator_permission_cancelled_generations: set[int] = set()
 
         # Buffer limit for the child's stdout/stderr pipes.  Instance attribute
         # so tests can shrink it to exercise the oversized-line path.
@@ -149,6 +165,9 @@ class AcpTransport:
     async def close(self) -> None:
         """Terminate the ACP subprocess and cancel I/O tasks."""
         self._terminated = True
+        generation = self.generation
+        self._invalidate_operator_permission_generation(generation)
+        await self._cancel_operator_permission_tasks(generation)
         if self._proc is not None and self._proc.returncode is None:
             self._proc.terminate()
             try:
@@ -521,7 +540,17 @@ class AcpTransport:
         return self._proc.returncode is None
 
     def _cleanup_stale_transport(self) -> None:
-        """Kill/reap a dead subprocess, join its thread, and close its loop."""
+        """Kill/reap a dead subprocess, join its thread, and close its loop.
+
+        Bridge-task cancellation is owner-only and bounded because an executor
+        thread that is already inside filesystem assessment cannot be interrupted
+        by asyncio, and an abandoned loop must never be driven by cleanup. After
+        bounded passive observation the transport still detaches its strong task
+        references; the executor thread may outlive the loop, but the stale
+        generation has already been invalidated so it cannot write authority.
+        """
+        generation = self.generation
+        self._invalidate_operator_permission_generation(generation)
         with self._state._lock:
             proc = self._proc
             loop = self._loop
@@ -535,6 +564,8 @@ class AcpTransport:
                 except OSError:
                     logger.warning("Failed to kill stale ACP process %s", proc.pid)
             self._reap_process_briefly(proc)
+
+        self._cancel_stale_operator_permission_tasks(generation, loop, thread)
 
         if loop is not None and loop.is_running():
             try:
@@ -584,6 +615,7 @@ class AcpTransport:
             time.sleep(0.02)
 
     async def _start_transport(self) -> None:
+        self._invalidate_operator_permission_generation(self.generation)
         with self._state._lock:
             self.generation += 1
             current_gen = self.generation
@@ -848,6 +880,7 @@ class AcpTransport:
         """
         if task.cancelled() or self._reader_task is not task:
             return
+        self._invalidate_operator_permission_generation(self.generation)
         if self._proc is None or self._proc.returncode is not None:
             return
         exc = task.exception()
@@ -867,6 +900,7 @@ class AcpTransport:
         """
         if task.cancelled() or self._stderr_task is not task:
             return
+        self._invalidate_operator_permission_generation(self.generation)
         if self._proc is None or self._proc.stderr is None or self._proc.returncode is not None:
             return
         exc = task.exception()
@@ -916,6 +950,255 @@ class AcpTransport:
         """Queue a prompt callback for the worker thread (never on the loop)."""
         self._cb_pump._dispatch_cb(cb, arg)
 
+    def _trusted_permission_provenance(
+        self, params: dict[str, Any]
+    ) -> AcpPermissionProvenance | None:
+        """Bind a request only to the sole active prompt plus session-id witness."""
+        session_id = params.get("sessionId")
+        if not isinstance(session_id, str) or not session_id:
+            return None
+        with self._state._lock:
+            generation = self.generation
+            active_prompts = list(self._state._active_prompts.values())
+        if len(active_prompts) != 1:
+            return None
+        prompt = active_prompts[0]
+        if getattr(prompt, "session_id", None) != session_id:
+            return None
+        if getattr(prompt, "lane_class", None) != LANE_FOREGROUND_CHAT:
+            return None
+        chat_id = getattr(prompt, "chat_id", None)
+        if isinstance(chat_id, bool) or not isinstance(chat_id, (str, int)):
+            return None
+        if chat_id == 0 or chat_id == "":
+            return None
+        return AcpPermissionProvenance(
+            origin_chat_id=chat_id,
+            lane_class=LANE_FOREGROUND_CHAT,
+            session_id=session_id,
+            transport_generation=generation,
+        )
+
+    def _schedule_operator_permission_request(
+        self,
+        *,
+        req_id: Any,
+        params: dict[str, Any],
+        provenance: AcpPermissionProvenance | None,
+    ) -> None:
+        bridge = self._operator_permission_bridge
+        if bridge is None:
+            return
+        with self._state._lock:
+            generation = (
+                provenance.transport_generation if provenance is not None else self.generation
+            )
+            if (
+                generation != self.generation
+                or generation in self._operator_permission_cancelled_generations
+            ):
+                return
+            state = OperatorPermissionBridgeTaskState(generation=generation)
+            task = asyncio.create_task(
+                bridge.handle_permission_request(
+                    transport=self,
+                    req_id=req_id,
+                    params=params,
+                    provenance=provenance,
+                    state=state,
+                )
+            )
+            self._operator_permission_tasks[task] = state
+        task.add_done_callback(self._discard_operator_permission_task)
+
+    def _discard_operator_permission_task(self, task: asyncio.Task[None]) -> None:
+        with self._state._lock:
+            self._operator_permission_tasks.pop(task, None)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error("ACP operator permission bridge task failed", exc_info=exc)
+
+    def _operator_permission_task_entries(
+        self, generation: int
+    ) -> list[tuple[asyncio.Task[None], OperatorPermissionBridgeTaskState]]:
+        with self._state._lock:
+            return [
+                (task, state)
+                for task, state in self._operator_permission_tasks.items()
+                if state.generation == generation
+            ]
+
+    def _detach_operator_permission_tasks(
+        self, generation: int
+    ) -> list[tuple[asyncio.Task[None], OperatorPermissionBridgeTaskState]]:
+        with self._state._lock:
+            entries = [
+                (task, state)
+                for task, state in self._operator_permission_tasks.items()
+                if state.generation == generation
+            ]
+            for task, state in entries:
+                self._operator_permission_tasks.pop(task, None)
+                state.coordinator_future = None
+        return entries
+
+    @staticmethod
+    def _request_operator_permission_cancellation(
+        entries: list[tuple[asyncio.Task[None], OperatorPermissionBridgeTaskState]],
+        *,
+        force: bool = False,
+    ) -> None:
+        for task, state in entries:
+            future = state.coordinator_future
+            if force or future is None or not future.done():
+                task.cancel()
+
+    def _invalidate_operator_permission_generation(self, generation: int) -> None:
+        bridge = self._operator_permission_bridge
+        if bridge is None or isinstance(generation, bool) or not isinstance(generation, int):
+            return
+        with self._state._lock:
+            if generation in self._operator_permission_cancelled_generations:
+                return
+            self._operator_permission_cancelled_generations.add(generation)
+            try:
+                bridge.cancel_transport_generation(generation)
+            except Exception:
+                logger.exception("Could not cancel operator permission transport generation")
+            finally:
+                self._finalize_operator_permission_generation(generation)
+
+    def _finalize_operator_permission_generation(self, generation: int) -> None:
+        """Enqueue terminal-evidence reconciliation for an invalidated generation.
+
+        Invalidation enqueues this immediately after the cancellation enqueue
+        attempt, before any task cancellation outcome, loop shutdown, detach, or
+        process teardown. Generation invalidation and permission-write buffering
+        share the transport state lock, so no new successful write can linearize
+        after invalidation and any write that won that lock already enqueued its
+        success outcome at the generation-checked ``stdin.write()`` acceptance
+        boundary. ``response_written`` is not drain completion, child receipt,
+        or child-consumption evidence.
+        """
+        bridge = self._operator_permission_bridge
+        if bridge is None or isinstance(generation, bool) or not isinstance(generation, int):
+            return
+        try:
+            bridge.finalize_transport_generation(generation)
+        except Exception:
+            logger.exception("Could not finalize operator permission transport generation")
+
+    async def _cancel_operator_permission_tasks(self, generation: int) -> None:
+        entries = self._operator_permission_task_entries(generation)
+        if not entries:
+            return
+        tasks = [task for task, _state in entries]
+        try:
+            self._request_operator_permission_cancellation(entries)
+            _, pending = await asyncio.wait(tasks, timeout=1.0)
+            if pending:
+                for task in pending:
+                    task.cancel()
+                _, still_pending = await asyncio.wait(pending, timeout=1.0)
+                for task in still_pending:
+                    logger.warning("ACP operator permission bridge task did not stop during close")
+        finally:
+            self._detach_operator_permission_tasks(generation)
+
+    def _cancel_stale_operator_permission_tasks(
+        self,
+        generation: int,
+        loop: asyncio.AbstractEventLoop | None,
+        thread: threading.Thread | None,
+    ) -> None:
+        """Best-effort owner-only cancellation, then detach an invalidated generation.
+
+        The generation must already have been invalidated by the caller. This
+        helper never drives an abandoned loop: queued callbacks and tasks on a
+        stopped loop are outside the bounded cancellation owner and are left
+        unexecuted while the transport drops its strong task references.
+        """
+        if self._operator_permission_bridge is None:
+            return
+        try:
+            entries = self._operator_permission_task_entries(generation)
+            if not entries:
+                return
+            if loop is None or loop.is_closed() or not loop.is_running():
+                return
+
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is loop:
+                entries = self._operator_permission_task_entries(generation)
+                self._request_operator_permission_cancellation(entries)
+                return
+
+            if thread is not None and (
+                thread is threading.current_thread() or not thread.is_alive()
+            ):
+                return
+
+            owner_ref = weakref.ref(self)
+
+            def request(force: bool = False) -> None:
+                owner = owner_ref()
+                if owner is None:
+                    return
+                current_entries = owner._operator_permission_task_entries(generation)
+                owner._request_operator_permission_cancellation(
+                    current_entries,
+                    force=force,
+                )
+
+            started = time.monotonic()
+            deadline = started + 3.0
+            try:
+                loop.call_soon_threadsafe(request, False)
+            except RuntimeError:
+                return
+
+            force_posted = False
+            while True:
+                if not self._operator_permission_task_entries(generation):
+                    return
+                if loop.is_closed() or not loop.is_running():
+                    return
+                if thread is not None and not thread.is_alive():
+                    return
+                now = time.monotonic()
+                remaining = deadline - now
+                if remaining <= 0:
+                    logger.warning("Stale ACP operator permission task cancellation timed out")
+                    return
+                if not force_posted and now - started >= 1.0:
+                    try:
+                        loop.call_soon_threadsafe(request, True)
+                    except RuntimeError:
+                        return
+                    force_posted = True
+                time.sleep(min(0.01, remaining))
+        finally:
+            self._detach_operator_permission_tasks(generation)
+
+    def _operator_permission_bridge_applies(self, substrate: Any, params: dict[str, Any]) -> bool:
+        if self._operator_permission_bridge is None:
+            return False
+        if getattr(substrate, "name", None) != "agy" and getattr(substrate, "kind", None) != "agy":
+            return False
+        prefilter = getattr(substrate, "dynamic_permission_prefilter", None)
+        if not callable(prefilter):
+            return False
+        try:
+            return bool(prefilter(params))
+        except Exception:
+            logger.exception("ACP operator permission prefilter failed; failing closed")
+            return False
+
     async def _handle_request(self, msg: dict[str, Any]) -> None:
         method = msg["method"]
         req_id = msg["id"]
@@ -927,7 +1210,18 @@ class AcpTransport:
             substrate = getattr(self, "_substrate", None) or getattr(
                 self._client, "substrate", None
             )
-            if self._on_request is not None:
+            bridge_bound_agy = self._operator_permission_bridge is not None and (
+                getattr(substrate, "name", None) == "agy"
+                or getattr(substrate, "kind", None) == "agy"
+            )
+            if self._operator_permission_bridge_applies(substrate, params):
+                self._schedule_operator_permission_request(
+                    req_id=req_id,
+                    params=params,
+                    provenance=self._trusted_permission_provenance(params),
+                )
+                return
+            if self._on_request is not None and not bridge_bound_agy:
                 try:
                     res = self._on_request(msg)
                     result = res if isinstance(res, dict) else cancelled
@@ -961,10 +1255,23 @@ class AcpTransport:
         else:
             await self._respond_error(req_id, -32601, f"Method not found: {method}")
 
-    async def _respond(self, req_id: Any, result: Any) -> None:
+    async def _respond(
+        self,
+        req_id: Any,
+        result: Any,
+        *,
+        write_generation: int | None = None,
+        on_wire_written: Callable[[], None] | None = None,
+    ) -> None:
+        send_kwargs: dict[str, Any] = {}
+        if write_generation is not None:
+            send_kwargs["write_generation"] = write_generation
+        if on_wire_written is not None:
+            send_kwargs["on_wire_written"] = on_wire_written
         await self._send(
             {"jsonrpc": "2.0", "id": req_id, "result": result},
             timeout=self._client._control_timeout,
+            **send_kwargs,
         )
 
     async def _respond_error(self, req_id: Any, code: int, message: str) -> None:
@@ -982,6 +1289,7 @@ class AcpTransport:
         msg: dict[str, Any],
         timeout: float | None = None,
         on_wire_written: Callable[[], None] | None = None,
+        write_generation: int | None = None,
     ) -> None:
         self._check_accepting("acp.send")
         # A lone surrogate anywhere in the payload would raise UnicodeEncodeError
@@ -989,9 +1297,29 @@ class AcpTransport:
         data = (json.dumps(sanitize_json_value(msg), ensure_ascii=False) + "\n").encode()
         logger.debug("ACP SEND: %s", data.decode().strip()[:200])
         try:
-            self._proc.stdin.write(data)
-            if on_wire_written is not None:
-                on_wire_written()
+            if write_generation is None:
+                self._proc.stdin.write(data)
+                if on_wire_written is not None:
+                    on_wire_written()
+            else:
+                # Permission responses are generation-bound authority. Check and
+                # buffer the write under the same state lock used by generation
+                # invalidation so close/watchdog recovery cannot interleave
+                # before the write. The callback below records generation-checked
+                # stdin.write() acceptance only; drain() remains flow control and
+                # is neither child-receipt nor child-consumption evidence.
+                with self._state._lock:
+                    if (
+                        self.generation != write_generation
+                        or write_generation in self._operator_permission_cancelled_generations
+                    ):
+                        raise AcpTransportError(
+                            "acp.send",
+                            msg="ACP permission response generation invalidated",
+                        )
+                    self._proc.stdin.write(data)
+                    if on_wire_written is not None:
+                        on_wire_written()
             await asyncio.wait_for(
                 self._proc.stdin.drain(),
                 timeout=timeout or self._client._control_timeout,
@@ -1085,6 +1413,7 @@ class AcpTransport:
         # A killed child can never answer; latch it so calls issued before the
         # OS reaps the process fail fast instead of hanging in ``_pending``.
         self._terminated = True
+        self._invalidate_operator_permission_generation(self.generation)
         try:
             proc.kill()
             kill_process_tree(proc.pid)

@@ -6,6 +6,7 @@ import logging
 import time
 
 from diploid_agent.dispatch import DispatchStatus
+from diploid_agent.lanes import LANE_AUTOMATION
 from diploid_agent.models import (
     ActiveTurn,
     ChatResult,
@@ -212,6 +213,7 @@ class TurnDispatch(TurnPipeline):
                 active=active,
                 stream=stream,
                 memory_flags=memory_flags,
+                lane_class=LANE_AUTOMATION,
                 rehydrate_kwargs={"continuation_anchor": continuation_anchor},
             )
             if isinstance(outcome, ChatResult):

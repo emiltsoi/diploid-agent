@@ -281,6 +281,10 @@ class PromptWatchdog:
 
         client._unblock_inflight("ACP transport watchdog detected a stall")
 
+        recovery_transport: Any = None
+        recovery_generation: Any = None
+        recovery_loop: Any = None
+        recovery_thread: Any = None
         with self._state._lock:
             transport = getattr(client, "_transport", None)
             current_gen = getattr(
@@ -298,9 +302,21 @@ class PromptWatchdog:
                     getattr(self._state._proc, "pid", None),
                 )
                 return
-            # Kill the process and stop the loop.
+            # Kill the process and stop the loop. Invalidate the operator
+            # generation explicitly even when the child already exited: in that
+            # case the process-kill helper below is skipped and reader callbacks
+            # may never run on the loop we are about to stop.
             self._state._transport_healthy = False
             self._state._initialized = False
+            recovery_transport = transport
+            recovery_generation = current_gen
+            recovery_loop = getattr(self._state, "_loop", None)
+            recovery_thread = getattr(self._state, "_thread", None)
+            invalidate_generation = getattr(
+                transport, "_invalidate_operator_permission_generation", None
+            )
+            if callable(invalidate_generation):
+                invalidate_generation(current_gen)
             if self._state._proc is not None and self._state._proc.returncode is None:
                 try:
                     logger.warning("Killing unresponsive ACP process %s", self._state._proc.pid)
@@ -314,3 +330,19 @@ class PromptWatchdog:
                     self._state._loop.call_soon_threadsafe(self._state._loop.stop)
                 except Exception:
                     logger.exception("Failed to stop ACP event loop during watchdog recovery")
+
+        # Watchdog recovery abandons the loop without a later close/ensure-start
+        # obligation. Terminal evidence was already enqueued by invalidation above;
+        # while the lifecycle lock still serializes this generation, the remaining
+        # reconciliation is bounded owner-only task housekeeping only. It must never
+        # drain or manually drive the abandoned loop.
+        reconcile_operator_tasks = getattr(
+            recovery_transport, "_cancel_stale_operator_permission_tasks", None
+        )
+        if callable(reconcile_operator_tasks):
+            try:
+                reconcile_operator_tasks(recovery_generation, recovery_loop, recovery_thread)
+            except Exception:
+                logger.exception(
+                    "Failed to reconcile ACP operator permission tasks during watchdog recovery"
+                )

@@ -12,6 +12,7 @@ import contextlib
 import dataclasses
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -105,11 +106,17 @@ from diploid_agent.transport.telegram.workers import (
 )
 
 from .commands import TelegramCommandMixin
+from .permission_callbacks import TelegramPermissionCallbackMixin
 from .sender import TelegramSenderMixin, _redact_token
 from .state import TelegramStateMixin
 
 
-class TelegramPoller(TelegramCommandMixin, TelegramSenderMixin, TelegramStateMixin):
+class TelegramPoller(
+    TelegramPermissionCallbackMixin,
+    TelegramCommandMixin,
+    TelegramSenderMixin,
+    TelegramStateMixin,
+):
     def __init__(
         self,
         token: str,
@@ -145,13 +152,23 @@ class TelegramPoller(TelegramCommandMixin, TelegramSenderMixin, TelegramStateMix
         tts_command: str = "",
         tts_max_chars: int = 800,
         allowed_chats: list[int] | None = None,
+        operator_permissions: Any | None = None,
+        permission_decision_timeout: float = 5.0,
     ):
+        if (
+            isinstance(permission_decision_timeout, bool)
+            or not math.isfinite(permission_decision_timeout)
+            or permission_decision_timeout <= 0
+        ):
+            raise ValueError("permission decision timeout must be finite and positive")
         self.token = token
         self.metrics = metrics
         self.base_url = f"https://api.telegram.org/bot{token}"
         self.harness_url = harness_url
         self.runtime = runtime
         self._api_key = api_key
+        self._operator_permissions = operator_permissions
+        self._permission_decision_timeout = float(permission_decision_timeout)
         self.poll_interval = poll_interval
         self.reply_timeout = reply_timeout
         self._static_telegram_config = TelegramConfig(
@@ -363,9 +380,17 @@ class TelegramPoller(TelegramCommandMixin, TelegramSenderMixin, TelegramStateMix
         callback_query = update.get("callback_query")
         if callback_query:
             cq_id = callback_query.get("id")
-            from_user = callback_query.get("from", {})
+            raw_from_user = callback_query.get("from", {})
+            from_user = raw_from_user if isinstance(raw_from_user, dict) else {}
             if from_user.get("is_bot"):
                 return None
+            raw_callback_user_id = from_user.get("id")
+            callback_user_id = (
+                raw_callback_user_id
+                if isinstance(raw_callback_user_id, int)
+                and not isinstance(raw_callback_user_id, bool)
+                else None
+            )
             message = callback_query.get("message") or {}
             chat = message.get("chat", {})
             chat_id = chat.get("id")
@@ -384,6 +409,7 @@ class TelegramPoller(TelegramCommandMixin, TelegramSenderMixin, TelegramStateMix
                 reply_to_is_bot=True,
                 reply_to_message_id=message_id,
                 callback_query_id=cq_id,
+                callback_user_id=callback_user_id,
             )
 
         message = update.get("message") or {}
@@ -652,6 +678,9 @@ class TelegramPoller(TelegramCommandMixin, TelegramSenderMixin, TelegramStateMix
             # Bot handles are discoverable — silently consume updates from
             # chats that are not ours rather than handing strangers a turn.
             logger.info("Ignoring update from non-allowed chat %s", chat_input.chat_id)
+            return
+
+        if self._handle_permission_callback(chat_input):
             return
 
         chat_input = self._maybe_answer_pending_question(chat_input)

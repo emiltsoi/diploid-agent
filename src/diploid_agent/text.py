@@ -57,3 +57,22 @@ def trim_to_section(text: str, limit: int) -> str:
     if last_newline > 0:
         return text[:last_newline]
     return candidate
+
+
+def trim_to_boundary(text: str, limit: int, marker: str = "…") -> str:
+    """Return the first `limit` characters, cut on a boundary and marked.
+
+    A raw mid-word slice reads as corruption and hides that more text exists,
+    so the cut prefers the last line boundary, then the last word boundary,
+    and appends ``marker`` when it fits inside the limit.
+    """
+    if len(text) <= limit:
+        return text
+    keep = limit - len(marker)
+    if keep <= 0:
+        return text[:limit]
+    kept = text[:keep].rstrip()
+    boundary = max(kept.rfind("\n"), kept.rfind(" "))
+    if boundary > 0:
+        kept = kept[:boundary]
+    return kept + marker

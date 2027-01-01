@@ -38,6 +38,7 @@ from diploid_agent.plugins.contexts import (
     RehydrationReason,
 )
 from diploid_agent.skills import SkillManager
+from diploid_agent.text import trim_to_boundary
 
 logger = logging.getLogger(__name__)
 
@@ -531,7 +532,7 @@ class ContextBuilder:
             if budget_cap is not None and slots.get(slot):
                 joined = "\n\n".join(slots[slot])
                 if len(joined) > budget_cap:
-                    slots[slot] = [joined[:budget_cap]]
+                    slots[slot] = [trim_to_boundary(joined, budget_cap)]
         return slots
 
     def _estimate_prompt_tokens(self, prompt: str, record: SessionRecord | None) -> int:

@@ -10,6 +10,7 @@ from typing import Any
 from diploid_agent.acp_client.errors import AcpModelError
 from diploid_agent.acp_client.utils import _normalize_model
 from diploid_agent.engine import TurnRequest
+from diploid_agent.lanes import LANE_CONTINUATION_OR_RESUMED, LANE_SYSTEM_BACKGROUND
 from diploid_agent.locking import locked
 from diploid_agent.manual_fold import (
     ManualFoldError,
@@ -301,6 +302,7 @@ class TurnSession(TurnComponent):
             use_model,
             mcp_servers=effective_mcp_servers,
             skill_names=effective_skill_names,
+            lane_class=LANE_SYSTEM_BACKGROUND,
         )
         reply = result.reply
         # The child may have rejected the requested model and kept its own —
@@ -995,6 +997,7 @@ class TurnSession(TurnComponent):
                     use_model,
                     mcp_servers=effective_mcp_servers,
                     skill_names=effective_skill_names,
+                    lane_class=LANE_CONTINUATION_OR_RESUMED,
                 )
                 reply = result.reply
                 source.session_id = session_id
@@ -1059,6 +1062,7 @@ class TurnSession(TurnComponent):
                 timeout=self.runtime.config.engine.timeout,
                 soft_timeout=self.runtime.config.engine.soft_timeout,
                 chat_id=chat_id,
+                lane_class=LANE_CONTINUATION_OR_RESUMED,
             )
             result = self.runtime.call_engine_unlocked(
                 self.runtime.engine.prompt,
@@ -1212,6 +1216,7 @@ class TurnSession(TurnComponent):
             use_model,
             mcp_servers=effective_mcp_servers,
             skill_names=source_skill_names,
+            lane_class=LANE_CONTINUATION_OR_RESUMED,
         )
         reply = result.reply
         use_model = result.model or use_model

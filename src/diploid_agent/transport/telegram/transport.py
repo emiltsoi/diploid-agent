@@ -120,6 +120,8 @@ def main() -> int:
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
     )
+    # The poller intentionally loads the same merged Config as the runtime.
+    # ``harness.operator_permissions`` is the sole operator-identity source.
     config = Config.load(args.config)
     token = config.harness.telegram.token or os.environ.get("TELEGRAM_BOT_TOKEN")
     if not token:
@@ -160,6 +162,7 @@ def main() -> int:
         tts_command=config.harness.telegram.tts_command,
         tts_max_chars=config.harness.telegram.tts_max_chars,
         allowed_chats=config.harness.telegram.allowed_chats,
+        operator_permissions=config.harness.operator_permissions,
         state_dir=config.harness.sessions_root / ".poller-placeholders",
         sessions_root=config.harness.sessions_root,
         reply_preview_chars=config.harness.memory.max_bot_reply_quote_chars,

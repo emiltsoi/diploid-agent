@@ -640,10 +640,13 @@ class TelegramSenderMixin:
         except Exception:
             logger.exception("Failed to delete Telegram message")
 
-    def _answer_callback_query(self, callback_query_id: str) -> None:
+    def _answer_callback_query(self, callback_query_id: str, *, text: str | None = None) -> None:
         """Answer a Telegram callback query so the client stops showing a spinner."""
         try:
-            self._api("answerCallbackQuery", callback_query_id=callback_query_id)
+            params: dict[str, Any] = {"callback_query_id": callback_query_id}
+            if text is not None:
+                params["text"] = text
+            self._api("answerCallbackQuery", **params)
         except Exception:
             logger.exception("Failed to answer callback query")
 

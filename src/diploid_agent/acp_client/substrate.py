@@ -13,9 +13,12 @@ import json
 import logging
 import os
 import re
+import stat
 import subprocess
 import threading
 import tomllib
+from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
@@ -44,6 +47,9 @@ from diploid_agent.acp_client.utils import (
 from diploid_agent.config import (
     AgyMcpPolicyConfig,
     AgyMcpServerGrantConfig,
+    _path_within,
+    _paths_may_alias,
+    _permission_path_comparison_key,
     agy_mcp_grant_expired,
     assert_agy_mcp_policy_not_expired,
 )
@@ -106,6 +112,130 @@ _REJECT_OPTION_ID_RE = re.compile(
 _ALLOW_ONCE_OPTION_ID_RE = re.compile(r"^allow[_-]?once$", re.IGNORECASE)
 _READ_FILE_RAW_INPUT_KEYS = ("file_path", "path", "absolute_path", "Path")
 _READ_FILE_TOOL_NAMES = {"read", "read_file", "view_file"}
+_WRITE_FILE_TOOL_NAMES = {"write_file", "edit_file", "multi_edit", "patch_file"}
+
+PermissionAssessmentClassification = Literal[
+    "static_allow",
+    "dynamic_candidate",
+    "static_deny",
+    "invalid_or_ambiguous",
+    "protected_deny",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class AgyPermissionAssessment:
+    """Structured, fail-closed classification of one agy permission request."""
+
+    classification: PermissionAssessmentClassification
+    decision: dict[str, Any]
+    reason: str
+    requested_path: str | None = None
+    canonical_path: Path | None = None
+    allow_once_option_id: str | None = None
+    reject_once_option_id: str | None = None
+
+
+_PROTECTED_KEY_EXTENSIONS = frozenset({".pem", ".key", ".p12", ".pfx", ".kdbx", ".asc"})
+_PROTECTED_EXACT_BASENAMES = frozenset(
+    {
+        ".env",
+        ".git-credentials",
+        ".netrc",
+        ".npmrc",
+        "secrets.env",
+        "auth.json",
+        "cookies",
+        "credentials.toml",
+        "login data",
+        "token.json",
+        "tokens.json",
+        "web data",
+    }
+)
+_PROTECTED_CREDENTIAL_NAME_MARKERS = ("auth", "credential", "secret", "token")
+
+
+def _permission_name_key(value: str) -> str:
+    return _permission_path_comparison_key(Path(value))
+
+
+def _operator_home_for_protected_paths() -> Path | None:
+    try:
+        return Path.home().expanduser().resolve(strict=False)
+    except (OSError, RuntimeError):
+        return None
+
+
+def _baseline_protected_permission_path(path: Path) -> bool:
+    """Conservatively recognize credential-like paths that no button may release."""
+    name_key = _permission_name_key(path.name)
+    suffix_key = path.suffix.casefold()
+    if name_key in _PROTECTED_EXACT_BASENAMES:
+        return True
+    if name_key.startswith(".env."):
+        return True
+    if name_key.startswith("secrets-") and name_key.endswith(".env"):
+        return True
+    if suffix_key in _PROTECTED_KEY_EXTENSIONS or suffix_key in {
+        ".keychain",
+        ".keychain-db",
+    }:
+        return True
+
+    home = _operator_home_for_protected_paths()
+    if home is None:
+        # Without a trustworthy home boundary the protected-set evidence is
+        # incomplete; dynamic approval must fail closed rather than guess.
+        return True
+
+    protected_roots = [
+        home / ".ssh",
+        home / ".gnupg",
+        home / ".aws",
+        home / ".azure",
+        home / ".config" / "gcloud",
+        home / ".config" / "google",
+        home / ".config" / "gh",
+        home / ".docker",
+        home / ".kube",
+        home / "Library" / "Keychains",
+    ]
+    if any(_path_within(path, root) for root in protected_roots):
+        return True
+    if _paths_may_alias(path, home / ".claude.json"):
+        return True
+
+    credential_store_roots = [
+        home / ".devin",
+        home / ".hermes",
+        home / ".claude",
+        home / ".codeium",
+        home / ".windsurf",
+        home / ".agy",
+        home / ".antigravity",
+    ]
+    if any(_path_within(path, root) for root in credential_store_roots):
+        if any(marker in name_key for marker in _PROTECTED_CREDENTIAL_NAME_MARKERS):
+            return True
+        if name_key in {"config.json", "config.yaml", "config.yml", "hosts.yml"}:
+            return True
+    return False
+
+
+def _protected_permission_path(path: Path, configured_paths: Iterable[str | Path]) -> bool:
+    if _baseline_protected_permission_path(path):
+        return True
+    for raw in configured_paths:
+        try:
+            protected = Path(raw).expanduser().resolve(strict=False)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            # A malformed protected-set entry is uncertainty in the security
+            # boundary itself. Treat the target as protected rather than dropping it.
+            return True
+        if _paths_may_alias(path, protected) or _path_within(path, protected):
+            return True
+    return False
 
 
 class AgyHttpMcpDelivery:
@@ -130,10 +260,12 @@ class AgyHttpMcpDelivery:
         *,
         mcp_policy: AgyMcpPolicyConfig | dict[str, Any] | None = None,
         child_containment_builder: AgyMcpChildContainmentBuilder | None = None,
+        harness_api_key: str | None = None,
     ) -> None:
         self._home_preparer = home_preparer
         self._bridge_manager = bridge_manager or McpHttpBridgeManager()
         self._child_containment_builder = child_containment_builder
+        self._harness_api_key = harness_api_key
         self._policy_lock = threading.RLock()
         self._policy = self._coerce_policy(mcp_policy)
 
@@ -284,14 +416,19 @@ class AgyHttpMcpDelivery:
         if grant.cwd_pin is not None and actual_cwd != grant.cwd_pin:
             raise RuntimeError("agy MCP stdio cwd does not match the grant launch pin")
 
-    @staticmethod
-    def _sanitize_stdio_env(env: Any, grant: AgyMcpServerGrantConfig) -> dict[str, str]:
+    def _sanitize_stdio_env(self, env: Any, grant: AgyMcpServerGrantConfig) -> dict[str, str]:
         raw = _env_list_to_map(env)
         sanitized = {key: raw[key] for key in grant.env_allowlist if key in raw}
         if grant.allow_harness_url and "HARNESS_URL" in raw:
             sanitized["HARNESS_URL"] = raw["HARNESS_URL"]
         if grant.allow_harness_api_key and "HARNESS_API_KEY" in raw:
             sanitized["HARNESS_API_KEY"] = raw["HARNESS_API_KEY"]
+        elif (
+            grant.allow_harness_api_key
+            and self._harness_api_key is not None
+            and "HARNESS_API_KEY" not in sanitized
+        ):
+            sanitized["HARNESS_API_KEY"] = self._harness_api_key
         return sanitized
 
     def _stdio_spec_from_server(
@@ -726,6 +863,8 @@ class AgySubstrateProfile:
         auth_method: str | None = None,
         mcp_policy: AgyMcpPolicyConfig | dict[str, Any] | None = None,
         read_file_allowlist: list[str | Path] | tuple[str | Path, ...] | None = None,
+        write_file_allowlist: list[str | Path] | tuple[str | Path, ...] | None = None,
+        harness_api_key: str | None = None,
     ) -> None:
         if state_layout is None:
             raise ValueError("agy state_layout is required; there is no implicit default")
@@ -743,11 +882,22 @@ class AgySubstrateProfile:
         if auth_method != expected_auth:
             raise ValueError(f"agy auth_method for {state_layout} must be {expected_auth!r}")
         self.auth_method = auth_method
+        resolved_write_paths: list[Path] = []
+        for raw_path in write_file_allowlist or []:
+            candidate = Path(raw_path).expanduser()
+            if not candidate.is_absolute():
+                raise ValueError("agy write_file_allowlist paths must be absolute")
+            if candidate.is_symlink():
+                raise ValueError("agy write_file_allowlist paths must not be symlinks")
+            resolved_write_paths.append(candidate.resolve())
+        if len(set(resolved_write_paths)) != len(resolved_write_paths):
+            raise ValueError("agy write_file_allowlist paths must resolve distinctly")
         self.substrate_home = SubstrateHome(
             effective_root,
             state_layout=state_layout,
             containment=containment,
             writable_roots=writable_roots,
+            extra_writable_paths=resolved_write_paths,
         )
         self.mcp_delivery = AgyHttpMcpDelivery(
             self.prepare_substrate_home,
@@ -755,6 +905,7 @@ class AgySubstrateProfile:
             child_containment_builder=AgyMcpChildContainmentBuilder(
                 seat_root=self.substrate_home.root
             ),
+            harness_api_key=harness_api_key,
         )
         resolved_read_paths: list[Path] = []
         for raw_path in read_file_allowlist or []:
@@ -766,6 +917,10 @@ class AgySubstrateProfile:
             raise ValueError("agy read_file_allowlist paths must resolve distinctly")
         # Each entry covers itself and its descendants, even if it doesn't exist yet.
         self.read_file_allowlist = frozenset(resolved_read_paths)
+        # Write allowlist entries carry the same subtree semantics and are also
+        # rendered into the seatbelt profile via extra_writable_paths so the
+        # permission grant and the OS sandbox stay consistent.
+        self.write_file_allowlist = frozenset(resolved_write_paths)
 
     def prepare_substrate_home(self, sandbox: Any) -> None:
         """Prepare the explicitly configured durable agy seat layout."""
@@ -902,9 +1057,10 @@ class AgySubstrateProfile:
     def session_mode(self, permission_mode: str) -> str:
         """Map explicitly supported modes without implying filesystem containment.
 
-        No observed agy mode is a filesystem containment boundary: ``write_file``
-        bypasses client permission mediation in ``default``, ``accept-edits``, and
-        ``plan``. External per-seat home/workspace/OS confinement must supply the boundary.
+        No observed agy mode is a filesystem containment boundary. Permission
+        mediation can fail closed or statically scope compliant requests, but it
+        remains mediation rather than hard confinement. External per-seat
+        home/workspace/OS confinement must supply the boundary.
         """
         modes = {
             "default": "default",
@@ -943,7 +1099,7 @@ class AgySubstrateProfile:
         return candidate, None
 
     @staticmethod
-    def _canonical_permission_path(value: Any) -> Path | None:
+    def _decoded_permission_path_text(value: Any) -> str | None:
         if not isinstance(value, str) or not value.strip():
             return None
         text = value.strip()
@@ -954,12 +1110,42 @@ class AgySubstrateProfile:
                 decoded = None
             if isinstance(decoded, str):
                 text = decoded.strip()
+        return text
+
+    @classmethod
+    def _canonical_permission_path(cls, value: Any) -> Path | None:
+        text = cls._decoded_permission_path_text(value)
+        if text is None:
+            return None
         candidate = Path(text).expanduser()
         if not candidate.is_absolute():
             return None
         try:
             return candidate.resolve()
         except (OSError, RuntimeError):
+            return None
+
+    @staticmethod
+    def _exact_permission_path_text(value: Any) -> str | None:
+        """Return the wire spelling unchanged when it can name a filesystem path."""
+        if not isinstance(value, str) or value == "":
+            return None
+        if "\x00" in value:
+            return None
+        return value
+
+    @staticmethod
+    def _canonical_exact_permission_path(text: str) -> Path | None:
+        """Canonicalize the exact wire spelling without strip/decode/home expansion."""
+        try:
+            candidate = Path(text)
+        except ValueError:
+            return None
+        if not candidate.is_absolute():
+            return None
+        try:
+            return candidate.resolve()
+        except (OSError, RuntimeError, ValueError):
             return None
 
     @classmethod
@@ -983,8 +1169,75 @@ class AgySubstrateProfile:
             return None
         return next(iter(paths))
 
+    @classmethod
+    def _read_permission_path_evidence(
+        cls, tool_call: dict[str, Any]
+    ) -> tuple[str | None, Path | None, str | None]:
+        """Strictly reconcile every supported path spelling for dynamic assessment."""
+        entries: list[tuple[str, Path]] = []
+
+        def add_evidence(value: Any) -> bool:
+            text = cls._exact_permission_path_text(value)
+            path = cls._canonical_exact_permission_path(text) if text is not None else None
+            if text is None or path is None:
+                return False
+            entries.append((text, path))
+            return True
+
+        if "rawInput" in tool_call:
+            raw_input = tool_call.get("rawInput")
+            if not isinstance(raw_input, dict):
+                return None, None, "malformed_raw_input"
+            for key in _READ_FILE_RAW_INPUT_KEYS:
+                if key in raw_input and not add_evidence(raw_input.get(key)):
+                    return None, None, "malformed_path_evidence"
+
+        if "locations" in tool_call:
+            locations = tool_call.get("locations")
+            if not isinstance(locations, list):
+                return None, None, "malformed_locations"
+            for location in locations:
+                if not isinstance(location, dict) or "path" not in location:
+                    return None, None, "malformed_location"
+                if not add_evidence(location.get("path")):
+                    return None, None, "malformed_path_evidence"
+
+        if not entries:
+            return None, None, "missing_path_evidence"
+        canonical_paths = {path for _text, path in entries}
+        if len(canonical_paths) != 1:
+            return None, None, "conflicting_path_evidence"
+        return entries[0][0], next(iter(canonical_paths)), None
+
     @staticmethod
-    def _allow_once_option_id(options: Any) -> str | None:
+    def _literal_allow_once_option_id(options: Any) -> str | None:
+        if not isinstance(options, list):
+            return None
+        for opt in options:
+            if not isinstance(opt, dict):
+                continue
+            opt_id = opt.get("optionId")
+            if isinstance(opt_id, str) and opt_id and opt.get("kind") == "allow_once":
+                return opt_id
+        return None
+
+    @staticmethod
+    def _strict_reject_once_option_id(options: Any) -> str | None:
+        if not isinstance(options, list):
+            return None
+        for opt in options:
+            if not isinstance(opt, dict):
+                continue
+            opt_id = opt.get("optionId")
+            if isinstance(opt_id, str) and opt_id and opt.get("kind") == "reject_once":
+                return opt_id
+        return None
+
+    @classmethod
+    def _allow_once_option_id(cls, options: Any) -> str | None:
+        literal_allow = cls._literal_allow_once_option_id(options)
+        if literal_allow is not None:
+            return literal_allow
         if not isinstance(options, list):
             return None
         fallback_allow: str | None = None
@@ -994,8 +1247,6 @@ class AgySubstrateProfile:
             opt_id = opt.get("optionId")
             if not isinstance(opt_id, str) or not opt_id:
                 continue
-            if opt.get("kind") == "allow_once":
-                return opt_id
             if fallback_allow is None and _ALLOW_ONCE_OPTION_ID_RE.match(opt_id):
                 fallback_allow = opt_id
         return fallback_allow
@@ -1013,6 +1264,212 @@ class AgySubstrateProfile:
             return None
         return self._read_permission_path(tool_call)
 
+    def _read_path_is_statically_allowlisted(self, path: Path) -> bool:
+        return path in self.read_file_allowlist or any(
+            parent in self.read_file_allowlist for parent in path.parents
+        )
+
+    def dynamic_permission_prefilter(self, params: dict[str, Any]) -> bool:
+        """Cheap read-shape gate; it performs no canonicalization or filesystem I/O."""
+        if not isinstance(params, dict):
+            return False
+        tool_call = params.get("toolCall")
+        if not isinstance(tool_call, dict):
+            return False
+        if tool_call.get("kind") != "read":
+            return False
+        if tool_call.get("name") not in _READ_FILE_TOOL_NAMES:
+            return False
+        if self._literal_allow_once_option_id(params.get("options")) is None:
+            return False
+
+        saw_absolute_path = False
+
+        def plausible(value: Any) -> bool:
+            text = self._exact_permission_path_text(value)
+            return text is not None and Path(text).is_absolute()
+
+        if "rawInput" in tool_call:
+            raw_input = tool_call.get("rawInput")
+            if not isinstance(raw_input, dict):
+                return False
+            for key in _READ_FILE_RAW_INPUT_KEYS:
+                if key not in raw_input:
+                    continue
+                if not plausible(raw_input.get(key)):
+                    return False
+                saw_absolute_path = True
+        if "locations" in tool_call:
+            locations = tool_call.get("locations")
+            if not isinstance(locations, list):
+                return False
+            for location in locations:
+                if not isinstance(location, dict) or "path" not in location:
+                    return False
+                if not plausible(location.get("path")):
+                    return False
+                saw_absolute_path = True
+        return saw_absolute_path
+
+    def assess_permission(
+        self,
+        params: dict[str, Any],
+        *,
+        protected_paths: Iterable[str | Path] = (),
+    ) -> AgyPermissionAssessment:
+        """Classify one request while preserving the existing static decision outcome."""
+        options = params.get("options") if isinstance(params, dict) else None
+        static_decision = self.permission_decision(params)
+        static_allow_id = self._allow_once_option_id(options)
+        literal_allow_id = self._literal_allow_once_option_id(options)
+        strict_reject_id = self._strict_reject_once_option_id(options)
+
+        selected_allow = False
+        outcome = static_decision.get("outcome") if isinstance(static_decision, dict) else None
+        if isinstance(outcome, dict) and outcome.get("outcome") == "selected":
+            selected_allow = (
+                static_allow_id is not None and outcome.get("optionId") == static_allow_id
+            )
+        # A malformed object must never ride the legacy static fallback into an
+        # approval. Non-allow static outcomes are already fail-closed and remain exact.
+        fail_closed_decision = (
+            {"outcome": {"outcome": "cancelled"}} if selected_allow else static_decision
+        )
+
+        def assessed(
+            classification: PermissionAssessmentClassification,
+            reason: str,
+            *,
+            requested_path: str | None = None,
+            canonical_path: Path | None = None,
+            decision: dict[str, Any] | None = None,
+        ) -> AgyPermissionAssessment:
+            return AgyPermissionAssessment(
+                classification=classification,
+                decision=fail_closed_decision if decision is None else decision,
+                reason=reason,
+                requested_path=requested_path,
+                canonical_path=canonical_path,
+                allow_once_option_id=literal_allow_id,
+                reject_once_option_id=strict_reject_id,
+            )
+
+        tool_call = params.get("toolCall") if isinstance(params, dict) else None
+        if not isinstance(tool_call, dict):
+            return assessed("invalid_or_ambiguous", "missing_tool_call")
+        if tool_call.get("kind") != "read":
+            return assessed("static_deny", "unsupported_tool_kind")
+
+        requested_path, canonical_path, evidence_error = self._read_permission_path_evidence(
+            tool_call
+        )
+        if evidence_error is not None or requested_path is None or canonical_path is None:
+            return assessed(
+                "invalid_or_ambiguous",
+                evidence_error or "missing_path_evidence",
+                requested_path=requested_path,
+                canonical_path=canonical_path,
+            )
+
+        if self._read_path_is_statically_allowlisted(canonical_path):
+            if selected_allow:
+                static_reason = (
+                    "exact_static_allowlist"
+                    if canonical_path in self.read_file_allowlist
+                    else "subtree_static_allowlist"
+                )
+                return assessed(
+                    "static_allow",
+                    static_reason,
+                    requested_path=requested_path,
+                    canonical_path=canonical_path,
+                    decision=static_decision,
+                )
+            return assessed(
+                "invalid_or_ambiguous",
+                "missing_allow_once_option",
+                requested_path=requested_path,
+                canonical_path=canonical_path,
+            )
+
+        if _protected_permission_path(canonical_path, protected_paths):
+            return assessed(
+                "protected_deny",
+                "protected_path",
+                requested_path=requested_path,
+                canonical_path=canonical_path,
+            )
+
+        tool_name = tool_call.get("name")
+        if not isinstance(tool_name, str) or tool_name not in _READ_FILE_TOOL_NAMES:
+            return assessed(
+                "invalid_or_ambiguous",
+                "unrecognized_read_tool",
+                requested_path=requested_path,
+                canonical_path=canonical_path,
+            )
+        if literal_allow_id is None:
+            return assessed(
+                "invalid_or_ambiguous",
+                "missing_literal_allow_once",
+                requested_path=requested_path,
+                canonical_path=canonical_path,
+            )
+
+        try:
+            metadata = canonical_path.stat()
+        except FileNotFoundError:
+            # Certain absence is not uncertain type/link metadata: there is no
+            # existing inode whose protected-content alias evidence could be
+            # inspected. Replacement after approval is the documented
+            # time-of-check/time-of-use edge.
+            metadata = None
+        except OSError:
+            return assessed(
+                "static_deny",
+                "target_metadata_unavailable",
+                requested_path=requested_path,
+                canonical_path=canonical_path,
+            )
+        if metadata is not None:
+            mode = getattr(metadata, "st_mode", None)
+            if isinstance(mode, bool) or not isinstance(mode, int):
+                return assessed(
+                    "static_deny",
+                    "target_metadata_unavailable",
+                    requested_path=requested_path,
+                    canonical_path=canonical_path,
+                )
+            if not stat.S_ISREG(mode):
+                return assessed(
+                    "static_deny",
+                    "target_not_regular_file",
+                    requested_path=requested_path,
+                    canonical_path=canonical_path,
+                )
+            link_count = getattr(metadata, "st_nlink", None)
+            if isinstance(link_count, bool) or not isinstance(link_count, int) or link_count < 1:
+                return assessed(
+                    "static_deny",
+                    "target_link_count_unavailable",
+                    requested_path=requested_path,
+                    canonical_path=canonical_path,
+                )
+            if link_count != 1:
+                return assessed(
+                    "static_deny",
+                    "target_multiple_hardlinks",
+                    requested_path=requested_path,
+                    canonical_path=canonical_path,
+                )
+
+        return assessed(
+            "dynamic_candidate",
+            "exact_read_file",
+            requested_path=requested_path,
+            canonical_path=canonical_path,
+        )
+
     @staticmethod
     def _log_scoped_permission_request(params: dict[str, Any]) -> None:
         tool_call = params.get("toolCall") if isinstance(params, dict) else None
@@ -1028,16 +1485,85 @@ class AgySubstrateProfile:
             len(locations) if isinstance(locations, list) else "absent",
         )
 
+    @staticmethod
+    def _mcp_tool_call_target(tool_call: Any) -> tuple[str | None, str | None]:
+        """Extract the (server, tool) target of an MCP-mediated call, if any."""
+        if not isinstance(tool_call, dict):
+            return None, None
+        name = tool_call.get("name")
+        if name == "call_mcp_tool":
+            raw = tool_call.get("rawInput")
+            if not isinstance(raw, dict):
+                return None, None
+            lowered = {str(key).lower().replace("-", "_"): value for key, value in raw.items()}
+            for server_key, tool_key in (
+                ("servername", "toolname"),
+                ("server_name", "tool_name"),
+                ("server", "tool"),
+            ):
+                server, tool = lowered.get(server_key), lowered.get(tool_key)
+                if isinstance(server, str) and server and isinstance(tool, str) and tool:
+                    return server, tool
+            return None, None
+        if isinstance(name, str) and name.startswith("mcp(") and name.endswith(")"):
+            server, sep, tool = name[4:-1].partition("/")
+            if sep and server and tool:
+                return server, tool
+        return None, None
+
+    def _mcp_permission_target(self, params: dict[str, Any]) -> tuple[str | None, str | None]:
+        if not isinstance(params, dict):
+            return None, None
+        tool_call = params.get("toolCall")
+        server, tool = self._mcp_tool_call_target(tool_call)
+        if server is None and isinstance(tool_call, dict):
+            name = tool_call.get("name")
+            if name == "call_mcp_tool" or (isinstance(name, str) and name.startswith("mcp(")):
+                raw = tool_call.get("rawInput")
+                raw_keys = sorted(raw) if isinstance(raw, dict) else None
+                logger.warning(
+                    "agy permission unparseable MCP call name=%r rawInput_keys=%r",
+                    name,
+                    raw_keys,
+                )
+        return server, tool
+
+    def _scoped_write_permission_path(self, params: dict[str, Any]) -> Path | None:
+        """Return the scoped write path from an edit-kind permission request."""
+        if not self.write_file_allowlist or not isinstance(params, dict):
+            return None
+        tool_call = params.get("toolCall")
+        if not isinstance(tool_call, dict):
+            return None
+        tool_name = tool_call.get("name")
+        if tool_name is not None and tool_name not in _WRITE_FILE_TOOL_NAMES:
+            return None
+        if tool_call.get("kind") != "edit":
+            return None
+        return self._read_permission_path(tool_call)
+
     def permission_decision(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Allow only reads at or below an allowlisted path; otherwise fail closed."""
+        """Allow only reads/writes at or below an allowlisted path; otherwise fail closed."""
         options = params.get("options") if isinstance(params, dict) else None
-        if self.read_file_allowlist:
+        if self.read_file_allowlist or self.write_file_allowlist:
             self._log_scoped_permission_request(params)
+        server, tool = self._mcp_permission_target(params)
+        if server is not None:
+            allow_id = self._allow_once_option_id(options)
+            policy = self.mcp_delivery.policy
+            granted = any(
+                grant.name == server and not agy_mcp_grant_expired(grant) and tool in grant.tools
+                for grant in policy.grants
+            )
+            if granted and allow_id is not None:
+                logger.warning("agy permission allow_once MCP call server=%r tool=%r", server, tool)
+                return {"outcome": {"outcome": "selected", "optionId": allow_id}}
+            logger.warning(
+                "agy permission denied ungranted MCP call server=%r tool=%r", server, tool
+            )
         read_path = self._scoped_read_permission_path(params)
         if read_path is not None:
-            if read_path in self.read_file_allowlist or any(
-                parent in self.read_file_allowlist for parent in read_path.parents
-            ):
+            if self._read_path_is_statically_allowlisted(read_path):
                 allow_id = self._allow_once_option_id(options)
                 if allow_id is not None:
                     logger.warning("agy permission allow_once read_file path=%s", read_path)
@@ -1049,6 +1575,24 @@ class AgySubstrateProfile:
                 return {"outcome": {"outcome": "cancelled"}}
             logger.warning(
                 "agy permission denied read_file outside scoped allowlist path=%s", read_path
+            )
+
+        write_path = self._scoped_write_permission_path(params)
+        if write_path is not None:
+            if write_path in self.write_file_allowlist or any(
+                parent in self.write_file_allowlist for parent in write_path.parents
+            ):
+                allow_id = self._allow_once_option_id(options)
+                if allow_id is not None:
+                    logger.warning("agy permission allow_once write_file path=%s", write_path)
+                    return {"outcome": {"outcome": "selected", "optionId": allow_id}}
+                logger.warning(
+                    "agy permission cancelled scoped write_file without allow_once path=%s",
+                    write_path,
+                )
+                return {"outcome": {"outcome": "cancelled"}}
+            logger.warning(
+                "agy permission denied write_file outside scoped allowlist path=%s", write_path
             )
 
         if isinstance(options, list):

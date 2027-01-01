@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from diploid_agent.lanes import LANE_UNKNOWN, LaneClass
+
 
 @dataclass
 class TurnRequest:
@@ -22,6 +24,7 @@ class TurnRequest:
     chat_id: str | None = None
     background: bool = False  # best-effort work (e.g. memory summaries); a
     # background timeout must not poison the shared ACP transport
+    lane_class: LaneClass = LANE_UNKNOWN
 
 
 @dataclass

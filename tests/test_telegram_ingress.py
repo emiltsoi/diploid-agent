@@ -16,6 +16,7 @@ from diploid_agent.config import (
     Secrets,
 )
 from diploid_agent.engine import TurnResult
+from diploid_agent.lanes import LANE_FOREGROUND_CHAT
 from diploid_agent.models import ChatResult
 from diploid_agent.telegram_ingress import create_app
 
@@ -301,6 +302,7 @@ def test_chat_with_reply_to(client: TestClient, monkeypatch) -> None:
         reply_to_is_bot: bool | None = None,
         reply_to_message_id: int | None = None,
         notify: bool = True,
+        lane_class: str | None = None,
     ) -> ChatResult:
         call.update(
             chat_id=chat_id,
@@ -310,6 +312,7 @@ def test_chat_with_reply_to(client: TestClient, monkeypatch) -> None:
             reply_to_is_bot=reply_to_is_bot,
             reply_to_message_id=reply_to_message_id,
             notify=notify,
+            lane_class=lane_class,
         )
         return ChatResult(reply="ok")
 
@@ -332,6 +335,7 @@ def test_chat_with_reply_to(client: TestClient, monkeypatch) -> None:
     assert call["reply_to_is_bot"] is True
     assert call["reply_to_message_id"] == 99
     assert call["notify"] is False
+    assert call["lane_class"] == LANE_FOREGROUND_CHAT
 
 
 def test_webhook_with_reply_to(client: TestClient, monkeypatch) -> None:

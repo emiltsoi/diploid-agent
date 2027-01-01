@@ -18,6 +18,7 @@ from typing import Any
 from diploid_agent.acp_client import AcpSessionStaleError
 from diploid_agent.context_window import context_usage_payload
 from diploid_agent.engine import TurnRequest, TurnResult
+from diploid_agent.lanes import LANE_UNKNOWN, LaneClass
 from diploid_agent.manual_fold import (
     ManualFoldError,
     consume_pending_restoration,
@@ -71,6 +72,7 @@ class TurnPipeline(TurnComponent):
         active: ActiveTurn,
         stream: TurnStream,
         memory_flags: dict[str, bool],
+        lane_class: LaneClass = LANE_UNKNOWN,
         request_timeout: float | None = None,
         rehydrate_kwargs: dict[str, Any] | None = None,
         manual_fold_pending: Any | None = None,
@@ -129,6 +131,7 @@ class TurnPipeline(TurnComponent):
                 soft_timeout=self.runtime.config.engine.soft_timeout,
                 timeout=request_timeout,
                 chat_id=chat_id,
+                lane_class=lane_class,
             )
             executed_prompt_chars = len(request.prompt) if request.prompt else 0
             call_ctx = self.runtime._plugins.before_engine_call(
@@ -142,6 +145,31 @@ class TurnPipeline(TurnComponent):
                     on_update=stream.on_update,
                 ),
             )
+            engine_request: TurnRequest | None = None
+            if not isinstance(call_ctx, ChatResult):
+                if call_ctx.request is None:
+                    raise TypeError("before_engine_call must preserve a TurnRequest")
+                plugin_context = call_ctx
+                plugin_request = plugin_context.request
+                engine_request = TurnRequest(
+                    prompt=plugin_request.prompt,
+                    cwd=plugin_request.cwd,
+                    model=plugin_request.model,
+                    mcp_servers=plugin_request.mcp_servers,
+                    soft_timeout=plugin_request.soft_timeout,
+                    timeout=plugin_request.timeout,
+                    chat_id=chat_id,
+                    background=plugin_request.background,
+                    lane_class=lane_class,
+                )
+                call_ctx = EngineCallContext(
+                    chat_id=chat_id,
+                    request=engine_request,
+                    session_id=plugin_context.session_id,
+                    record=record,
+                    on_chunk=plugin_context.on_chunk,
+                    on_update=plugin_context.on_update,
+                )
             if isinstance(call_ctx, ChatResult):
                 if manual_fold_pending is not None:
                     notice = (
@@ -164,8 +192,8 @@ class TurnPipeline(TurnComponent):
                 is_short_circuit = True
             else:
                 is_short_circuit = False
-                if call_ctx.request and call_ctx.request.prompt:
-                    executed_prompt_chars = len(call_ctx.request.prompt)
+                if engine_request and engine_request.prompt:
+                    executed_prompt_chars = len(engine_request.prompt)
                 if is_new or force_new_session:
                     if manual_fold_pending is not None:
                         try:
@@ -184,7 +212,7 @@ class TurnPipeline(TurnComponent):
                             )
                     result = self.runtime.call_engine_unlocked(
                         self.runtime.engine.prompt,
-                        call_ctx.request,
+                        engine_request,
                         on_chunk=call_ctx.on_chunk,
                         on_update=call_ctx.on_update,
                     )
@@ -252,7 +280,7 @@ class TurnPipeline(TurnComponent):
                             )
                     result = self.runtime.call_engine_unlocked(
                         self.runtime.engine.prompt,
-                        call_ctx.request,
+                        engine_request,
                         session_id=call_ctx.session_id or resumed_id or old_record.session_id,
                         on_chunk=call_ctx.on_chunk,
                         on_update=call_ctx.on_update,
