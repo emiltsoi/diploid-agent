@@ -46,4 +46,5 @@ class ChatInput:
     reply_to_is_bot: bool | None = None
     reply_to_message_id: int | None = None
     callback_query_id: str | None = None
+    callback_user_id: int | None = None
     attachments: tuple[TelegramAttachment, ...] = ()

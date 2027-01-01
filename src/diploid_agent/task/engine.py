@@ -18,6 +18,7 @@ from diploid_agent.config import Config, TaskConfig
 from diploid_agent.dispatch import DispatchStore
 from diploid_agent.engine import AcpEngine, AgentEngine, TurnRequest
 from diploid_agent.engine.factory import build_engine
+from diploid_agent.lanes import LANE_TASK_SUBAGENT
 from diploid_agent.plan.manager import PlanManager
 from diploid_agent.plan.models import Plan, Task, TaskStatus, TaskType
 from diploid_agent.runtime.event_bus import Event, EventBus
@@ -363,6 +364,9 @@ class TaskEngine:
                 service_name=None,
                 on_service_restart=None,
                 on_session_model=on_session_model if is_subagent else None,
+                harness_api_key=(
+                    self.config.secrets.harness_api_key if self.config.secrets else None
+                ),
             )
             with self._active_lock:
                 self._active_engines[task.id] = engine
@@ -404,6 +408,7 @@ class TaskEngine:
             mcp_servers=task.mcp_servers,
             soft_timeout=soft_timeout,
             timeout=soft_timeout + 30.0 if soft_timeout is not None else None,
+            lane_class=LANE_TASK_SUBAGENT,
         )
         try:
             turn_result = engine.prompt(request)

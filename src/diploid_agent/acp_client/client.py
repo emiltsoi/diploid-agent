@@ -40,6 +40,7 @@ from diploid_agent.acp_client.types import (
     _Prompt,
 )
 from diploid_agent.acp_client.watchdog import PromptWatchdog
+from diploid_agent.lanes import LANE_UNKNOWN, LaneClass
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +90,7 @@ class AcpClient:
         on_service_restart: Callable[[str, str], None] | None = None,
         lifecycle_log: AcpLifecycleLog | None = None,
         on_session_model: Callable[[str, str, list[str]], None] | None = None,
+        operator_permission_bridge: Any | None = None,
     ):
         self.substrate = substrate or default_substrate_profile()
         self.model = self.substrate.normalize_model(model)
@@ -117,7 +119,8 @@ class AcpClient:
         self._state = AcpClientState()
 
         # Low-level transport state.
-        self._transport = AcpTransport(self)
+        self._operator_permission_bridge = operator_permission_bridge
+        self._transport = AcpTransport(self, operator_permission_bridge=operator_permission_bridge)
 
         # Timing and control configuration.
         self._control_timeout = control_timeout
@@ -240,6 +243,7 @@ class AcpClient:
         soft_timeout: float | None = None,
         timeout: float | None = None,
         chat_id: str | None = None,
+        lane_class: LaneClass = LANE_UNKNOWN,
         background: bool = False,
         on_chunk: Callable[[str], None] | None = None,
         on_update: Callable[[dict[str, Any]], None] | None = None,
@@ -269,6 +273,7 @@ class AcpClient:
                 soft_timeout=soft_timeout,
                 timeout=timeout,
                 chat_id=chat_id,
+                lane_class=lane_class,
                 on_chunk=on_chunk,
                 on_update=on_update,
             ),
@@ -295,6 +300,8 @@ class AcpClient:
         model: str | None = None,
         soft_timeout: float | None = None,
         timeout: float | None = None,
+        chat_id: str | None = None,
+        lane_class: LaneClass = LANE_UNKNOWN,
         background: bool = False,
         on_chunk: Callable[[str], None] | None = None,
         on_update: Callable[[dict[str, Any]], None] | None = None,
@@ -312,6 +319,8 @@ class AcpClient:
                 model=model,
                 soft_timeout=soft_timeout,
                 timeout=timeout,
+                chat_id=chat_id,
+                lane_class=lane_class,
                 on_chunk=on_chunk,
                 on_update=on_update,
             ),
@@ -560,17 +569,16 @@ class AcpClient:
         """Terminate the ACP subprocess and stop the background loop."""
         atexit.unregister(self.close)
         with self._lifecycle_lock:
+            gen = self._transport.generation
+            self._transport._invalidate_operator_permission_generation(gen)
             with self._lock:
-                if not self._initialized and self._loop is None and self._proc is None:
-                    close_mcp_delivery = getattr(self.substrate.mcp_delivery, "close", None)
-                    if close_mcp_delivery is not None:
-                        try:
-                            close_mcp_delivery()
-                        except Exception as exc:
-                            logger.warning("Failed to close MCP delivery resources", exc_info=exc)
-                    return
-                gen = self._transport.generation
-                if self._lifecycle_log is not None and gen > 0 and gen != self._logged_stop_gen:
+                already_closed = not self._initialized and self._loop is None and self._proc is None
+                if (
+                    not already_closed
+                    and self._lifecycle_log is not None
+                    and gen > 0
+                    and gen != self._logged_stop_gen
+                ):
                     self._lifecycle_log.write("transport.stop")
                     self._logged_stop_gen = gen
                 self._initialized = False
@@ -588,6 +596,26 @@ class AcpClient:
                 proc = self._proc
                 reader_task = self._reader_task
                 stderr_task = self._stderr_task
+
+            def cleanup_operator_permission_tasks() -> None:
+                try:
+                    self._transport._cancel_stale_operator_permission_tasks(gen, loop, thread)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to clean up ACP operator permission tasks during close",
+                        exc_info=exc,
+                    )
+                    self._transport._detach_operator_permission_tasks(gen)
+
+            if already_closed:
+                cleanup_operator_permission_tasks()
+                close_mcp_delivery = getattr(self.substrate.mcp_delivery, "close", None)
+                if close_mcp_delivery is not None:
+                    try:
+                        close_mcp_delivery()
+                    except Exception as exc:
+                        logger.warning("Failed to close MCP delivery resources", exc_info=exc)
+                return
 
             # ``_lock`` is released for the blocking section: _close_transport
             # needs it (via _unblock_inflight) to complete, and
@@ -654,6 +682,7 @@ class AcpClient:
                 self._watchdog.stop()
                 if thread is not None and thread.is_alive():
                     thread.join(timeout=10.0)
+                cleanup_operator_permission_tasks()
                 with self._lock:
                     # Clear only slots still pointing at this generation's
                     # handles; a racing restart may have installed replacements.
@@ -981,6 +1010,7 @@ class AcpClient:
         soft_timeout: float | None = None,
         timeout: float | None = None,
         chat_id: str | None = None,
+        lane_class: LaneClass = LANE_UNKNOWN,
         on_chunk: Callable[[str], None] | None = None,
         on_update: Callable[[dict[str, Any]], None] | None = None,
     ) -> AcpPromptResult:
@@ -993,6 +1023,7 @@ class AcpClient:
             soft_timeout=soft_timeout,
             timeout=timeout,
             chat_id=chat_id,
+            lane_class=lane_class,
             on_chunk=on_chunk,
             on_update=on_update,
         )
@@ -1005,6 +1036,8 @@ class AcpClient:
         model: str | None = None,
         soft_timeout: float | None = None,
         timeout: float | None = None,
+        chat_id: str | None = None,
+        lane_class: LaneClass = LANE_UNKNOWN,
         on_chunk: Callable[[str], None] | None = None,
         on_update: Callable[[dict[str, Any]], None] | None = None,
     ) -> AcpPromptResult:
@@ -1016,6 +1049,8 @@ class AcpClient:
             model=model,
             soft_timeout=soft_timeout,
             timeout=timeout,
+            chat_id=chat_id,
+            lane_class=lane_class,
             on_chunk=on_chunk,
             on_update=on_update,
         )
@@ -1039,6 +1074,8 @@ class AcpClient:
         on_update: Callable[[dict[str, Any]], None] | None = None,
         capture_output: bool = True,
         on_wire_written: Callable[[], None] | None = None,
+        chat_id: str | None = None,
+        lane_class: LaneClass = LANE_UNKNOWN,
     ) -> AcpPromptResult:
         """Send `session/prompt` and return the streamed reply."""
         return await self._sessions._prompt(
@@ -1050,6 +1087,8 @@ class AcpClient:
             on_update=on_update,
             capture_output=capture_output,
             on_wire_written=on_wire_written,
+            chat_id=chat_id,
+            lane_class=lane_class,
         )
 
     async def _compact_session(

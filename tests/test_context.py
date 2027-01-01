@@ -1955,10 +1955,35 @@ def test_prompt_budget_caps_matching_slot(tmp_path: Path) -> None:
 
     out = builder._apply_prompt_blocks(slots, False)
 
-    assert out["memory"] == ["x" * 10]
+    # A single unbroken word has no boundary to cut on; the marker still
+    # records that the slot was trimmed.
+    assert out["memory"] == ["x" * 9 + "…"]
+    assert len(out["memory"][0]) <= 10
     # Uncapped slots are untouched.
     assert out["identity"] == ["id"]
     assert out["user"] == ["hello"]
+
+
+def test_prompt_budget_cut_prefers_word_boundary(tmp_path: Path) -> None:
+    """Budget trims never slice mid-word; the tail shows a marker."""
+    builder = _make_builder(tmp_path)
+    builder.config.harness.prompt_budget = {"memory": 30}
+    slots = {"memory": ["alpha beta gamma delta epsilon zeta"]}
+
+    out = builder._apply_prompt_blocks(slots, False)
+
+    assert out["memory"] == ["alpha beta gamma delta…"]
+
+
+def test_prompt_budget_cut_prefers_line_boundary(tmp_path: Path) -> None:
+    """A boundary cut uses the last newline when the tail has no word break."""
+    builder = _make_builder(tmp_path)
+    builder.config.harness.prompt_budget = {"memory": 40}
+    slots = {"memory": ["line one\nline two\n" + "x" * 30]}
+
+    out = builder._apply_prompt_blocks(slots, False)
+
+    assert out["memory"] == ["line one\nline two…"]
 
 
 def test_prompt_budget_empty_default_leaves_slots_untouched(tmp_path: Path) -> None:
@@ -1998,7 +2023,7 @@ def test_prompt_budget_deny_still_wins(tmp_path: Path) -> None:
     out = builder._apply_prompt_blocks(slots, False)
 
     assert "metrics" not in out
-    assert out["memory"] == ["x" * 10]
+    assert out["memory"] == ["x" * 9 + "…"]
 
 
 def test_prompt_budget_min_with_plugin_max_prompt_chars(tmp_path: Path) -> None:
@@ -2016,15 +2041,16 @@ def test_prompt_budget_min_with_plugin_max_prompt_chars(tmp_path: Path) -> None:
     chat_dir.mkdir(parents=True, exist_ok=True)
     (chat_dir / "mood.json").write_text(json.dumps({"mood": "x" * 500}))
 
-    # Budget tighter than the plugin cap: the budget truncates the slot.
+    # Budget tighter than the plugin cap: the budget truncates the slot on
+    # the last word boundary inside the window and marks the cut.
     builder.config.harness.prompt_budget = {"body": 30}
     pctx = builder.build_first("chat-1", "hello", record=None)
-    assert pctx.slots.get("body") == ["Mood: " + "x" * 24]
+    assert pctx.slots.get("body") == ["Mood:…"]
 
     # Plugin cap tighter than the budget: the plugin cap still binds.
     builder.config.harness.prompt_budget = {"body": 400}
     pctx = builder.build_first("chat-1", "hello", record=None)
-    assert pctx.slots.get("body") == ["Mood: " + "x" * 54]
+    assert pctx.slots.get("body") == ["Mood:…"]
 
 
 def test_interrupted_turn_anchor_skips_empty_partial() -> None:

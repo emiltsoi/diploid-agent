@@ -8,6 +8,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, status
 from diploid_agent.config import (
     Config,
 )
+from diploid_agent.lanes import LANE_FOREGROUND_CHAT
 from diploid_agent.runtime.lifecycle import _WAKE_DROP_REPLIES, _WAKE_RETRY_REPLIES
 from diploid_agent.runtime.outbox import _is_telegram_chat_id
 from diploid_agent.transport.base import RuntimeAPI
@@ -45,6 +46,7 @@ def register_chat(
             reply_to_is_bot=req.reply_to_is_bot,
             reply_to_message_id=req.reply_to_message_id,
             notify=req.notify and _is_telegram_chat_id(req.chat_id),
+            lane_class=LANE_FOREGROUND_CHAT,
         )
         return _to_response(result)
 

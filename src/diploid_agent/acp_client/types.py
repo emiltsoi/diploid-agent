@@ -9,6 +9,8 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any
 
+from diploid_agent.lanes import LANE_UNKNOWN, LaneClass
+
 # Bound the per-prompt update buffer.  `devin acp` session/update payloads can
 # carry raw tool output (observed 87-274 KB each) and a prompt may run for
 # hours, so an unbounded list accumulates real memory.  The retained tail is
@@ -141,3 +143,5 @@ class _Prompt:
     capture_output: bool = True
     cancelled: bool = False
     timed_out: bool = False
+    chat_id: str | None = None
+    lane_class: LaneClass = LANE_UNKNOWN

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from diploid_agent.config import NotificationsConfig, TaskConfig, TimerConfig, WakerConfig
+from diploid_agent.lanes import LANE_UNKNOWN, LaneClass
 
 if TYPE_CHECKING:
     from diploid_agent.transport.ingress import IngressHandler
@@ -51,6 +52,7 @@ class RuntimeAPI(abc.ABC):
         reply_to: str | None = None,
         reply_to_is_bot: bool | None = None,
         reply_to_message_id: int | None = None,
+        lane_class: LaneClass = LANE_UNKNOWN,
     ) -> Any:
         """Process a user message and return a ChatResult."""
 

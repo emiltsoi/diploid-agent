@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from diploid_agent.engine import TurnRequest, TurnResult
 from diploid_agent.engine.router import ModelRoute
+from diploid_agent.lanes import LANE_UNKNOWN, LaneClass
 from diploid_agent.memory import RecallResult
 from diploid_agent.models import SessionRecord
 from diploid_agent.persona_composer import PersonaPrompt
@@ -257,6 +258,7 @@ class RuntimePrompts:
         *,
         mcp_servers: list[dict[str, Any]] | None = None,
         skill_names: set[str] | None = None,
+        lane_class: LaneClass = LANE_UNKNOWN,
         on_chunk: Callable[[str], None] | None = None,
         on_update: Callable[[dict[str, Any]], None] | None = None,
     ) -> tuple[TurnResult, str]:
@@ -273,6 +275,7 @@ class RuntimePrompts:
             mcp_servers=mcp_servers or self._mcp_skills._active_mcp_servers(chat_id),
             soft_timeout=self.config.engine.soft_timeout,
             chat_id=chat_id,
+            lane_class=lane_class,
         )
         result = self.engine.prompt(request, on_chunk=on_chunk, on_update=on_update)
         if result.session_id is None:

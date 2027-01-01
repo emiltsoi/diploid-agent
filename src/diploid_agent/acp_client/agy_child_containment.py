@@ -6,10 +6,12 @@ canonicalization, or network policy cannot be represented exactly. The profile
 is not a hard same-user security boundary: the macOS compatibility baseline
 retains Mach/XPC and metadata residuals documented in the design artifact.
 
-strict-v1 network endpoints are deliberately narrower than numeric host:port
-filtering: only literal ``localhost:port`` is representable honestly by the
-platform grammar. That name denotes the dual-stack loopback host rather than
-one numeric IP; numeric IPs and other hostnames fail closed.
+strict-v1 loopback endpoints are deliberately narrow: literal
+``localhost:port`` is representable honestly by the platform grammar and denotes
+the dual-stack loopback host rather than one numeric IP. ``peer_endpoints`` may
+name literal IPv4 peers for operator evidence, but the platform grammar cannot
+pin that remote host; only the declared port is enforced in the rendered
+seatbelt profile.
 """
 
 from __future__ import annotations
@@ -120,6 +122,30 @@ def _parse_loopback_endpoint(value: str, label: str) -> str:
     if not 1 <= port <= 65535:
         raise ValueError(f"{label} port must be in 1..65535")
     return f"localhost:{port}"
+
+
+def _parse_ipv4_endpoint(value: str, label: str) -> str:
+    host, sep, port_text = value.rpartition(":")
+    if not sep or not host or not port_text:
+        raise ValueError(f"{label} must be exact host:port entries")
+    octets = host.split(".")
+    if len(octets) != 4:
+        raise ValueError(
+            f"{label} supports only literal IPv4 host:port entries; hostnames "
+            "cannot be represented by this macOS sandbox-exec endpoint grammar"
+        )
+    for octet in octets:
+        if not octet.isdigit() or not 0 <= int(octet) <= 255 or str(int(octet)) != octet:
+            raise ValueError(f"{label} host must be a literal IPv4 address")
+    try:
+        port = int(port_text)
+    except ValueError as exc:
+        raise ValueError(f"{label} port must be numeric") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError(f"{label} port must be in 1..65535")
+    # sandbox-exec remote tcp admits only '*' or 'localhost' as host, so the
+    # effective boundary is the pinned port; the declared IPv4 documents intent.
+    return f"*:{port}"
 
 
 def _endpoint_from_url(url: str) -> str:
@@ -323,8 +349,6 @@ class AgyMcpChildContainmentBuilder:
             if key in env:
                 raise ValueError(f"contained agy MCP child env may not override {key}")
         harness_env_present = "HARNESS_URL" in env or "HARNESS_API_KEY" in env
-        if harness_env_present and config.network != "harness":
-            raise ValueError("HARNESS_URL/HARNESS_API_KEY require child network=harness")
         if config.network == "harness" and "HARNESS_URL" not in env:
             raise ValueError("child network=harness requires sanitized HARNESS_URL")
         if config.network != "endpoints" and config.endpoints:
@@ -337,9 +361,26 @@ class AgyMcpChildContainmentBuilder:
             endpoints = [
                 _parse_loopback_endpoint(value, "child containment endpoints")
                 for value in config.endpoints
+            ] + [
+                _parse_ipv4_endpoint(value, "child containment peer endpoints")
+                for value in config.peer_endpoints
             ]
+            if "HARNESS_URL" in env:
+                harness_endpoint = _endpoint_from_url(env["HARNESS_URL"])
+                if harness_endpoint not in endpoints:
+                    raise ValueError(
+                        "HARNESS_URL endpoint is not declared in child containment endpoints"
+                    )
         elif config.network == "https-outbound":
+            if harness_env_present:
+                raise ValueError(
+                    "HARNESS_URL/HARNESS_API_KEY require child network=harness or endpoints"
+                )
             endpoints = ["*:443"]
+        elif harness_env_present:
+            raise ValueError(
+                "HARNESS_URL/HARNESS_API_KEY require child network=harness or endpoints"
+            )
 
         launch_path, launch_realpath = _resolve_launch_command(command)
         runtime_roots: set[Path] = set()
@@ -444,6 +485,11 @@ class AgyMcpChildContainmentBuilder:
                 for endpoint in sorted(set(endpoints))
             )
             lines.append(")")
+            mdns_socket = Path("/var/run/mDNSResponder").resolve()
+            lines.append(
+                "(allow network-outbound"
+                f" (remote unix-socket (path-literal {_seatbelt_string(str(mdns_socket))})))"
+            )
         profile_text = "\n".join(lines) + "\n"
         self._atomic_write_profile(profile_path, profile_text)
         digest = profile_digest(profile_text)

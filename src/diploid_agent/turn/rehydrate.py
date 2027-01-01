@@ -8,6 +8,7 @@ from collections.abc import Callable
 from typing import Any
 
 from diploid_agent.engine import TurnRequest, TurnResult
+from diploid_agent.lanes import LANE_CONTINUATION_OR_RESUMED
 from diploid_agent.models import ActiveTurn, ChatResult, PartialTurn, SessionRecord, WakeEvent
 from diploid_agent.plugins.contexts import PromptContext, RehydrationReason
 from diploid_agent.turn.base import TurnComponent
@@ -246,6 +247,7 @@ class TurnRehydrate(TurnComponent):
                     soft_timeout=self.runtime.config.engine.soft_timeout,
                     timeout=self.runtime.config.engine.timeout,
                     chat_id=chat_id,
+                    lane_class=LANE_CONTINUATION_OR_RESUMED,
                 )
                 self._reset_active_stream_buffers(chat_id)
                 try:
@@ -353,6 +355,7 @@ class TurnRehydrate(TurnComponent):
                     soft_timeout=self.runtime.config.engine.soft_timeout,
                     timeout=self.runtime.config.engine.timeout,
                     chat_id=chat_id,
+                    lane_class=LANE_CONTINUATION_OR_RESUMED,
                 )
                 self._reset_active_stream_buffers(chat_id)
                 try:
@@ -426,6 +429,7 @@ class TurnRehydrate(TurnComponent):
                     model,
                     on_chunk=on_chunk,
                     on_update=on_update,
+                    lane_class=LANE_CONTINUATION_OR_RESUMED,
                 )
                 if self.runtime.lifecycle_log is not None:
                     self.runtime.lifecycle_log.write(

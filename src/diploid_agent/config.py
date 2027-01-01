@@ -7,12 +7,22 @@ import json
 import math
 import os
 import re
+import stat
+import tempfile
+import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from diploid_agent.plan.models import TaskType
 
@@ -22,14 +32,20 @@ class Secrets(BaseModel):
     harness_api_key: str | None = Field(None, alias="HARNESS_API_KEY", repr=False)
     acp_api_key: str | None = Field(None, alias="ACP_API_KEY", repr=False)
 
-    @field_validator("windsurf_api_key", "harness_api_key", "acp_api_key")
+    @field_validator("windsurf_api_key", "harness_api_key", "acp_api_key", mode="before")
     @classmethod
-    def strip_secret(cls, v: str | None) -> str | None:
-        return v.strip() if v is not None else None
+    def strip_secret(cls, v: object) -> str | None:
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise TypeError("secret values must be strings")
+        return v.strip()
 
 
 _AGY_MCP_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_AGY_MCP_HARNESS_ENV_KEYS = {"HARNESS_URL", "HARNESS_API_KEY"}
+AGY_HARNESS_BROKER_TOKEN_ENV = "DIPLOID_HARNESS_BROKER_TOKEN"
+_AGY_MCP_HARNESS_ENV_KEYS = {"HARNESS_URL", "HARNESS_API_KEY", AGY_HARNESS_BROKER_TOKEN_ENV}
+_AGY_MESH_RUNTIME_TOOLS = frozenset({"mesh_send", "mesh_status", "mesh_list", "mesh_thread"})
 
 AgyMcpTrustClass = Literal[
     "t0-ephemeral",
@@ -37,6 +53,8 @@ AgyMcpTrustClass = Literal[
     "t2-trusted-persistent",
     "t3-high-trust-persistent",
 ]
+AgyHarnessCredentialScope = Literal["memory", "mesh-runtime"]
+
 AgyMcpCapabilityClass = Literal[
     "local-read",
     "local-write",
@@ -117,11 +135,11 @@ class AgyMcpChildContainmentConfig(BaseModel):
     exact operator escape hatch and is valid only together with the grant-level
     ``accept_unsandboxed_child=true`` acknowledgement. Network/filesystem
     fields are exact additive classes; they never imply method, tool, memory,
-    mesh, or other capability permission. strict-v1 currently accepts only
-    literal ``localhost:port`` endpoint entries. ``localhost`` is the dual-stack
-    loopback host name, not a single numeric IP; numeric and other hostname
-    endpoints fail closed because this macOS endpoint grammar cannot represent
-    them exactly.
+    mesh, or other capability permission. strict-v1 accepts literal
+    ``localhost:port`` endpoint entries exactly. ``localhost`` is the dual-stack
+    loopback host name, not a single numeric IP. ``peer_endpoints`` accepts
+    literal IPv4 host:port entries, but the macOS endpoint grammar cannot pin
+    the remote host: the rendered seatbelt boundary is only the declared port.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -130,12 +148,13 @@ class AgyMcpChildContainmentConfig(BaseModel):
     profile: Literal["strict-v1"] = "strict-v1"
     network: Literal["none", "harness", "endpoints", "https-outbound"] = "none"
     endpoints: list[str] = Field(default_factory=list)
+    peer_endpoints: list[str] = Field(default_factory=list)
     read_roots: list[Path] = Field(default_factory=list)
     write_roots: list[Path] = Field(default_factory=list)
     python_runtime: bool = False
     additional_executables: list[Path] = Field(default_factory=list)
 
-    @field_validator("endpoints")
+    @field_validator("endpoints", "peer_endpoints")
     @classmethod
     def _validate_endpoints(cls, v: list[str]) -> list[str]:
         if len(set(v)) != len(v):
@@ -155,6 +174,12 @@ class AgyMcpChildContainmentConfig(BaseModel):
             if not path.is_absolute():
                 raise ValueError("agy MCP child containment paths must be absolute")
         return expanded
+
+    @model_validator(mode="after")
+    def _peer_endpoints_require_endpoints_network(self) -> AgyMcpChildContainmentConfig:
+        if self.peer_endpoints and self.network != "endpoints":
+            raise ValueError("agy MCP child peer_endpoints require network=endpoints")
+        return self
 
 
 class AgyMcpServerGrantConfig(BaseModel):
@@ -193,6 +218,7 @@ class AgyMcpServerGrantConfig(BaseModel):
     env_allowlist: list[str] = Field(default_factory=list)
     allow_harness_url: bool = False
     allow_harness_api_key: bool = False
+    harness_credential_scopes: list[AgyHarnessCredentialScope] = Field(default_factory=list)
     accept_unsandboxed_child: bool = False
     child_containment: AgyMcpChildContainmentConfig = Field(
         default_factory=AgyMcpChildContainmentConfig
@@ -271,6 +297,17 @@ class AgyMcpServerGrantConfig(BaseModel):
                 raise ValueError("agy MCP harness env keys require their explicit boolean grants")
         return v
 
+    @field_validator("harness_credential_scopes")
+    @classmethod
+    def _validate_harness_credential_scopes(
+        cls, v: list[AgyHarnessCredentialScope]
+    ) -> list[AgyHarnessCredentialScope]:
+        if len(set(v)) != len(v):
+            raise ValueError("agy MCP harness_credential_scopes must not contain duplicates")
+        if len(v) > 1:
+            raise ValueError("agy MCP v1 grants may carry at most one harness credential scope")
+        return v
+
     @field_validator("request_timeout_s")
     @classmethod
     def _validate_request_timeout(cls, v: float | None) -> float | None:
@@ -312,6 +349,18 @@ class AgyMcpServerGrantConfig(BaseModel):
         containment_explicit = "child_containment" in self.model_fields_set
         containment = self.child_containment
         capabilities = set(self.capability_classes)
+
+        if self.harness_credential_scopes:
+            if self.transport != "stdio" or self.child_containment.backend != "seatbelt":
+                raise ValueError(
+                    "agy MCP harness credential scopes require seatbelt-backed stdio containment"
+                )
+            if self.harness_credential_scopes[0] == "mesh-runtime" and (
+                not self.tools or any(tool not in _AGY_MESH_RUNTIME_TOOLS for tool in self.tools)
+            ):
+                raise ValueError(
+                    "mesh-runtime credential grants allow only mesh_send, mesh_status, mesh_list, and mesh_thread"
+                )
 
         if "*" in self.tools:
             raise ValueError(
@@ -409,6 +458,7 @@ class AgyMcpServerGrantConfig(BaseModel):
                 nondefault = (
                     containment.network != "none"
                     or bool(containment.endpoints)
+                    or bool(containment.peer_endpoints)
                     or bool(containment.read_roots)
                     or bool(containment.write_roots)
                     or containment.python_runtime
@@ -505,6 +555,7 @@ class AgyMcpPolicyConfig(BaseModel):
                     or containment.backend != "seatbelt"
                     or containment.network not in {"none", "harness"}
                     or containment.endpoints
+                    or containment.peer_endpoints
                     or containment.write_roots
                     or grant.allow_child_https_outbound
                     or grant.allow_harness_api_key
@@ -581,6 +632,7 @@ class AgyMcpPolicyConfig(BaseModel):
                     "env_allowlist_sha256": _canonical_sha256(sorted(grant.env_allowlist)),
                     "allow_harness_url": grant.allow_harness_url,
                     "allow_harness_api_key": grant.allow_harness_api_key,
+                    "harness_credential_scopes": list(grant.harness_credential_scopes),
                     "request_timeout_present": grant.request_timeout_s is not None,
                     "tool_timeouts_count": len(grant.tool_timeouts),
                     "launch_pins": {
@@ -597,6 +649,7 @@ class AgyMcpPolicyConfig(BaseModel):
                         if grant.transport == "stdio"
                         else "not-applicable",
                         "endpoint_count": len(containment.endpoints),
+                        "peer_endpoint_count": len(containment.peer_endpoints),
                         "read_root_count": len(containment.read_roots),
                         "write_root_count": len(containment.write_roots),
                         "python_runtime": containment.python_runtime,
@@ -626,21 +679,23 @@ class SubstrateConfig(BaseModel):
     auth_method: Literal["operator-existing", "unmanaged"] | None = None
     mcp_policy: AgyMcpPolicyConfig | None = None
     read_file_allowlist: list[Path] = Field(default_factory=list)
+    write_file_allowlist: list[Path] = Field(default_factory=list)
 
     @field_validator("seat_root", "home_root")
     @classmethod
     def expand_seat_root(cls, v: Path | None) -> Path | None:
         return v.expanduser() if v is not None else None
 
-    @field_validator("read_file_allowlist")
+    @field_validator("read_file_allowlist", "write_file_allowlist")
     @classmethod
-    def validate_read_file_allowlist(cls, v: list[Path]) -> list[Path]:
+    def validate_file_allowlists(cls, v: list[Path], info: ValidationInfo) -> list[Path]:
+        field = info.field_name
         expanded = [path.expanduser() for path in v]
         if len(set(expanded)) != len(expanded):
-            raise ValueError("substrate.read_file_allowlist must not contain duplicates")
+            raise ValueError(f"substrate.{field} must not contain duplicates")
         for path in expanded:
             if not path.is_absolute():
-                raise ValueError("substrate.read_file_allowlist paths must be absolute")
+                raise ValueError(f"substrate.{field} paths must be absolute")
         return expanded
 
     @model_validator(mode="after")
@@ -659,6 +714,7 @@ class SubstrateConfig(BaseModel):
             "auth_method",
             "mcp_policy",
             "read_file_allowlist",
+            "write_file_allowlist",
         }.intersection(self.model_fields_set)
         if self.kind != "agy" and agy_fields:
             raise ValueError(
@@ -1466,6 +1522,396 @@ class ManualFoldConfig(BaseModel):
         return self
 
 
+class OperatorPermissionsConfig(BaseModel):
+    """Operator approval control-plane configuration.
+
+    ``Config.load(...).harness.operator_permissions`` is the single merged-config
+    source for the operator identity. The runtime owns enforcement; the Telegram
+    poller already loads the same merged ``Config`` object and must not grow a
+    divergent poller-only identity source.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    backend: Literal["telegram"] = "telegram"
+    request_ttl_seconds: float = Field(default=180.0, gt=0, le=3600.0, allow_inf_nan=False)
+    max_pending_per_chat: int = Field(default=1, ge=1, le=1)
+    repeat_suppression_seconds: float = Field(default=600.0, gt=0, le=86400.0, allow_inf_nan=False)
+    dynamic_read_file: bool = False
+    operator_chat_id: int = 0
+    operator_user_id: int = 0
+    protected_paths: list[str] = Field(default_factory=list)
+    audit_path: Path | None = None
+
+    @field_validator("audit_path")
+    @classmethod
+    def _expand_audit_path(cls, v: Path | None) -> Path | None:
+        return v.expanduser() if v is not None else None
+
+    @model_validator(mode="after")
+    def _validate_enabled_shape(self) -> OperatorPermissionsConfig:
+        if not self.enabled:
+            return self
+        if self.operator_chat_id == 0:
+            raise ValueError(
+                "harness.operator_permissions.operator_chat_id must be nonzero when enabled"
+            )
+        if self.operator_user_id == 0:
+            raise ValueError(
+                "harness.operator_permissions.operator_user_id must be nonzero when enabled"
+            )
+        if self.backend != "telegram":
+            raise ValueError("harness.operator_permissions backend must be 'telegram'")
+
+        normalized: list[str] = []
+        for raw in self.protected_paths:
+            if not raw or "\x00" in raw:
+                raise ValueError(
+                    "harness.operator_permissions.protected_paths entries must be valid paths"
+                )
+            candidate = Path(raw).expanduser()
+            if not candidate.is_absolute():
+                raise ValueError(
+                    "harness.operator_permissions.protected_paths entries must be absolute"
+                )
+            try:
+                resolved = candidate.resolve(strict=False)
+            except (OSError, RuntimeError) as exc:
+                raise ValueError(
+                    "harness.operator_permissions.protected_paths entries must resolve cleanly"
+                ) from exc
+            normalized.append(str(resolved))
+        for index, first in enumerate(normalized):
+            for second in normalized[index + 1 :]:
+                if _paths_may_alias(Path(first), Path(second)):
+                    raise ValueError(
+                        "harness.operator_permissions.protected_paths must resolve distinctly"
+                    )
+        self.protected_paths = normalized
+        return self
+
+
+def _permission_path_comparison_key(path: Path) -> str:
+    """Return a conservative filesystem-insensitive key for security comparisons.
+
+    POSIX ``Path.resolve()`` is lexical about case spelling: on the primary
+    macOS deployment platform, differently cased spellings can name the same
+    file while remaining distinct strings. This key deliberately errs toward
+    treating Unicode/case variants as aliases. The false-positive direction is
+    a hard deny/rejected config, never a grant.
+    """
+    return unicodedata.normalize("NFD", os.fspath(path)).casefold()
+
+
+def _lexical_path_within(path: Path, root: Path) -> bool:
+    path_key = _permission_path_comparison_key(path)
+    root_key = _permission_path_comparison_key(root)
+    try:
+        return os.path.commonpath((path_key, root_key)) == root_key
+    except ValueError:
+        return False
+
+
+def _normalized_path_parts(parts: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(
+        unicodedata.normalize("NFD", part).casefold() for part in parts if part not in ("", os.sep)
+    )
+
+
+def _nearest_existing_path_anchor(path: Path) -> tuple[Path, tuple[str, ...]]:
+    """Return the nearest existing ancestor and the nonexistent suffix below it."""
+    for anchor in (path, *path.parents):
+        try:
+            anchor.stat()
+        except OSError:
+            continue
+        return anchor, tuple(path.relative_to(anchor).parts)
+    # Absolute POSIX paths always reach ``/``; this fallback is defensive for
+    # unusual Path implementations or transient root stat failures.
+    return Path(path.anchor), tuple(part for part in path.parts if part != path.anchor)
+
+
+def _existing_path_suffix_within(descendant: Path, ancestor_object: Path) -> tuple[str, ...] | None:
+    """Return descendant's suffix below an object-identical existing ancestor.
+
+    ``Path`` spelling cannot express firmlinks/bind aliases directly. Walk the
+    descendant's lexical ancestors and use ``samefile`` object identity instead.
+    """
+    for ancestor in (descendant, *descendant.parents):
+        try:
+            if os.path.samefile(ancestor, ancestor_object):
+                return tuple(descendant.relative_to(ancestor).parts)
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _object_relative_suffixes(
+    first: Path, second: Path
+) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+    """Express two paths as suffixes beneath one object-identical existing anchor.
+
+    Nonexistent leaves cannot be compared with ``samefile`` directly. Compare
+    their nearest existing anchors instead, then reconcile the relative suffixes
+    beneath the deeper/shallower anchor when those anchors are object-identical
+    or one is physically inside the other. If the existing anchors are unrelated
+    filesystem objects, descendants that do not exist yet cannot be proven to
+    alias through this evidence and the caller must not treat them as equal.
+    """
+    first_anchor, first_tail = _nearest_existing_path_anchor(first)
+    second_anchor, second_tail = _nearest_existing_path_anchor(second)
+
+    first_within_second = _existing_path_suffix_within(first_anchor, second_anchor)
+    if first_within_second is not None:
+        return (
+            _normalized_path_parts(first_within_second + first_tail),
+            _normalized_path_parts(second_tail),
+        )
+
+    second_within_first = _existing_path_suffix_within(second_anchor, first_anchor)
+    if second_within_first is not None:
+        return (
+            _normalized_path_parts(first_tail),
+            _normalized_path_parts(second_within_first + second_tail),
+        )
+    return None
+
+
+def _paths_may_alias(first: Path, second: Path) -> bool:
+    if _permission_path_comparison_key(first) == _permission_path_comparison_key(second):
+        return True
+    try:
+        if os.path.samefile(first, second):
+            return True
+    except (OSError, ValueError):
+        pass
+    suffixes = _object_relative_suffixes(first, second)
+    return suffixes is not None and suffixes[0] == suffixes[1]
+
+
+def _path_within(path: Path, root: Path) -> bool:
+    if _lexical_path_within(path, root):
+        return True
+    suffixes = _object_relative_suffixes(path, root)
+    if suffixes is None:
+        return False
+    path_parts, root_parts = suffixes
+    return len(path_parts) >= len(root_parts) and path_parts[: len(root_parts)] == root_parts
+
+
+def _passwd_operator_home() -> Path | None:
+    """Return the passwd-account home when the platform exposes it."""
+    if not hasattr(os, "getuid"):
+        return None
+    try:
+        import pwd
+
+        return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    except (ImportError, KeyError, OSError):
+        return None
+
+
+def _agent_writable_roots(config: Config) -> list[Path]:
+    """Best-effort writable-root evidence available from the current config.
+
+    This is deliberately limited to roots the config can name. It is not a claim
+    that OS containment is a complete same-user security boundary.
+    """
+    substrate = config.engine.substrate
+    if substrate.kind != "agy" or substrate.seat_root is None:
+        return []
+    try:
+        seat_root = substrate.seat_root.expanduser().resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(
+            "operator permissions audit safety cannot resolve substrate.seat_root"
+        ) from exc
+
+    # ``writable_roots=['seat']`` is conservative evidence even though the
+    # current Seatbelt renderer decomposes it into workspace/tmp/home subpaths.
+    roots = [seat_root]
+    if substrate.state_layout == "shared-operator":
+        operator_home = _passwd_operator_home()
+        if operator_home is None:
+            raise ValueError(
+                "operator permissions audit safety requires a passwd-resolved operator home"
+            )
+        roots.append(operator_home / ".gemini")
+    for write_path in substrate.write_file_allowlist:
+        try:
+            roots.append(write_path.expanduser().resolve(strict=False))
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(
+                "operator permissions audit safety cannot resolve a substrate write_file_allowlist path"
+            ) from exc
+    if substrate.mcp_policy is not None:
+        stdio_grants = [
+            grant for grant in substrate.mcp_policy.grants if grant.transport == "stdio"
+        ]
+        if stdio_grants:
+            # Every seatbelted stdio child receives a writable harness-generated
+            # runtime home/tmp. That base is deliberately disjoint from the seat,
+            # so include it as audit-writability evidence in addition to explicit
+            # write_roots. Lazy import avoids a config <-> containment module cycle.
+            from diploid_agent.acp_client.agy_child_containment import (
+                default_child_containment_base,
+            )
+
+            try:
+                roots.append(default_child_containment_base().expanduser().resolve(strict=False))
+            except (OSError, RuntimeError) as exc:
+                raise ValueError(
+                    "operator permissions audit safety cannot resolve the agy MCP child runtime root"
+                ) from exc
+        for grant in substrate.mcp_policy.grants:
+            for write_root in grant.child_containment.write_roots:
+                try:
+                    roots.append(write_root.expanduser().resolve(strict=False))
+                except (OSError, RuntimeError) as exc:
+                    raise ValueError(
+                        "operator permissions audit safety cannot resolve an agy MCP write root"
+                    ) from exc
+    return roots
+
+
+def _validate_operator_audit_path(config: Config) -> None:
+    operator_permissions = config.harness.operator_permissions
+    audit_path_value = operator_permissions.audit_path
+    if audit_path_value is None:
+        raise ValueError("harness.operator_permissions.audit_path is required when enabled")
+    if "\x00" in os.fspath(audit_path_value):
+        raise ValueError("harness.operator_permissions.audit_path must be a valid path")
+    try:
+        audit_path = audit_path_value.expanduser().resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("harness.operator_permissions.audit_path must resolve cleanly") from exc
+    if not audit_path.is_absolute():
+        raise ValueError("harness.operator_permissions.audit_path must resolve absolute")
+
+    for root in _agent_writable_roots(config):
+        if _path_within(audit_path, root):
+            raise ValueError(
+                "harness.operator_permissions.audit_path must be outside agent-writable roots"
+            )
+
+    parent = audit_path.parent
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ValueError(
+            "harness.operator_permissions.audit_path parent cannot be created/used"
+        ) from exc
+
+    try:
+        parent_stat = os.lstat(parent)
+    except OSError as exc:
+        raise ValueError(
+            "harness.operator_permissions.audit_path parent cannot be created/used"
+        ) from exc
+    if stat.S_ISLNK(parent_stat.st_mode) or not stat.S_ISDIR(parent_stat.st_mode):
+        raise ValueError("harness.operator_permissions.audit_path parent must be a real directory")
+    if hasattr(os, "getuid") and parent_stat.st_uid != os.getuid():
+        raise ValueError(
+            "harness.operator_permissions.audit_path parent must be owned by the harness user"
+        )
+    if stat.S_IMODE(parent_stat.st_mode) & 0o022:
+        raise ValueError(
+            "harness.operator_permissions.audit_path parent must not be group/world writable"
+        )
+
+    try:
+        with tempfile.TemporaryFile(dir=parent):
+            pass
+    except OSError as exc:
+        raise ValueError(
+            "harness.operator_permissions.audit_path parent cannot be created/used"
+        ) from exc
+
+    try:
+        file_stat = os.lstat(audit_path)
+    except FileNotFoundError:
+        file_stat = None
+    except OSError as exc:
+        raise ValueError("harness.operator_permissions.audit_path cannot be inspected") from exc
+    if file_stat is not None:
+        if stat.S_ISLNK(file_stat.st_mode) or not stat.S_ISREG(file_stat.st_mode):
+            raise ValueError("harness.operator_permissions.audit_path must be a regular file")
+        if hasattr(os, "getuid") and file_stat.st_uid != os.getuid():
+            raise ValueError(
+                "harness.operator_permissions.audit_path must be owned by the harness user"
+            )
+        if stat.S_IMODE(file_stat.st_mode) & 0o022:
+            raise ValueError(
+                "harness.operator_permissions.audit_path must not be group/world writable"
+            )
+        if file_stat.st_nlink != 1:
+            raise ValueError("harness.operator_permissions.audit_path must not be hard-linked")
+        try:
+            with open(audit_path, "a", encoding="utf-8"):
+                pass
+        except OSError as exc:
+            raise ValueError("harness.operator_permissions.audit_path must be appendable") from exc
+
+    operator_permissions.audit_path = audit_path
+
+
+def _validate_enabled_operator_permissions(config: Config) -> None:
+    operator_permissions = config.harness.operator_permissions
+    if not operator_permissions.enabled:
+        return
+    if operator_permissions.operator_chat_id == 0:
+        raise ValueError(
+            "harness.operator_permissions.operator_chat_id must be nonzero when enabled"
+        )
+    if operator_permissions.operator_user_id == 0:
+        raise ValueError(
+            "harness.operator_permissions.operator_user_id must be nonzero when enabled"
+        )
+    if operator_permissions.backend != "telegram":
+        raise ValueError("harness.operator_permissions backend must be 'telegram'")
+    harness_api_key = config.secrets.harness_api_key if config.secrets is not None else None
+    if not harness_api_key:
+        raise ValueError(
+            "harness.operator_permissions requires a non-empty HARNESS_API_KEY when enabled"
+        )
+    substrate = config.engine.substrate
+    if substrate.kind != "agy" or substrate.containment != "sandbox-exec":
+        raise ValueError(
+            "harness.operator_permissions requires substrate.kind='agy' with "
+            "substrate.containment='sandbox-exec' when enabled"
+        )
+    if substrate.mcp_policy is not None:
+        for grant in substrate.mcp_policy.grants:
+            if grant.transport != "stdio":
+                raise ValueError(
+                    "harness.operator_permissions supports only seatbelted stdio agy MCP "
+                    "grants when enabled; direct HTTP MCP trust cannot supply audit-writability evidence"
+                )
+            if grant.child_containment.backend != "seatbelt":
+                raise ValueError(
+                    "harness.operator_permissions requires every stdio agy MCP grant "
+                    "to use seatbelt child containment when enabled"
+                )
+            if grant.allow_harness_api_key:
+                raise ValueError(
+                    "harness.operator_permissions forbids HARNESS_API_KEY injection "
+                    "into stdio agy MCP children when enabled"
+                )
+    _validate_operator_audit_path(config)
+
+
+def _validate_scoped_broker_loopback(config: Config) -> None:
+    """Scoped broker bearer routes must never be exposed off-loopback."""
+    substrate = config.engine.substrate
+    policy = substrate.mcp_policy
+    if policy is None or not any(grant.harness_credential_scopes for grant in policy.grants):
+        return
+    listen_host = (config.harness.listen_host or "").strip().strip("[]")
+    if listen_host not in {"127.0.0.1", "::1", "localhost"}:
+        raise ValueError("agy MCP scoped broker credentials require loopback listen_host")
+
+
 class HarnessConfig(BaseModel):
     sessions_root: Path = Path("sessions")
     session_store_path: Path = Path("sessions.jsonl")
@@ -1507,6 +1953,9 @@ class HarnessConfig(BaseModel):
     plugin_paths: list[Path] = Field(default_factory=lambda: [Path("~/.devin/plugins")])
     plugins: list[PluginConfig] = Field(default_factory=list)
     telegram: TelegramConfig = Field(default_factory=TelegramConfig)
+    operator_permissions: OperatorPermissionsConfig = Field(
+        default_factory=OperatorPermissionsConfig
+    )
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     metrics: MetricsConfig = Field(default_factory=MetricsConfig)
@@ -1557,6 +2006,10 @@ class HarnessConfig(BaseModel):
             self.wake_store_path = self.session_store_path.parent / "wake_queue.jsonl"
         if self.cron.state_path is None:
             self.cron.state_path = self.session_store_path.parent / "cron_state.jsonl"
+        if self.operator_permissions.audit_path is None:
+            self.operator_permissions.audit_path = (
+                self.session_store_path.expanduser().parent / "permission-events.jsonl"
+            )
         return self
 
     @field_validator("plugin_paths")
@@ -1586,6 +2039,12 @@ class Config(BaseModel):
     persona: PersonaConfig
     harness: HarnessConfig = Field(default_factory=HarnessConfig)
     secrets: Secrets | None = None
+
+    @model_validator(mode="after")
+    def _validate_operator_permissions_when_enabled(self) -> Config:
+        _validate_scoped_broker_loopback(self)
+        _validate_enabled_operator_permissions(self)
+        return self
 
     @classmethod
     def load(
@@ -1642,7 +2101,18 @@ class Config(BaseModel):
         )
         acp_api_key = os.environ.get("ACP_API_KEY") or secrets_data.pop("ACP_API_KEY", None)
 
-        secrets: dict[str, str] = dict(data.get("secrets") or {})
+        raw_config_secrets = data.get("secrets") or {}
+        if not isinstance(raw_config_secrets, dict):
+            raise TypeError(
+                f"Config 'secrets' section must be a mapping, got {type(raw_config_secrets).__name__}"
+            )
+        secrets: dict[str, Any] = {}
+        for key, value in raw_config_secrets.items():
+            if not isinstance(key, str):
+                raise TypeError("Config secrets keys must be strings")
+            if value is not None and not isinstance(value, str):
+                raise TypeError(f"Config secret {key} must be a string")
+            secrets[key] = value
         if windsurf_api_key:
             secrets["WINDSURF_API_KEY"] = windsurf_api_key
         if harness_api_key:
@@ -1650,7 +2120,9 @@ class Config(BaseModel):
         if acp_api_key:
             secrets["ACP_API_KEY"] = acp_api_key
         if secrets:
-            data["secrets"] = secrets
+            # Keep validation-error input representations secret-safe: a raw
+            # secrets mapping would echo values if a later model validator fails.
+            data["secrets"] = Secrets(**secrets)
 
         config = cls(**data)
         if os.environ.get("DIPLOID_PRIVATE_IDENTITY_PATHS") == "1":

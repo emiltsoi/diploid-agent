@@ -27,12 +27,15 @@ from diploid_agent.config import AgyMcpPolicyConfig, AgyMcpServerGrantConfig
 
 
 def _agy_test_profile(
-    tmp_path: Path, policy: AgyMcpPolicyConfig | None = None
+    tmp_path: Path,
+    policy: AgyMcpPolicyConfig | None = None,
+    harness_api_key: str | None = None,
 ) -> AgySubstrateProfile:
     return AgySubstrateProfile(
         seat_root=tmp_path / "seat",
         state_layout="isolated-seat",
         mcp_policy=policy,
+        harness_api_key=harness_api_key,
     )
 
 
@@ -601,7 +604,12 @@ def test_lifecycle_methods_survive_restrictive_policy_and_probe_notification_is_
             assert status == 200
             assert "error" not in response
 
-        for method in ("notifications/initialized", "notifications/cancelled"):
+        for method in (
+            "notifications/initialized",
+            "notifications/cancelled",
+            "notifications/roots/list_changed",
+            "notifications/progress",
+        ):
             status, _ = manager.handle_post(
                 "/mcp/fixture", json.dumps({"jsonrpc": "2.0", "method": method}).encode()
             )
@@ -742,6 +750,54 @@ def test_explicit_harness_flags_allow_exactly_the_intended_env_keys(tmp_path: Pa
             "HARNESS_URL": "http://127.0.0.1:4003",
             "HARNESS_API_KEY": "fixture-harness-key",
         }
+    finally:
+        delivery.close()
+
+
+def test_harness_api_key_grant_injects_delivery_key_when_env_absent(tmp_path: Path) -> None:
+    policy = _stdio_policy(allow_harness_api_key=True)
+    delivery = _agy_test_profile(
+        tmp_path, policy, harness_api_key="delivery-supplied-key"
+    ).mcp_delivery
+    sandbox = AcpSandbox()
+    try:
+        normalized = delivery.normalize(
+            sandbox,
+            [
+                {
+                    "name": "fixture",
+                    "command": sys.executable,
+                    "args": [str(_fixture_path())],
+                    "env": [],
+                }
+            ],
+        )
+        assert normalized[0]["_diploid_bridge"]["env"] == {
+            "HARNESS_API_KEY": "delivery-supplied-key",
+        }
+    finally:
+        delivery.close()
+
+
+def test_harness_api_key_not_injected_without_grant_flag(tmp_path: Path) -> None:
+    policy = _stdio_policy()
+    delivery = _agy_test_profile(
+        tmp_path, policy, harness_api_key="delivery-supplied-key"
+    ).mcp_delivery
+    sandbox = AcpSandbox()
+    try:
+        normalized = delivery.normalize(
+            sandbox,
+            [
+                {
+                    "name": "fixture",
+                    "command": sys.executable,
+                    "args": [str(_fixture_path())],
+                    "env": [],
+                }
+            ],
+        )
+        assert normalized[0]["_diploid_bridge"]["env"] == {}
     finally:
         delivery.close()
 

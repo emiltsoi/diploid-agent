@@ -91,6 +91,7 @@ class RuntimeLifecycle:
         runtime_api: RuntimeAPI,
         engine_fn: Callable[[], Any] | None = None,
         notifier_fn: Callable[[], Any] | None = None,
+        operator_permission_shutdown_fn: Callable[[], None] | None = None,
     ) -> None:
         self._state = state
         self._config = config
@@ -120,6 +121,7 @@ class RuntimeLifecycle:
         self._runtime_api = runtime_api
         self._engine_fn = engine_fn
         self._notifier_fn = notifier_fn
+        self._operator_permission_shutdown_fn = operator_permission_shutdown_fn
         self._wake_executor: ThreadPoolExecutor | None = ThreadPoolExecutor(
             max_workers=4,
             thread_name_prefix="wake-worker",
@@ -222,84 +224,106 @@ class RuntimeLifecycle:
         """Create a notifier that bypasses the outbox if possible."""
         return self._outbox._create_direct_notifier()
 
-    def shutdown(self, drain_timeout: float = 120.0) -> None:
-        """Drain active turns, notify plugins, and stop background workers."""
-        self._state.started = False
-        self._state.restart_draining.set()
+    def _shutdown_engine_and_operator_permissions(self) -> None:
+        """Best-effort critical transport/authority shutdown, isolated from earlier failures."""
+        engine = None
         try:
-            if not self._restart._wait_for_active_turns(drain_timeout):
-                logger.warning(
-                    "Shutdown drain cap (%.0fs) expired with turn(s) still active",
-                    drain_timeout,
-                )
-        except Exception:
-            logger.exception("Failed to drain active turns during shutdown")
-        self._timer_service.stop()
-        if self._cron_service is not None:
-            self._cron_service.stop()
-        self._typing.stop()
-        try:
-            self._event_bus.unsubscribe(self._on_event)
-        except ValueError:
-            pass
-        self._instance_manager.stop_heartbeat()
-        self._task_engine.shutdown(wait=False)
-        self._event_bus.stop()
-        with self._lock:
-            wake_executor = self._wake_executor
-            self._wake_executor = None
-        if wake_executor is not None:
-            wake_executor.shutdown(wait=True)
-        with self._lock:
-            skip_plugin_flush = self._plugins_flushed_for_shutdown or (
-                self._state.restart_draining.is_set() and self._state.pending_restart is not None
+            engine = (
+                self._engine_fn()
+                if self._engine_fn is not None
+                else getattr(self._runtime_api, "engine", None)
             )
-            if not skip_plugin_flush:
-                self._plugins_flushed_for_shutdown = True
-        if not skip_plugin_flush:
-            now = time.time()
-            for chat_id in list(self._store.keys()):
-                record = self._chat_store.active_record(chat_id)
-                self._plugins.on_shutdown(
-                    chat_id,
-                    ShutdownContext(
-                        chat_id=chat_id,
-                        record=record,
-                        reason="shutdown",
-                        now=now,
-                        instance_id=self._instance_id,
-                        instance_started_at=self._instance_started_at,
-                    ),
-                )
-        self._plugins.stop_all()
-
-        with self._lock:
-            managers = list(self._memory_managers.values())
-            self._memory_managers.clear()
-        for manager in managers:
-            manager.close()
-
-        notifier = (
-            self._notifier_fn()
-            if self._notifier_fn is not None
-            else getattr(self._runtime_api, "notifier", None)
-        )
-        if notifier is not None and callable(getattr(notifier, "close", None)):
-            try:
-                notifier.close()
-            except Exception:
-                logger.warning("Failed to close notifier during shutdown", exc_info=True)
-
-        engine = (
-            self._engine_fn()
-            if self._engine_fn is not None
-            else getattr(self._runtime_api, "engine", None)
-        )
+        except Exception:
+            logger.warning("Failed to resolve engine during shutdown", exc_info=True)
         if engine is not None and callable(getattr(engine, "close", None)):
             try:
                 engine.close()
             except Exception:
                 logger.warning("Failed to close engine during shutdown", exc_info=True)
+
+        if self._operator_permission_shutdown_fn is not None:
+            try:
+                self._operator_permission_shutdown_fn()
+            except Exception:
+                logger.warning("Failed to shut down operator permissions", exc_info=True)
+
+    def shutdown(self, drain_timeout: float = 120.0) -> None:
+        """Drain active turns, notify plugins, and stop background workers.
+
+        Engine close invalidates/finalizes ACP permission generations before
+        coordinator shutdown. Keep that critical section in ``finally`` so a
+        non-critical service/plugin/memory shutdown exception cannot strand
+        operator authority or terminal wire evidence.
+        """
+        self._state.started = False
+        self._state.restart_draining.set()
+        try:
+            try:
+                if not self._restart._wait_for_active_turns(drain_timeout):
+                    logger.warning(
+                        "Shutdown drain cap (%.0fs) expired with turn(s) still active",
+                        drain_timeout,
+                    )
+            except Exception:
+                logger.exception("Failed to drain active turns during shutdown")
+            self._timer_service.stop()
+            if self._cron_service is not None:
+                self._cron_service.stop()
+            self._typing.stop()
+            try:
+                self._event_bus.unsubscribe(self._on_event)
+            except ValueError:
+                pass
+            self._instance_manager.stop_heartbeat()
+            self._task_engine.shutdown(wait=False)
+            self._event_bus.stop()
+            with self._lock:
+                wake_executor = self._wake_executor
+                self._wake_executor = None
+            if wake_executor is not None:
+                wake_executor.shutdown(wait=True)
+            with self._lock:
+                skip_plugin_flush = self._plugins_flushed_for_shutdown or (
+                    self._state.restart_draining.is_set()
+                    and self._state.pending_restart is not None
+                )
+                if not skip_plugin_flush:
+                    self._plugins_flushed_for_shutdown = True
+            if not skip_plugin_flush:
+                now = time.time()
+                for chat_id in list(self._store.keys()):
+                    record = self._chat_store.active_record(chat_id)
+                    self._plugins.on_shutdown(
+                        chat_id,
+                        ShutdownContext(
+                            chat_id=chat_id,
+                            record=record,
+                            reason="shutdown",
+                            now=now,
+                            instance_id=self._instance_id,
+                            instance_started_at=self._instance_started_at,
+                        ),
+                    )
+            self._plugins.stop_all()
+
+            with self._lock:
+                managers = list(self._memory_managers.values())
+                self._memory_managers.clear()
+            for manager in managers:
+                manager.close()
+
+            notifier = (
+                self._notifier_fn()
+                if self._notifier_fn is not None
+                else getattr(self._runtime_api, "notifier", None)
+            )
+            if notifier is not None and callable(getattr(notifier, "close", None)):
+                try:
+                    notifier.close()
+                except Exception:
+                    logger.warning("Failed to close notifier during shutdown", exc_info=True)
+        finally:
+            self._shutdown_engine_and_operator_permissions()
 
     # ------------------------------------------------------- event handlers
 

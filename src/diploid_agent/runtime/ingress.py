@@ -9,6 +9,12 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from diploid_agent.dispatch import DispatchStatus
+from diploid_agent.lanes import (
+    LANE_FOREGROUND_CHAT,
+    LaneClass,
+    lane_for_wake,
+    normalize_lane_class,
+)
 from diploid_agent.locking import locked
 from diploid_agent.models import ChatResult, WakeEvent
 
@@ -102,7 +108,14 @@ class RuntimeIngress:
         reply_to_is_bot: bool | None = None,
         reply_to_message_id: int | None = None,
         notify: bool = True,
+        lane_class: LaneClass = "unknown",
     ) -> ChatResult:
+        lane_class = normalize_lane_class(lane_class)
+        operator_chat_id = self._config.harness.operator_permissions.operator_chat_id
+        if lane_class == LANE_FOREGROUND_CHAT and (
+            operator_chat_id == 0 or chat_id != str(operator_chat_id)
+        ):
+            lane_class = "unknown"
         if not self._instance_manager.acquire(chat_id):
             # The chat is busy with another turn. Rather than dropping the user
             # message, queue it as a high-priority wake so it runs when the
@@ -116,6 +129,9 @@ class RuntimeIngress:
                 "notify": True,
                 "retry_after": 2.0,
             }
+            if lane_class == LANE_FOREGROUND_CHAT:
+                payload["lane_class"] = LANE_FOREGROUND_CHAT
+                payload["chat_id"] = chat_id
             self._wake_queue.enqueue(
                 WakeEvent(
                     id="",
@@ -143,6 +159,7 @@ class RuntimeIngress:
                 reply_to_message_id=reply_to_message_id,
                 notify=notify,
                 other_instance_running=False,
+                lane_class=lane_class,
             )
             if result is not None and reply_to_message_id is not None:
                 result.reply_to_message_id = reply_to_message_id
@@ -301,6 +318,7 @@ class RuntimeIngress:
             reply_to_is_bot = payload.get("reply_to_is_bot")
             reply_to_message_id = payload.get("reply_to_message_id")
             wake_notify = payload.get("notify", not silent)
+            lane_class = lane_for_wake(reason, payload, chat_id)
 
             if reason == "dispatch" and "dispatch_id" in payload:
                 dispatch = self._dispatch_store.get(payload["dispatch_id"])
@@ -332,6 +350,7 @@ class RuntimeIngress:
                     wake_event=event,
                     notify=wake_notify,
                     other_instance_running=False,
+                    lane_class=lane_class,
                 )
             finally:
                 if rc_store is not None and rc_seq0 >= 0:

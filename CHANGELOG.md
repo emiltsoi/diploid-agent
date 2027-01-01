@@ -1,5 +1,60 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Disabled-by-default operator permission control plane**: agy exact
+  read-file permission requests can be mediated through a harness-owned
+  coordinator and a narrow Telegram approval surface when explicitly
+  configured. Approval is one-shot only: `Allow once` releases exactly one
+  ACP request, `Deny` uses a once-scoped rejection or cancellation, and no
+  static allowlist or persistent grant is mutated. The control plane carries
+  strict operator/chat/message binding, foreground-lane provenance, repeat
+  suppression, fail-closed expiry/cancellation, schema-versioned durable
+  audit rows, and separate authority/wire/render evidence.
+- **Operator permission hardening evidence**: protected-path hard denies,
+  malformed-evidence rejection, realistic fake-child ACP integration
+  coverage, strict HTTP decision ingress, send-only Telegram rendering, and
+  poller interception are covered by the validation matrix in
+  `docs/operator-permission-validation.md`.
+- **Scoped agy write-file mediation**: `substrate.write_file_allowlist` can
+  statically permit exact write/edit requests beneath operator-configured
+  paths. The same paths are rendered into the child seatbelt writable set so
+  the ACP permission grant and OS sandbox remain aligned; writes outside the
+  configured subtree remain fail-closed.
+- **Grant-mediated agy MCP calls**: `call_mcp_tool` permission requests are
+  allowed only for unexpired configured server/tool grants. Contained MCP
+  children can receive harness credentials only when the grant explicitly
+  permits them, endpoint networking can include declared loopback and
+  literal-IPv4 peer ports, and lifecycle roots/progress notifications pass
+  the bridge without weakening request policy.
+
+### Security boundary
+
+- This machinery is not hard containment and does not prove that a
+  noncompliant or compromised child cannot read or write files. The operator
+  approval plane mediates compliant exact-read permission requests only; it
+  does not dynamically approve write, shell, MCP, or network operations.
+  Statically configured write-file and MCP grants remain synchronous
+  operator-configured substrate policy. There are no persistent grants or
+  allow-always semantics in the operator approval plane, no startup
+  reconciliation or rehydrated authority for stale crash keyboards, and
+  seatbelt/network containment remains a separate boundary with its own
+  documented limits. In particular, literal-IPv4 `peer_endpoints` enforce only
+  the declared port in macOS seatbelt, not the remote host, and endpoint
+  networking currently includes the documented local mDNSResponder unix-socket
+  compatibility grant.
+
+### Fixed
+
+- **Restored `https-outbound` child network rendering**: the strict-v1
+  seatbelt renderer again emits the declared TCP 443 egress rule for
+  validated external-remote child grants instead of building a profile with
+  no outbound network rule. Harness URL/key material remains fail-closed
+  outside the loopback-scoped harness/endpoints network modes. The correction
+  is covered by offline rendered-profile regression tests.
+
 ## 0.6.25 — 2026-12-31
 
 ### Changed

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class ChatRequest(BaseModel):
@@ -43,6 +43,8 @@ __all__ = [
     "GracefulRestartRequest",
     "McpCommandRequest",
     "MeshNotifyRequest",
+    "OperatorPermissionDecisionRequest",
+    "OperatorPermissionDecisionResponse",
     "OutboxResponse",
     "PlanCreateRequest",
     "PlanCreateTask",
@@ -368,3 +370,74 @@ class PlanResponse(BaseModel):
     tasks: list[TaskResponse]
     created_at: float
     updated_at: float
+
+
+class OperatorPermissionDecisionRequest(BaseModel):
+    """Strict operator decision body for POST /permissions/decisions.
+
+    The wire key is exactly ``schema``; the Python attribute is aliased so it
+    does not shadow ``BaseModel.schema``. Strict mode means integer strings,
+    booleans-as-integers, and other coercions are malformed rather than
+    permission evidence.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    schema_version: Literal["operator-permission-decision/v1"] = Field(alias="schema")
+    action: Literal["allow_once", "deny"]
+    scope: Literal["once"]
+    request_id: str = Field(pattern=r"^[A-Za-z0-9_-]{8,128}$")
+    operator_chat_id: int
+    operator_user_id: int
+    telegram_message_id: int = Field(gt=0)
+    callback_query_id: str | None = None
+
+    @field_validator("operator_chat_id", "operator_user_id")
+    @classmethod
+    def _operator_id_nonzero(cls, value: int) -> int:
+        if value == 0:
+            raise ValueError("operator ids must be nonzero")
+        return value
+
+    @field_validator("callback_query_id")
+    @classmethod
+    def _callback_query_id_machine_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value or len(value) > 256 or "\x00" in value:
+            raise ValueError("callback_query_id must be non-empty bounded machine text")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise ValueError("callback_query_id must not contain control text")
+        return value
+
+
+class OperatorPermissionDecisionResponse(BaseModel):
+    """Privacy-bounded operator decision response shape."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal[
+        "accepted",
+        "already_terminal",
+        "expired",
+        "unknown",
+        "forbidden",
+        "unavailable",
+    ]
+    request_id: str | None
+    authority_state: (
+        Literal[
+            "received",
+            "pending",
+            "approved_once",
+            "denied",
+            "expired",
+            "cancelled_transport",
+            "cancelled_shutdown",
+            "unavailable",
+            "prompt_send_failed",
+            "busy_suppressed",
+        ]
+        | None
+    )
+    decision: Literal["allow_once", "deny"] | None

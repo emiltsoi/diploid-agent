@@ -6,6 +6,11 @@ import json
 import logging
 import time
 
+from diploid_agent.lanes import (
+    LANE_CONTINUATION_OR_RESUMED,
+    LANE_UNKNOWN,
+    LaneClass,
+)
 from diploid_agent.manual_fold import (
     RESTORATION_SENTINEL,
     ManualFoldError,
@@ -127,6 +132,7 @@ class TurnProcess(TurnPipeline):
         wake_event: WakeEvent | None = None,
         other_instance_running: bool = False,
         notify: bool = True,
+        lane_class: LaneClass = LANE_UNKNOWN,
     ) -> ChatResult:
         """Run the turn and clear any manual-fold control-plane scope it owns."""
         control_plane_scope: dict[str, object] = {}
@@ -141,6 +147,7 @@ class TurnProcess(TurnPipeline):
                 wake_event=wake_event,
                 other_instance_running=other_instance_running,
                 notify=notify,
+                lane_class=lane_class,
                 control_plane_scope=control_plane_scope,
             )
         finally:
@@ -160,6 +167,7 @@ class TurnProcess(TurnPipeline):
         wake_event: WakeEvent | None = None,
         other_instance_running: bool = False,
         notify: bool = True,
+        lane_class: LaneClass = LANE_UNKNOWN,
         control_plane_scope: dict[str, object],
     ) -> ChatResult:
         """Send a message to the persona session and return the reply.
@@ -513,6 +521,14 @@ class TurnProcess(TurnPipeline):
                         turn_number=turn_number,
                         user_message=user_message,
                     )
+            turn_lane_class = lane_class
+            if (
+                self.runtime.context_builder.is_continuation_message(user_message)
+                or hard_timeout_before
+                or pending_restoration is not None
+                or force_new_session
+            ):
+                turn_lane_class = LANE_CONTINUATION_OR_RESUMED
             outcome = self._call_engine(
                 chat_id=chat_id,
                 user_message=user_message,
@@ -526,6 +542,7 @@ class TurnProcess(TurnPipeline):
                 active=active,
                 stream=stream,
                 memory_flags=memory_flags,
+                lane_class=turn_lane_class,
                 request_timeout=self.runtime.config.engine.timeout,
                 manual_fold_pending=pending_restoration,
                 rehydrate_kwargs={

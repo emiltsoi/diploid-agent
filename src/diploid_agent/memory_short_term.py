@@ -21,6 +21,7 @@ from typing import Any
 
 from diploid_agent._compat import atomic_replace, safe_dir_name
 from diploid_agent.engine import TurnRequest
+from diploid_agent.lanes import LANE_MEMORY_BACKGROUND
 from diploid_agent.memory_backends import _trim_to_section
 from diploid_agent.sanitize import sanitize_surrogates
 
@@ -35,6 +36,7 @@ def summary_request(prompt: str, cwd: Path, model: str | None, config: Any) -> T
         model=model,
         soft_timeout=config.summary_soft_timeout,
         timeout=config.summary_timeout,
+        lane_class=LANE_MEMORY_BACKGROUND,
         background=True,
     )
 

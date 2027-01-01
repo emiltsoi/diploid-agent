@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from diploid_agent.acp_client import AcpLifecycleLog
+from diploid_agent.acp_client.operator_permission_bridge import AcpOperatorPermissionBridge
 from diploid_agent.config import (
     Config,
     NotificationsConfig,
@@ -30,6 +31,7 @@ from diploid_agent.context_window import (
 from diploid_agent.dispatch import Dispatch, DispatchStore
 from diploid_agent.engine import AgentEngine, build_engine
 from diploid_agent.engine.router import ModelRouter
+from diploid_agent.lanes import LANE_UNKNOWN, LaneClass
 from diploid_agent.locking import locked
 from diploid_agent.mcp import McpManager
 from diploid_agent.memory import MemoryManager
@@ -62,7 +64,12 @@ from diploid_agent.runtime.instance import InstanceManager
 from diploid_agent.runtime.lifecycle import RuntimeLifecycle
 from diploid_agent.runtime.mcp_skills import RuntimeMcpSkills
 from diploid_agent.runtime.metrics import RuntimeMetrics
+from diploid_agent.runtime.operator_permissions import (
+    OperatorPermissionChannel,
+    OperatorPermissionCoordinator,
+)
 from diploid_agent.runtime.outbox import RuntimeOutbox
+from diploid_agent.runtime.permission_events import PermissionEventsLog
 from diploid_agent.runtime.planning import RuntimePlanning
 from diploid_agent.runtime.plugins import RuntimePlugins
 from diploid_agent.runtime.prompts import RuntimePrompts
@@ -78,6 +85,7 @@ from diploid_agent.skills import SkillManager
 from diploid_agent.task.engine import TaskEngine
 from diploid_agent.text import human_duration
 from diploid_agent.transport.base import RuntimeAPI
+from diploid_agent.transport.telegram.approval_adapter import TelegramApprovalAdapter
 from diploid_agent.turn import TurnController
 
 if TYPE_CHECKING:
@@ -101,15 +109,26 @@ class AgentRuntime(RuntimeAPI):
     public half of that seam.
     """
 
-    def __init__(self, config: Config):
+    def __init__(
+        self,
+        config: Config,
+        *,
+        operator_permission_channel_factory: Callable[[Config], OperatorPermissionChannel]
+        | None = None,
+    ):
         self.config = config
         self._task_board = None
-        self._init_core()
-        self._init_stores()
-        self._init_services()
-        self._init_plugins()
-        self._init_components()
-        self.notifier = self._create_notifier()
+        self._operator_permission_channel_factory = operator_permission_channel_factory
+        try:
+            self._init_core()
+            self._init_stores()
+            self._init_services()
+            self._init_plugins()
+            self._init_components()
+            self.notifier = self._create_notifier()
+        except Exception:
+            self._cleanup_failed_operator_permission_init()
+            raise
 
     def _init_core(self) -> None:
         """Identity, engine, lock, and shared mutable state."""
@@ -119,6 +138,10 @@ class AgentRuntime(RuntimeAPI):
         self.store_path = Path(config.harness.session_store_path).expanduser()
         self.lifecycle_log = AcpLifecycleLog(self.store_path.parent / "acp-lifecycle.jsonl")
         self.metrics = MetricsCollector()
+        self.operator_permission_coordinator: OperatorPermissionCoordinator | None = None
+        self.operator_permission_bridge: AcpOperatorPermissionBridge | None = None
+        self._operator_permission_channel: OperatorPermissionChannel | None = None
+        self._init_operator_permissions()
         self.engine = self._create_engine(metrics=self.metrics)
         self._lock = threading.RLock()
         self._state = RuntimeState()
@@ -139,6 +162,65 @@ class AgentRuntime(RuntimeAPI):
         self._memory_managers: dict[str, MemoryManager] = {}
         self._plan_conclusion_enqueued: set[str] = set()
         self._router = ModelRouter(config)
+
+    def _cleanup_failed_operator_permission_init(self) -> None:
+        """Best-effort paired cleanup when construction fails after startup."""
+        engine = getattr(self, "engine", None)
+        if engine is not None and callable(getattr(engine, "close", None)):
+            try:
+                engine.close()
+            except Exception:
+                logger.warning(
+                    "Failed to close engine after runtime construction failure", exc_info=True
+                )
+        coordinator = getattr(self, "operator_permission_coordinator", None)
+        if coordinator is not None:
+            try:
+                coordinator.shutdown()
+            except Exception:
+                logger.warning(
+                    "Failed to stop operator permissions after runtime construction failure",
+                    exc_info=True,
+                )
+        self._close_operator_permission_channel()
+
+    def _init_operator_permissions(self) -> None:
+        """Construct the enabled control plane; disabled runtimes remain unchanged."""
+        operator_config = self.config.harness.operator_permissions
+        if not operator_config.enabled:
+            return
+        if operator_config.audit_path is None:
+            raise ValueError("harness.operator_permissions.audit_path is required when enabled")
+
+        channel_factory = self._operator_permission_channel_factory
+        channel = (
+            channel_factory(self.config)
+            if channel_factory is not None
+            else TelegramApprovalAdapter.from_config(self.config)
+        )
+        self._operator_permission_channel = channel
+        if not callable(getattr(channel, "send_prompt", None)) or not callable(
+            getattr(channel, "apply_terminal", None)
+        ):
+            raise TypeError("operator permission channel factory returned an invalid channel")
+
+        coordinator = OperatorPermissionCoordinator(
+            config=operator_config,
+            audit_log=PermissionEventsLog(operator_config.audit_path),
+            channel=channel,
+            metrics=self.metrics,
+        )
+        try:
+            bridge = AcpOperatorPermissionBridge(
+                coordinator=coordinator,
+                persona=self.config.persona.name,
+                protected_paths=operator_config.protected_paths,
+            )
+        except Exception:
+            coordinator.shutdown(timeout=1.0)
+            raise
+        self.operator_permission_coordinator = coordinator
+        self.operator_permission_bridge = bridge
 
     def _init_stores(self) -> None:
         """Persistence and early config: the config manager is built here so
@@ -183,6 +265,7 @@ class AgentRuntime(RuntimeAPI):
             context_builder_fn=lambda: self.context_builder,
             notifier_fn=lambda: self.notifier,
             context_window_resolver=self._context_window_resolution,
+            operator_permissions_fn=lambda: self.operator_permission_coordinator,
         )
 
         # Load external plugin search paths before PluginManager imports anything.
@@ -325,7 +408,10 @@ class AgentRuntime(RuntimeAPI):
         # Ingress handlers for pluggable transport protocols (e.g. mesh).
         self._ingress_handlers: dict[str, IngressHandler] = {}
 
-        self.mcp = McpManager(config)
+        from diploid_agent.harness_broker import HarnessBrokerCredentialIssuer
+
+        self.broker_credentials = HarnessBrokerCredentialIssuer()
+        self.mcp = McpManager(config, broker_issuer=self.broker_credentials)
         self.skills = SkillManager(
             personas_root=Path(self.config.persona.profile_root).parent,
             shared_root=self.config.harness.skills.shared_root,
@@ -453,6 +539,7 @@ class AgentRuntime(RuntimeAPI):
                 service_name=None,
                 on_service_restart=None,
                 lifecycle_log=self.lifecycle_log,
+                harness_api_key=(config.secrets.harness_api_key if config.secrets else None),
             ),
         )
         self.timer_service.maintenance_fn = self._continuation_runner.reconcile_dead_letters
@@ -483,12 +570,36 @@ class AgentRuntime(RuntimeAPI):
             runtime_api=self,
             engine_fn=lambda: self.engine,
             notifier_fn=lambda: getattr(self, "notifier", None),
+            operator_permission_shutdown_fn=self._shutdown_operator_permissions,
         )
+
+    def _close_operator_permission_channel(self) -> None:
+        channel = getattr(self, "_operator_permission_channel", None)
+        close = getattr(channel, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                logger.warning("Failed to close operator permission channel", exc_info=True)
+
+    def _shutdown_operator_permissions(self) -> None:
+        coordinator = self.operator_permission_coordinator
+        try:
+            if coordinator is not None:
+                coordinator.shutdown()
+        finally:
+            self._close_operator_permission_channel()
 
     def _create_engine(self, metrics: MetricsCollector | None = None) -> AgentEngine:
         api_key = None
         if self.config.secrets:
             api_key = self.config.secrets.windsurf_api_key
+        operator_config = self.config.harness.operator_permissions
+        operator_permission_bridge = (
+            self.operator_permission_bridge
+            if operator_config.enabled and operator_config.dynamic_read_file
+            else None
+        )
         return build_engine(
             self.config.engine,
             api_key=api_key,
@@ -496,6 +607,8 @@ class AgentRuntime(RuntimeAPI):
             service_name=f"{self.config.persona.name}.service",
             on_service_restart=self._on_service_restart,
             lifecycle_log=self.lifecycle_log,
+            operator_permission_bridge=operator_permission_bridge,
+            harness_api_key=(self.config.secrets.harness_api_key if self.config.secrets else None),
         )
 
     def _engine_context_window(self, model: str) -> int | None:
@@ -1144,6 +1257,10 @@ class AgentRuntime(RuntimeAPI):
         """Return the per-chat memory content."""
         return self._actions.memory(chat_id)
 
+    def memory_stats(self, chat_id: str) -> dict[str, Any]:
+        """Return backend statistics for one chat memory namespace."""
+        return self._memory_manager(chat_id).stats()
+
     def summarize(self, chat_id: str) -> ChatResult:
         """Trigger a manual summarization for a chat."""
         return self._actions.summarize(chat_id)
@@ -1208,6 +1325,7 @@ class AgentRuntime(RuntimeAPI):
         reply_to_is_bot: bool | None = None,
         reply_to_message_id: int | None = None,
         notify: bool = True,
+        lane_class: LaneClass = LANE_UNKNOWN,
     ) -> ChatResult:
         result = self._ingress.process(
             chat_id,
@@ -1217,6 +1335,7 @@ class AgentRuntime(RuntimeAPI):
             reply_to_is_bot=reply_to_is_bot,
             reply_to_message_id=reply_to_message_id,
             notify=notify,
+            lane_class=lane_class,
         )
         # /chat callers suppress notify but a mirror observer still wants the
         # turn — this is the only place notify=False results are visible.

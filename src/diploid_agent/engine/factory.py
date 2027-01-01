@@ -21,6 +21,7 @@ def build_engine(
     *,
     api_key: str | None = None,
     metrics: Any | None = None,
+    operator_permission_bridge: Any | None = None,
     **kwargs: Any,
 ) -> AgentEngine:
     """Build an AgentEngine from the configured provider."""
@@ -29,4 +30,10 @@ def build_engine(
         raise ValueError(f"unknown engine provider: {config.provider}")
     if engine_cls is FakeAgentEngine:
         return FakeAgentEngine()
-    return engine_cls(config, api_key=api_key, metrics=metrics, **kwargs)
+    return engine_cls(
+        config,
+        api_key=api_key,
+        metrics=metrics,
+        operator_permission_bridge=operator_permission_bridge,
+        **kwargs,
+    )

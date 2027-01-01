@@ -1,6 +1,7 @@
 """Tests for the Telegram long-polling ingress."""
 
 import json
+import logging
 import os
 import sys
 import threading
@@ -11,9 +12,11 @@ from types import SimpleNamespace
 from typing import Any, Self
 
 import httpx
+import pytest
 
 from diploid_agent.config import (
     NotificationsConfig,
+    OperatorPermissionsConfig,
     TaskConfig,
     TelegramConfig,
     TimerConfig,
@@ -2477,6 +2480,7 @@ class _FakeDeliveryRuntime:
         reply_to_is_bot: bool | None = None,
         reply_to_message_id: int | None = None,
         notify: bool = False,
+        lane_class: str = "unknown",
     ) -> ChatResult:
         self.process_calls.append(
             ChatInput(
@@ -4966,3 +4970,753 @@ def test_run_halts_batch_and_preserves_offset_on_update_error(tmp_path: Path) ->
     assert poller.offset == 21
     assert len(calls) == 2
     assert calls[1].get("offset") == 21
+
+
+# ---------------------------------------------------------------------------
+# T7 operator permission callback interception
+
+_PERMISSION_OPERATOR_CHAT_ID = 12345
+_PERMISSION_OPERATOR_USER_ID = 67890
+_PERMISSION_MESSAGE_ID = 789
+_PERMISSION_CALLBACK_ID = "cq-permission"
+_PERMISSION_REQUEST_ID = "req12345"
+_PERMISSION_ALLOW_DATA = f"perm:v1:a:{_PERMISSION_REQUEST_ID}"
+_PERMISSION_DENY_DATA = f"perm:v1:d:{_PERMISSION_REQUEST_ID}"
+_MISSING_CALLBACK_USER_ID = object()
+
+
+def _permission_operator_config(**overrides: Any) -> OperatorPermissionsConfig:
+    values: dict[str, Any] = {
+        "enabled": True,
+        "backend": "telegram",
+        "operator_chat_id": _PERMISSION_OPERATOR_CHAT_ID,
+        "operator_user_id": _PERMISSION_OPERATOR_USER_ID,
+    }
+    values.update(overrides)
+    return OperatorPermissionsConfig(**values)
+
+
+def _permission_response(
+    status_value: str,
+    *,
+    request_id: str = _PERMISSION_REQUEST_ID,
+    authority_state: str | None = None,
+    decision: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "status": status_value,
+        "request_id": request_id,
+        "authority_state": authority_state,
+        "decision": decision,
+    }
+
+
+class _PermissionIngressClient:
+    """Fake ingress client. It records the exact post and never uses the network."""
+
+    def __init__(
+        self,
+        *,
+        body: dict[str, Any] | None = None,
+        status_code: int = 200,
+        behavior: str = "ok",
+        events: list[tuple[Any, ...]] | None = None,
+    ) -> None:
+        self.body = body if body is not None else {}
+        self.status_code = status_code
+        self.behavior = behavior
+        self.events = events
+        self.calls: list[dict[str, Any]] = []
+
+    def post(self, url: str, **kwargs: Any) -> httpx.Response:
+        self.calls.append({"url": url, **kwargs})
+        if self.events is not None:
+            self.events.append(("post", url))
+        request = httpx.Request("POST", url)
+        if self.behavior == "timeout":
+            raise httpx.TimeoutException("timed out", request=request)
+        if self.behavior == "network":
+            raise httpx.ConnectError("connect failed", request=request)
+        if self.behavior == "invalid_json":
+            return httpx.Response(self.status_code, content=b"not-json", request=request)
+        return httpx.Response(self.status_code, json=self.body, request=request)
+
+
+def _make_permission_poller(tmp_path: Path, **overrides: Any) -> TelegramPoller:
+    kwargs: dict[str, Any] = {
+        "token": "dummy",
+        "harness_url": "http://harness.test",
+        "api_key": "test-key",
+        "state_dir": tmp_path / ".poller-placeholders",
+        "operator_permissions": _permission_operator_config(),
+        "permission_decision_timeout": 0.25,
+    }
+    kwargs.update(overrides)
+    return TelegramPoller(**kwargs)
+
+
+def _capture_permission_telegram(
+    poller: TelegramPoller,
+    *,
+    events: list[tuple[Any, ...]] | None = None,
+) -> tuple[list[tuple[str, str | None]], list[tuple[int, int]]]:
+    answers: list[tuple[str, str | None]] = []
+    cleared: list[tuple[int, int]] = []
+
+    def fake_answer(callback_query_id: str, *, text: str | None = None) -> None:
+        answers.append((callback_query_id, text))
+        if events is not None:
+            events.append(("answer", callback_query_id, text))
+
+    def fake_clear(chat_id: int, message_id: int) -> None:
+        cleared.append((chat_id, message_id))
+        if events is not None:
+            events.append(("clear", chat_id, message_id))
+
+    poller._answer_callback_query = fake_answer  # type: ignore[method-assign]
+    poller._clear_inline_keyboard = fake_clear  # type: ignore[method-assign]
+    return answers, cleared
+
+
+def _forbid_permission_fallthrough(poller: TelegramPoller, monkeypatch: Any) -> dict[str, int]:
+    calls = {"command": 0, "worker": 0}
+
+    def forbidden_command(*args: Any, **kwargs: Any) -> bool:
+        calls["command"] += 1
+        raise AssertionError("permission callback reached command handling")
+
+    def forbidden_worker(*args: Any, **kwargs: Any) -> None:
+        calls["worker"] += 1
+        raise AssertionError("permission callback reached the TurnWorker queue")
+
+    monkeypatch.setattr(poller, "_handle_command", forbidden_command)
+    monkeypatch.setattr(poller, "_ensure_delivery_worker", lambda chat_id: None)
+    monkeypatch.setattr(
+        "diploid_agent.transport.telegram.poller.TurnWorker",
+        forbidden_worker,
+    )
+    return calls
+
+
+def _permission_callback_update(
+    *,
+    data: str = _PERMISSION_ALLOW_DATA,
+    chat_id: int = _PERMISSION_OPERATOR_CHAT_ID,
+    user_id: Any = _PERMISSION_OPERATOR_USER_ID,
+    message_id: int = _PERMISSION_MESSAGE_ID,
+    callback_query_id: str | None = _PERMISSION_CALLBACK_ID,
+) -> dict[str, Any]:
+    from_user: dict[str, Any] = {"is_bot": False}
+    if user_id is not _MISSING_CALLBACK_USER_ID:
+        from_user["id"] = user_id
+    return _update(
+        callback_query={
+            "id": callback_query_id,
+            "from": from_user,
+            "message": {
+                "message_id": message_id,
+                "chat": {"id": chat_id, "type": "private"},
+                "text": "PERMISSION REQUEST — test-pilot",
+            },
+            "data": data,
+        }
+    )
+
+
+def test_parse_update_callback_query_preserves_exact_user_id() -> None:
+    parsed = TelegramPoller._parse_update(_permission_callback_update())
+
+    assert parsed is not None
+    assert parsed.callback_user_id == _PERMISSION_OPERATOR_USER_ID
+
+    ordinary = TelegramPoller._parse_update(
+        _update(
+            message={
+                "message_id": 1,
+                "chat": {"id": 12345, "type": "private"},
+                "from": {"id": _PERMISSION_OPERATOR_USER_ID, "is_bot": False},
+                "text": "hello",
+            }
+        )
+    )
+    assert ordinary is not None
+    assert ordinary.callback_user_id is None
+
+
+@pytest.mark.parametrize(
+    "user_id",
+    [None, True, "67890", _MISSING_CALLBACK_USER_ID],
+)
+def test_parse_update_callback_query_rejects_invalid_user_id_shape(user_id: Any) -> None:
+    parsed = TelegramPoller._parse_update(_permission_callback_update(user_id=user_id))
+
+    assert parsed is not None
+    assert parsed.callback_user_id is None
+
+
+def test_answer_callback_query_text_is_optional(tmp_path: Path) -> None:
+    poller = TelegramPoller(
+        token="dummy",
+        state_dir=tmp_path / ".poller-placeholders",
+        min_telegram_interval=0.0,
+    )
+    calls: list[dict[str, Any]] = []
+
+    def fake_post(url: str, *, data: Any = None, **kwargs: Any) -> httpx.Response:
+        calls.append(data or {})
+        return _fake_response(200, {"ok": True, "result": True})
+
+    poller.client.post = fake_post  # type: ignore[method-assign]
+
+    poller._answer_callback_query("cq-plain")
+    poller._answer_callback_query("cq-text", text="Recorded: deny")
+
+    assert calls[0] == {"callback_query_id": "cq-plain"}
+    assert calls[1] == {"callback_query_id": "cq-text", "text": "Recorded: deny"}
+
+
+def test_permission_allow_callback_posts_exact_evidence_and_consumes_turn(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    events: list[tuple[Any, ...]] = []
+    client = _PermissionIngressClient(
+        body=_permission_response(
+            "accepted",
+            authority_state="approved_once",
+            decision="allow_once",
+        ),
+        events=events,
+    )
+    poller = _make_permission_poller(tmp_path)
+    poller._local.client = client
+    answers, cleared = _capture_permission_telegram(poller, events=events)
+    fallthrough = _forbid_permission_fallthrough(poller, monkeypatch)
+
+    poller._handle_update(_permission_callback_update())
+
+    assert len(client.calls) == 1
+    call = client.calls[0]
+    assert call["url"] == "http://harness.test/permissions/decisions"
+    assert call["json"] == {
+        "schema": "operator-permission-decision/v1",
+        "request_id": _PERMISSION_REQUEST_ID,
+        "action": "allow_once",
+        "scope": "once",
+        "operator_chat_id": _PERMISSION_OPERATOR_CHAT_ID,
+        "operator_user_id": _PERMISSION_OPERATOR_USER_ID,
+        "telegram_message_id": _PERMISSION_MESSAGE_ID,
+        "callback_query_id": _PERMISSION_CALLBACK_ID,
+    }
+    assert call["headers"] == {"X-API-Key": "test-key"}
+    assert call["timeout"] == 0.25
+    assert answers == [(_PERMISSION_CALLBACK_ID, "Recorded: allow once")]
+    assert cleared == [(_PERMISSION_OPERATOR_CHAT_ID, _PERMISSION_MESSAGE_ID)]
+    assert events == [
+        ("post", "http://harness.test/permissions/decisions"),
+        ("answer", _PERMISSION_CALLBACK_ID, "Recorded: allow once"),
+        ("clear", _PERMISSION_OPERATOR_CHAT_ID, _PERMISSION_MESSAGE_ID),
+    ]
+    assert fallthrough == {"command": 0, "worker": 0}
+    assert poller._pending_inputs == {}
+    assert poller._active_workers == {}
+    assert _PERMISSION_OPERATOR_CHAT_ID not in poller._last_user_message_ids
+
+
+def test_permission_deny_callback_posts_deny_and_answers_exactly(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    client = _PermissionIngressClient(
+        body=_permission_response("accepted", authority_state="denied", decision="deny")
+    )
+    poller = _make_permission_poller(tmp_path)
+    poller._local.client = client
+    answers, cleared = _capture_permission_telegram(poller)
+    fallthrough = _forbid_permission_fallthrough(poller, monkeypatch)
+
+    poller._handle_update(_permission_callback_update(data=_PERMISSION_DENY_DATA))
+
+    assert client.calls[0]["json"]["action"] == "deny"
+    assert answers == [(_PERMISSION_CALLBACK_ID, "Recorded: deny")]
+    assert cleared == [(_PERMISSION_OPERATOR_CHAT_ID, _PERMISSION_MESSAGE_ID)]
+    assert fallthrough == {"command": 0, "worker": 0}
+    assert poller._pending_inputs == {}
+
+
+def test_permission_interception_precedes_pending_ask_handling(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    client = _PermissionIngressClient(
+        body=_permission_response(
+            "accepted",
+            authority_state="approved_once",
+            decision="allow_once",
+        )
+    )
+    poller = _make_permission_poller(tmp_path)
+    poller._local.client = client
+    _capture_permission_telegram(poller)
+    _forbid_permission_fallthrough(poller, monkeypatch)
+    poller._save_pending_question(
+        _PERMISSION_OPERATOR_CHAT_ID,
+        AskBlock(question="Which file?", options=["a.py", "b.py"]),
+        42,
+    )
+    ask_calls: list[str] = []
+    original_ask_handler = poller._maybe_answer_pending_question
+
+    def spy_ask_handler(chat_input: ChatInput) -> ChatInput | None:
+        ask_calls.append(chat_input.text)
+        return original_ask_handler(chat_input)
+
+    monkeypatch.setattr(poller, "_maybe_answer_pending_question", spy_ask_handler)
+
+    poller._handle_update(_permission_callback_update())
+
+    assert ask_calls == []
+    pending = poller._load_pending_question(_PERMISSION_OPERATOR_CHAT_ID)
+    assert pending is not None
+    assert pending["question"] == "Which file?"
+    assert pending["message_id"] == 42
+
+
+@pytest.mark.parametrize(
+    ("callback_chat_id", "callback_user_id"),
+    [
+        (_PERMISSION_OPERATOR_CHAT_ID, 99999),
+        (99999, _PERMISSION_OPERATOR_USER_ID),
+    ],
+)
+def test_permission_wrong_chat_or_user_never_posts_and_is_not_authorized(
+    tmp_path: Path,
+    monkeypatch: Any,
+    callback_chat_id: int,
+    callback_user_id: int,
+) -> None:
+    client = _PermissionIngressClient(
+        body=_permission_response(
+            "accepted",
+            authority_state="approved_once",
+            decision="allow_once",
+        )
+    )
+    poller = _make_permission_poller(tmp_path, allowed_chats=[callback_chat_id])
+    poller._local.client = client
+    answers, cleared = _capture_permission_telegram(poller)
+    _forbid_permission_fallthrough(poller, monkeypatch)
+
+    poller._handle_update(
+        _permission_callback_update(chat_id=callback_chat_id, user_id=callback_user_id)
+    )
+
+    assert client.calls == []
+    assert answers == [(_PERMISSION_CALLBACK_ID, "Not authorized")]
+    assert cleared == []
+    assert poller._pending_inputs == {}
+
+
+@pytest.mark.parametrize(
+    "user_id",
+    [None, True, "67890", _MISSING_CALLBACK_USER_ID],
+)
+def test_permission_invalid_callback_user_identity_never_posts(
+    tmp_path: Path,
+    monkeypatch: Any,
+    user_id: Any,
+) -> None:
+    client = _PermissionIngressClient(
+        body=_permission_response(
+            "accepted",
+            authority_state="approved_once",
+            decision="allow_once",
+        )
+    )
+    poller = _make_permission_poller(tmp_path)
+    poller._local.client = client
+    answers, cleared = _capture_permission_telegram(poller)
+    _forbid_permission_fallthrough(poller, monkeypatch)
+
+    poller._handle_update(_permission_callback_update(user_id=user_id))
+
+    assert client.calls == []
+    assert answers == [(_PERMISSION_CALLBACK_ID, "Not authorized")]
+    assert cleared == []
+    assert poller._pending_inputs == {}
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        "perm:v1:x:req12345",
+        "perm:v1:a:short",
+        "perm:v1:a:bad+id12",
+        "perm:v1:a:",
+    ],
+)
+def test_permission_malformed_namespace_is_unknown_and_preserves_ask_state(
+    tmp_path: Path,
+    monkeypatch: Any,
+    data: str,
+) -> None:
+    client = _PermissionIngressClient()
+    poller = _make_permission_poller(tmp_path)
+    poller._local.client = client
+    answers, cleared = _capture_permission_telegram(poller)
+    _forbid_permission_fallthrough(poller, monkeypatch)
+    poller._save_pending_question(
+        _PERMISSION_OPERATOR_CHAT_ID,
+        AskBlock(question="Which file?", options=["a.py", "b.py"]),
+        42,
+    )
+
+    poller._handle_update(_permission_callback_update(data=data))
+
+    assert client.calls == []
+    assert answers == [(_PERMISSION_CALLBACK_ID, "Unknown or expired request")]
+    assert cleared == []
+    pending = poller._load_pending_question(_PERMISSION_OPERATOR_CHAT_ID)
+    assert pending is not None
+    assert pending["question"] == "Which file?"
+    assert poller._pending_inputs == {}
+
+
+@pytest.mark.parametrize(
+    (
+        "status_value",
+        "authority_state",
+        "decision",
+        "http_status",
+        "expected_acknowledgement",
+    ),
+    [
+        ("already_terminal", "denied", "deny", 200, "Already decided"),
+        ("expired", "expired", None, 200, "Expired"),
+        ("unknown", None, None, 200, "Unknown or expired request"),
+        ("forbidden", None, None, 200, "Not authorized"),
+        ("unavailable", "unavailable", None, 503, "Decision not recorded"),
+    ],
+)
+def test_permission_ingress_statuses_map_to_exact_acknowledgements_without_clear(
+    tmp_path: Path,
+    monkeypatch: Any,
+    status_value: str,
+    authority_state: str | None,
+    decision: str | None,
+    http_status: int,
+    expected_acknowledgement: str,
+) -> None:
+    client = _PermissionIngressClient(
+        body=_permission_response(
+            status_value,
+            authority_state=authority_state,
+            decision=decision,
+        ),
+        status_code=http_status,
+    )
+    poller = _make_permission_poller(tmp_path)
+    poller._local.client = client
+    answers, cleared = _capture_permission_telegram(poller)
+    _forbid_permission_fallthrough(poller, monkeypatch)
+
+    poller._handle_update(_permission_callback_update())
+
+    assert len(client.calls) == 1
+    assert answers == [(_PERMISSION_CALLBACK_ID, expected_acknowledgement)]
+    assert cleared == []
+    assert poller._pending_inputs == {}
+
+
+@pytest.mark.parametrize(
+    "behavior",
+    [
+        "timeout",
+        "network",
+        "invalid_json",
+        "mismatched_request_id",
+        "wrong_decision",
+        "extra_response_field",
+        "nonauthoritative_accepted",
+        "wrong_authority",
+    ],
+)
+def test_permission_post_and_response_failures_are_not_recorded_or_cleared(
+    tmp_path: Path,
+    monkeypatch: Any,
+    behavior: str,
+) -> None:
+    body = _permission_response(
+        "accepted",
+        authority_state="approved_once",
+        decision="allow_once",
+    )
+    if behavior == "mismatched_request_id":
+        body["request_id"] = "other123"
+    elif behavior == "wrong_decision":
+        body["decision"] = "deny"
+    elif behavior == "wrong_authority":
+        body["authority_state"] = "denied"
+    elif behavior == "extra_response_field":
+        body["unexpected"] = "not authoritative"
+    status_code = 500 if behavior == "nonauthoritative_accepted" else 200
+    client = _PermissionIngressClient(body=body, status_code=status_code, behavior=behavior)
+    poller = _make_permission_poller(tmp_path)
+    poller._local.client = client
+    answers, cleared = _capture_permission_telegram(poller)
+    _forbid_permission_fallthrough(poller, monkeypatch)
+
+    poller._handle_update(_permission_callback_update())
+
+    assert answers == [(_PERMISSION_CALLBACK_ID, "Decision not recorded")]
+    assert cleared == []
+    assert poller._pending_inputs == {}
+    assert poller._active_workers == {}
+
+
+@pytest.mark.parametrize(
+    ("harness_url", "api_key"),
+    [(None, "test-key"), ("http://harness.test", "")],
+)
+def test_permission_missing_harness_url_or_api_key_never_posts(
+    tmp_path: Path,
+    monkeypatch: Any,
+    harness_url: str | None,
+    api_key: str,
+) -> None:
+    client = _PermissionIngressClient()
+    poller = _make_permission_poller(tmp_path, harness_url=harness_url, api_key=api_key)
+    poller._local.client = client
+    answers, cleared = _capture_permission_telegram(poller)
+    _forbid_permission_fallthrough(poller, monkeypatch)
+
+    poller._handle_update(_permission_callback_update())
+
+    assert client.calls == []
+    assert answers == [(_PERMISSION_CALLBACK_ID, "Decision not recorded")]
+    assert cleared == []
+    assert poller._pending_inputs == {}
+
+
+def test_permission_callback_never_reaches_command_or_turn_worker(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    client = _PermissionIngressClient(
+        body=_permission_response(
+            "accepted",
+            authority_state="approved_once",
+            decision="allow_once",
+        )
+    )
+    poller = _make_permission_poller(tmp_path)
+    poller._local.client = client
+    _capture_permission_telegram(poller)
+    fallthrough = _forbid_permission_fallthrough(poller, monkeypatch)
+
+    poller._handle_update(_permission_callback_update())
+
+    assert fallthrough == {"command": 0, "worker": 0}
+    assert poller._pending_inputs == {}
+    assert poller._active_workers == {}
+
+
+def test_permission_namespace_typed_text_is_consumed_and_debug_logged(
+    tmp_path: Path, caplog: Any, monkeypatch: Any
+) -> None:
+    poller = _make_permission_poller(tmp_path)
+    client = _PermissionIngressClient()
+    poller._local.client = client
+    answers, cleared = _capture_permission_telegram(poller)
+    fallthrough = _forbid_permission_fallthrough(poller, monkeypatch)
+
+    with caplog.at_level(logging.DEBUG, logger="telegram_poll"):
+        poller._handle_update(
+            _update(
+                message={
+                    "message_id": 777,
+                    "chat": {"id": _PERMISSION_OPERATOR_CHAT_ID, "type": "private"},
+                    "from": {"id": _PERMISSION_OPERATOR_USER_ID, "is_bot": False},
+                    "text": "perm:v1:typed-not-a-callback",
+                }
+            )
+        )
+
+    assert client.calls == []
+    assert answers == []
+    assert cleared == []
+    assert fallthrough == {"command": 0, "worker": 0}
+    assert poller._pending_inputs == {}
+    assert poller._active_workers == {}
+    assert "reserved operator permission namespace" in caplog.text
+
+
+def test_valid_ask_callback_still_dispatches_model_visible_answer(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    poller = _make_permission_poller(tmp_path)
+    answers: list[tuple[str, str | None]] = []
+    cleared: list[tuple[int, int]] = []
+
+    def fake_answer(callback_query_id: str, *, text: str | None = None) -> None:
+        answers.append((callback_query_id, text))
+
+    def fake_clear(chat_id: int, message_id: int) -> None:
+        cleared.append((chat_id, message_id))
+
+    poller._answer_callback_query = fake_answer  # type: ignore[method-assign]
+    poller._clear_inline_keyboard = fake_clear  # type: ignore[method-assign]
+    monkeypatch.setattr(poller, "_ensure_delivery_worker", lambda chat_id: None)
+    poller._save_pending_question(
+        _PERMISSION_OPERATOR_CHAT_ID,
+        AskBlock(question="Which file?", options=["a.py", "b.py"]),
+        42,
+    )
+    workers: list[Any] = []
+
+    class RecordingTurnWorker:
+        def __init__(self, owner: TelegramPoller, chat_input: ChatInput) -> None:
+            self.chat_input = chat_input
+            self.started = False
+            workers.append(self)
+
+        def is_alive(self) -> bool:
+            return False
+
+        def start(self) -> None:
+            self.started = True
+
+    monkeypatch.setattr(
+        "diploid_agent.transport.telegram.poller.TurnWorker",
+        RecordingTurnWorker,
+    )
+
+    poller._handle_update(
+        _permission_callback_update(data="ask_0", message_id=42, callback_query_id="cq-ask")
+    )
+
+    assert answers == [("cq-ask", None)]
+    assert cleared == [(_PERMISSION_OPERATOR_CHAT_ID, 42)]
+    assert len(workers) == 1
+    assert workers[0].started is True
+    assert workers[0].chat_input.text == (
+        'The user answered the question "Which file?" by selecting: a.py'
+    )
+    assert workers[0].chat_input.callback_query_id is None
+    assert poller._load_pending_question(_PERMISSION_OPERATOR_CHAT_ID) is None
+
+
+def test_telegram_main_passes_exact_operator_permissions_object(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    from diploid_agent.config import (
+        Config,
+        EngineConfig,
+        HarnessConfig,
+        Secrets,
+        SubstrateConfig,
+        TelegramConfig,
+    )
+    from diploid_agent.transport.telegram import transport as transport_module
+
+    operator_permissions = _permission_operator_config()
+    harness = HarnessConfig(
+        sessions_root=tmp_path / "sessions",
+        session_store_path=tmp_path / "sessions.jsonl",
+        telegram=TelegramConfig(token="test-token"),
+        operator_permissions=operator_permissions,
+    )
+    config = Config(
+        persona={"name": "test-pilot", "profile_root": tmp_path},
+        engine=EngineConfig(
+            substrate=SubstrateConfig(
+                kind="agy",
+                state_layout="isolated-seat",
+                seat_root=tmp_path / "seat",
+            )
+        ),
+        harness=harness,
+        secrets=Secrets(HARNESS_API_KEY="test-key"),
+    )
+    monkeypatch.setattr(transport_module.Config, "load", lambda path: config)
+    captured: dict[str, Any] = {}
+
+    class FakePoller:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+        def run(self) -> None:
+            captured["run_called"] = True
+
+    monkeypatch.setattr(transport_module, "TelegramPoller", FakePoller)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["telegram-poll", "--config", str(tmp_path / "harness.yaml")],
+    )
+
+    assert transport_module.main() == 0
+    assert captured["operator_permissions"] is config.harness.operator_permissions
+    assert captured["operator_permissions"].enabled is True
+    assert captured["run_called"] is True
+
+
+@pytest.mark.parametrize("mode", ["disabled", "non_telegram", "missing"])
+def test_permission_disabled_or_nontelegram_backend_consumes_unknown_without_post(
+    tmp_path: Path,
+    monkeypatch: Any,
+    mode: str,
+) -> None:
+    if mode == "disabled":
+        operator_config: Any = _permission_operator_config(enabled=False)
+    elif mode == "non_telegram":
+        operator_config = SimpleNamespace(
+            enabled=True,
+            backend="webhook",
+            operator_chat_id=_PERMISSION_OPERATOR_CHAT_ID,
+            operator_user_id=_PERMISSION_OPERATOR_USER_ID,
+        )
+    else:
+        operator_config = None
+    client = _PermissionIngressClient()
+    poller = _make_permission_poller(tmp_path, operator_permissions=operator_config)
+    poller._local.client = client
+    answers, cleared = _capture_permission_telegram(poller)
+    _forbid_permission_fallthrough(poller, monkeypatch)
+
+    poller._handle_update(_permission_callback_update())
+
+    assert client.calls == []
+    assert answers == [(_PERMISSION_CALLBACK_ID, "Unknown or expired request")]
+    assert cleared == []
+    assert poller._pending_inputs == {}
+
+
+def test_permission_callback_respects_allowed_chats_admission_first(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    client = _PermissionIngressClient()
+    poller = _make_permission_poller(tmp_path, allowed_chats=[99999])
+    poller._local.client = client
+    answers, cleared = _capture_permission_telegram(poller)
+    _forbid_permission_fallthrough(poller, monkeypatch)
+
+    poller._handle_update(_permission_callback_update())
+
+    assert client.calls == []
+    assert answers == []
+    assert cleared == []
+    assert poller._pending_inputs == {}
+
+
+@pytest.mark.parametrize("timeout", [0.0, -0.1, True, float("nan"), float("inf")])
+def test_permission_decision_timeout_is_finite_positive(tmp_path: Path, timeout: float) -> None:
+    with pytest.raises(ValueError, match="permission decision timeout"):
+        TelegramPoller(
+            token="dummy",
+            state_dir=tmp_path / ".poller-placeholders",
+            permission_decision_timeout=timeout,
+        )

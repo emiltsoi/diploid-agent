@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from diploid_agent._compat import safe_dir_name
-from diploid_agent.config import Config, McpServerConfig
+from diploid_agent.config import AGY_HARNESS_BROKER_TOKEN_ENV, Config, McpServerConfig
 
 
 @dataclass
@@ -63,7 +63,19 @@ class McpManager:
     """Resolve configured MCP servers per chat."""
 
     config: Config
+    broker_issuer: object | None = None
     _chat_enabled: dict[str, set[str]] = field(default_factory=dict)
+
+    def _credential_scope_for(self, server_name: str) -> str | None:
+        policy = self.config.engine.substrate.mcp_policy
+        if policy is None:
+            return None
+        for grant in policy.grants:
+            if grant.name == server_name and grant.transport == "stdio":
+                if grant.harness_credential_scopes:
+                    return str(grant.harness_credential_scopes[0])
+                return None
+        return None
 
     def _server_by_name(self, name: str) -> McpServerConfig | None:
         for server in self.config.harness.mcp.servers:
@@ -114,6 +126,26 @@ class McpManager:
         harness_api_key = self.config.secrets.harness_api_key if self.config.secrets else None
         if harness_api_key and not any(e.startswith("HARNESS_API_KEY=") for e in env):
             env.append(f"HARNESS_API_KEY={harness_api_key}")
+        # Scoped broker credentials are harness-issued ephemeral values. Never
+        # trust a static operator/server-supplied value; replace it with the
+        # exact per-(server, chat, scope) credential when a grant declares one.
+        env = [e for e in env if not e.startswith(f"{AGY_HARNESS_BROKER_TOKEN_ENV}=")]
+        scope = self._credential_scope_for(server.name)
+        if scope and self.broker_issuer is not None:
+            sender = None
+            if scope == "mesh-runtime":
+                sender = self.config.harness.mesh.agent_name
+                if not sender:
+                    raise ValueError(
+                        "mesh-runtime broker credential requires harness.mesh.agent_name"
+                    )
+            token = self.broker_issuer.issue(  # type: ignore[attr-defined]
+                server_name=server.name,
+                chat_id=chat_id,
+                scope=scope,
+                sender=sender,
+            )
+            env.append(f"{AGY_HARNESS_BROKER_TOKEN_ENV}={token}")
         # receipt/1: the diploid-mesh stdio subprocess builds its own
         # MeshConfig from env — propagate harness mesh.receipt so the
         # send-side block and receipt dir match the YAML config exactly.

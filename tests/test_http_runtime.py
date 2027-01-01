@@ -1033,6 +1033,18 @@ def test_all_http_routes_require_api_key_or_explicit_open_allowlist(tmp_path: Pa
             ("POST", "/plugins/openclaw-mesh/webhook"),
         }
     )
+    # Broker routes intentionally reject the generic harness key and enforce
+    # exact per-(server, chat, scope) ephemeral bearer credentials internally.
+    broker_routes = frozenset(
+        {
+            ("POST", "/broker/memory/recall"),
+            ("POST", "/broker/memory/retain"),
+            ("POST", "/broker/memory/promote"),
+            ("GET", "/broker/memory/status/{chat_id}"),
+            ("GET", "/broker/mesh/turn-state/{chat_id}"),
+            ("POST", "/broker/mesh/notify/{chat_id}"),
+        }
+    )
 
     def _dep_names(dependant: Any) -> set[str]:
         names: set[str] = set()
@@ -1049,6 +1061,7 @@ def test_all_http_routes_require_api_key_or_explicit_open_allowlist(tmp_path: Pa
 
     unprotected: set[tuple[str, str]] = set()
     seen_open: set[tuple[str, str]] = set()
+    seen_broker: set[tuple[str, str]] = set()
     for route in app.routes:
         if not isinstance(route, APIRoute):
             continue
@@ -1057,10 +1070,15 @@ def test_all_http_routes_require_api_key_or_explicit_open_allowlist(tmp_path: Pa
             key = (method, route.path)
             if key in open_routes:
                 seen_open.add(key)
+            elif key in broker_routes:
+                seen_broker.add(key)
+                if has_api_key:
+                    unprotected.add(key)
             elif not has_api_key:
                 unprotected.add(key)
 
     assert not unprotected, f"HTTP routes missing _require_api_key: {sorted(unprotected)}"
+    assert seen_broker == broker_routes
     assert seen_open == open_routes, (
         f"OPEN_ROUTES allowlist drift: missing={sorted(open_routes - seen_open)}"
     )

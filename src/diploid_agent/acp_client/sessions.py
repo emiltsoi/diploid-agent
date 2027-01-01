@@ -40,6 +40,7 @@ from diploid_agent.acp_client.types import (
     _CompactionWaiter,
     _Prompt,
 )
+from diploid_agent.lanes import LANE_UNKNOWN, LaneClass
 
 logger = logging.getLogger(__name__)
 
@@ -644,6 +645,7 @@ class AcpSessionOps:
         soft_timeout: float | None = None,
         timeout: float | None = None,
         chat_id: str | None = None,
+        lane_class: LaneClass = LANE_UNKNOWN,
         on_chunk: Callable[[str], None] | None = None,
         on_update: Callable[[dict[str, Any]], None] | None = None,
     ) -> AcpPromptResult:
@@ -709,6 +711,8 @@ class AcpSessionOps:
             timeout=timeout,
             on_chunk=on_chunk,
             on_update=on_update,
+            chat_id=chat_id,
+            lane_class=lane_class,
         )
         result.model = effective
         result.applied_effort = applied_effort
@@ -722,6 +726,8 @@ class AcpSessionOps:
         model: str | None = None,
         soft_timeout: float | None = None,
         timeout: float | None = None,
+        chat_id: str | None = None,
+        lane_class: LaneClass = LANE_UNKNOWN,
         on_chunk: Callable[[str], None] | None = None,
         on_update: Callable[[dict[str, Any]], None] | None = None,
     ) -> AcpPromptResult:
@@ -782,6 +788,8 @@ class AcpSessionOps:
             timeout=timeout,
             on_chunk=on_chunk,
             on_update=on_update,
+            chat_id=chat_id,
+            lane_class=lane_class,
         )
         result.model = self._state._session_models.get(session_id) or use_model
         result.applied_effort = self._state._session_efforts.get(session_id)
@@ -867,6 +875,8 @@ class AcpSessionOps:
         on_update: Callable[[dict[str, Any]], None] | None = None,
         capture_output: bool = True,
         on_wire_written: Callable[[], None] | None = None,
+        chat_id: str | None = None,
+        lane_class: LaneClass = LANE_UNKNOWN,
     ) -> AcpPromptResult:
         """Send `session/prompt` and return the streamed reply."""
         if session_id in self._state._active_prompts:
@@ -886,6 +896,8 @@ class AcpSessionOps:
             soft_timeout=soft_timeout,
             on_chunk=on_chunk,
             on_update=on_update,
+            chat_id=chat_id,
+            lane_class=lane_class,
             capture_output=capture_output,
         )
         self._state._pending[prompt_id] = prompt.future

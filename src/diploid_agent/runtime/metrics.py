@@ -127,6 +127,7 @@ class RuntimeMetrics:
         context_builder_fn: Callable[[], ContextBuilder],
         notifier_fn: Callable[[], Any],
         context_window_resolver: Callable[[SessionRecord], ContextWindowResolution] | None = None,
+        operator_permissions_fn: Callable[[], Any | None] | None = None,
         health_cache_ttl: float = _DEFAULT_HEALTH_CACHE_TTL,
         turn_ledger_max_bytes: int = _TURN_LEDGER_MAX_BYTES,
     ) -> None:
@@ -143,6 +144,7 @@ class RuntimeMetrics:
         self._context_builder_fn = context_builder_fn
         self._notifier_fn = notifier_fn
         self._context_window_resolver = context_window_resolver
+        self._operator_permissions_fn = operator_permissions_fn
         self._health_cache_ttl = health_cache_ttl
         self._health_cache: tuple[float, tuple[int, int, int], dict[str, Any]] | None = None
         self._turn_ledger_max_bytes = turn_ledger_max_bytes
@@ -357,6 +359,46 @@ class RuntimeMetrics:
         """Return metrics in Prometheus exposition format."""
         return self.metrics.render()
 
+    def _operator_permissions_component(self) -> dict[str, Any]:
+        """Privacy-bounded operator-control health: booleans and counts only."""
+        enabled = self.config.harness.operator_permissions.enabled
+        counts = {
+            "pending": 0,
+            "retained_terminal": 0,
+            "cancelled_generations": 0,
+        }
+        if not enabled:
+            return {
+                "enabled": False,
+                "status": "disabled",
+                "healthy": True,
+                **counts,
+            }
+
+        healthy = False
+        coordinator = (
+            self._operator_permissions_fn() if self._operator_permissions_fn is not None else None
+        )
+        if coordinator is not None:
+            snapshot_fn = getattr(coordinator, "health_snapshot", None)
+            if callable(snapshot_fn):
+                try:
+                    snapshot = snapshot_fn()
+                    for key in counts:
+                        value = snapshot.get(key, 0)
+                        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                            counts[key] = value
+                    healthy = bool(snapshot.get("accepting")) and bool(snapshot.get("worker_alive"))
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Operator-permission health introspection failed: %s", exc)
+
+        return {
+            "enabled": True,
+            "status": "ok" if healthy else "error",
+            "healthy": healthy,
+            **counts,
+        }
+
     def health(self, *, refresh: bool = False) -> dict[str, Any]:
         """Return the current health of the runtime and its dependencies."""
         engine = self.engine
@@ -369,6 +411,11 @@ class RuntimeMetrics:
             cached_at, cached_ids, cached_payload = self._health_cache
             if cached_ids == dep_ids and (now_mono - cached_at) < self._health_cache_ttl:
                 result = copy.deepcopy(cached_payload)
+                components = result["components"]
+                components["operator_permissions"] = self._operator_permissions_component()
+                result["status"] = (
+                    "ok" if all(c["healthy"] for c in components.values()) else "degraded"
+                )
                 result["uptime_seconds"] = round(time.time() - self.instance_started_at, 3)
                 return result
 
@@ -445,6 +492,8 @@ class RuntimeMetrics:
                 "error": _redact_error(f"{type(exc).__name__}: {exc}"),
                 "details": [],
             }
+
+        components["operator_permissions"] = self._operator_permissions_component()
 
         overall = "ok" if all(c["healthy"] for c in components.values()) else "degraded"
         payload = {
