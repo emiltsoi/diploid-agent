@@ -389,15 +389,58 @@ class TurnPipeline(TurnComponent):
                 "The first post-fold engine reply was empty; automatic rehydration was suppressed "
                 "because the restoration invocation already returned and was marked delivered.",
             )
-        # If a prompt came back with a genuinely empty reply, the ACP session is
-        # almost certainly stale. Rehydrate once. Use the raw ACP reply so a
-        # thought-only prefix does not look empty. A manual-fold first delivery
-        # must not use that path: rehydrating would orphan the session that
-        # received the restoration bundle after the completed receipt was written.
-        if not result.reply and not result.partial and manual_fold_pending is None:
+        # A terminal empty reply is not, by itself, evidence of a stale ACP
+        # session. The real ACP client already treats the ambiguous shape
+        # (empty text plus missing stopReason) as stale before returning; an
+        # empty result that survives that boundary carries terminal evidence
+        # and must not be re-prompted as counterfeit interruption recovery.
+        empty_terminal_reply = (
+            not result.reply
+            and not result.partial
+            and manual_fold_pending is None
+            and bool(result.stop_reason)
+        )
+        if empty_terminal_reply:
+            empty_id = session_id or (old_record.session_id if old_record else "unknown")
+            side_effect_statuses = sorted(
+                {
+                    str(effect.get("status"))[:40]
+                    for effect in active.side_effects
+                    if isinstance(effect, dict) and effect.get("status")
+                }
+            )
+            detail = {
+                "stop_reason": result.stop_reason,
+                "lane_class": lane_class,
+                "retained_side_effect_count": len(active.side_effects),
+                "retained_side_effect_statuses": side_effect_statuses,
+                "automatic_rehydration": "suppressed_terminal_empty_reply",
+            }
+            logger.warning(
+                "ACP session %s returned an empty terminal reply (stop_reason=%s) for %s; "
+                "automatic rehydration suppressed",
+                empty_id,
+                result.stop_reason,
+                chat_id,
+            )
+            if self.runtime.lifecycle_log is not None:
+                self.runtime.lifecycle_log.write(
+                    "turn.empty_terminal_reply",
+                    chat_id=chat_id,
+                    session_id=None if empty_id == "unknown" else empty_id,
+                    model=result.model or use_model,
+                    reason=result.stop_reason,
+                    detail=detail,
+                )
+            rehydrate_notice = join_notices(
+                rehydrate_notice,
+                "The turn ended without assistant text. No additional automatic retry was performed.",
+            )
+        elif not result.reply and not result.partial and manual_fold_pending is None:
             empty_id = session_id or (old_record.session_id if old_record else "unknown")
             logger.warning(
-                "ACP session %s returned an empty reply; rehydrating for %s",
+                "ACP session %s returned an empty reply without terminal evidence; "
+                "rehydrating for %s",
                 empty_id,
                 chat_id,
             )
