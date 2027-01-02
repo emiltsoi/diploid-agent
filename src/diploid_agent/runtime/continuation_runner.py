@@ -23,7 +23,7 @@ from typing import Any
 
 from diploid_agent._compat import kill_process_tree, safe_dir_name, subprocess_session_kwargs
 from diploid_agent.acp_client.utils import _normalize_model, _resolve_agent_bin
-from diploid_agent.config import Config
+from diploid_agent.config import AgySettingsConfig, Config
 from diploid_agent.engine import TurnRequest
 from diploid_agent.lanes import LANE_CONTINUATION_OR_RESUMED
 from diploid_agent.models import WakeEvent
@@ -40,13 +40,19 @@ logger = logging.getLogger(__name__)
 _MIN_LEASE_REMAINING_SECONDS = 30.0
 _PROBE_TIMEOUT_SECONDS = 5.0
 _MCP_TOTAL_PROBE_TIMEOUT_SECONDS = 20.0
-_AGY_CONTINUATION_START_ARGS = [
-    "acp",
-    "--process-per-session",
-    "--sandbox",
-    "--disable-telemetry",
-    "--include-default-customizations=false",
-]
+
+
+def _agy_continuation_start_args(*, terminal_sandbox: bool) -> list[str]:
+    args = ["acp", "--process-per-session"]
+    if terminal_sandbox:
+        args.append("--sandbox")
+    args += ["--disable-telemetry", "--include-default-customizations=false"]
+    return args
+
+
+def _agy_continuation_settings(*, terminal_sandbox: bool) -> AgySettingsConfig | None:
+    """Minimal native settings payload for an unsandboxed continuation child."""
+    return None if terminal_sandbox else AgySettingsConfig(enableTerminalSandbox=False)
 
 
 def _substrate_kind(engine_config: Any) -> str:
@@ -64,23 +70,38 @@ def _normalize_health_host(listen_host: str) -> str:
     return raw
 
 
-def continuation_child_start_args(model: str, *, substrate_kind: str = "devin") -> list[str]:
+def continuation_child_start_args(
+    model: str, *, substrate_kind: str = "devin", agy_terminal_sandbox: bool = True
+) -> list[str]:
     """Argv for the structurally constrained continuation formatter child."""
     if substrate_kind == "agy":
-        return list(_AGY_CONTINUATION_START_ARGS)
+        return _agy_continuation_start_args(terminal_sandbox=agy_terminal_sandbox)
     return ["acp", "--agent-type", "summarizer", "--model", _normalize_model(model)]
 
 
 def continuation_child_engine_config(engine_config):
     """Dedicated child config: constrained child, ephemeral data home, no fallback."""
     kind = _substrate_kind(engine_config)
-    return engine_config.model_copy(
-        update={
-            "start_args": continuation_child_start_args(engine_config.model, substrate_kind=kind),
-            "acp_ephemeral_data_home": True,
-            "permission_mode": "normal",
-        }
-    )
+    substrate = getattr(engine_config, "substrate", None)
+    sandbox = bool(getattr(substrate, "agy_terminal_sandbox", True))
+    update: dict[str, Any] = {
+        "start_args": continuation_child_start_args(
+            engine_config.model,
+            substrate_kind=kind,
+            agy_terminal_sandbox=sandbox,
+        ),
+        "acp_ephemeral_data_home": True,
+        "permission_mode": "normal",
+    }
+    # The constrained formatter child keeps its own trust shape: per-seat
+    # operator agy settings do not inherit into it. An unsandboxed child still
+    # carries the minimal native disable declaration so its launch policy stays
+    # internally consistent.
+    if kind == "agy" and substrate is not None:
+        child_settings = _agy_continuation_settings(terminal_sandbox=sandbox)
+        if getattr(substrate, "agy_settings", None) is not None or child_settings is not None:
+            update["substrate"] = substrate.model_copy(update={"agy_settings": child_settings})
+    return engine_config.model_copy(update=update)
 
 
 class ContinuationRunner:
@@ -791,9 +812,19 @@ class ContinuationRunner:
             evidence["ephemeral_data_home"] = bool(
                 getattr(client, "acp_ephemeral_data_home", False)
             )
+            child_substrate = getattr(self._config.engine, "substrate", None)
+            child_sandbox = bool(getattr(child_substrate, "agy_terminal_sandbox", True))
+            expected_settings = _agy_continuation_settings(terminal_sandbox=child_sandbox)
             expected_args = continuation_child_start_args(
-                self._config.engine.model, substrate_kind=substrate_kind
+                self._config.engine.model,
+                substrate_kind=substrate_kind,
+                agy_terminal_sandbox=child_sandbox,
             )
+            if substrate_kind == "agy" and expected_settings is not None:
+                expected_args = [
+                    f"--settings={expected_settings.canonical_json()}",
+                    *expected_args,
+                ]
             if start_args != expected_args:
                 raise RuntimeError(
                     "continuation child is not the dedicated constrained configuration"

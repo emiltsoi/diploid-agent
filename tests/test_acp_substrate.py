@@ -131,6 +131,9 @@ class InlineSubstrate:
     def default_start_args(self, model: str) -> list[str]:
         return ["acp", "--provider-model", self.normalize_model(model)]
 
+    def pre_subcommand_args(self) -> list[str]:
+        return []
+
     def normalize_model(self, model: str) -> str:
         return model.upper()
 
