@@ -114,6 +114,7 @@ _ALLOW_ONCE_OPTION_ID_RE = re.compile(r"^allow[_-]?once$", re.IGNORECASE)
 _READ_FILE_RAW_INPUT_KEYS = ("file_path", "path", "absolute_path", "Path")
 _READ_FILE_TOOL_NAMES = {"read", "read_file", "view_file"}
 _WRITE_FILE_TOOL_NAMES = {"write_file", "edit_file", "multi_edit", "patch_file"}
+_EXECUTE_TOOL_NAMES = {"run_command"}
 
 PermissionAssessmentClassification = Literal[
     "static_allow",
@@ -1586,6 +1587,28 @@ class AgySubstrateProfile:
             return None
         return self._read_permission_path(tool_call)
 
+    def _execute_command_statically_allowed(self, params: dict[str, Any]) -> bool:
+        """Whether an execute-kind request may approve under an exact ``command(*)`` grant."""
+        settings = getattr(self, "agy_settings", None)
+        permissions = getattr(settings, "permissions", None)
+        allow = getattr(permissions, "allow", None) or []
+        if "command(*)" not in allow:
+            return False
+        ask = getattr(permissions, "ask", None) or []
+        deny = getattr(permissions, "deny", None) or []
+        # No command-pattern matching in this lane: any command( ask/deny
+        # carveout is unresolvable against the broad grant, so fail closed.
+        for rule in (*ask, *deny):
+            if isinstance(rule, str) and rule.startswith("command("):
+                return False
+        tool_call = params.get("toolCall") if isinstance(params, dict) else None
+        if not isinstance(tool_call, dict):
+            return False
+        if tool_call.get("kind") != "execute":
+            return False
+        tool_name = tool_call.get("name")
+        return isinstance(tool_name, str) and tool_name in _EXECUTE_TOOL_NAMES
+
     def permission_decision(self, params: dict[str, Any]) -> dict[str, Any]:
         """Allow only reads/writes at or below an allowlisted path; otherwise fail closed."""
         options = params.get("options") if isinstance(params, dict) else None
@@ -1638,6 +1661,15 @@ class AgySubstrateProfile:
             logger.warning(
                 "agy permission denied write_file outside scoped allowlist path=%s", write_path
             )
+
+        # AGY 1.6.7 treats ACP --settings as inert: agy_settings here is
+        # diploid-side policy input, not evidence AGY enforces native allow/deny.
+        if self._execute_command_statically_allowed(params):
+            allow_id = self._literal_allow_once_option_id(options)
+            if allow_id is not None:
+                logger.warning("agy permission allow_once run_command via command(*) grant")
+                return {"outcome": {"outcome": "selected", "optionId": allow_id}}
+            logger.warning("agy permission denied run_command: no allow-shaped option offered")
 
         if isinstance(options, list):
             fallback_reject: str | None = None
