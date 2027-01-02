@@ -537,6 +537,121 @@ def test_service_unit_exists_probes_platform_target(tmp_path: Path, monkeypatch)
     assert "local.devin.agent.test-pilot" in seen[0][2]
 
 
+# --- Windows Scheduled Tasks backend (task: targets) -------------------------
+
+
+def test_backend_for_routes_task_targets_on_windows(monkeypatch) -> None:
+    monkeypatch.setattr(restart_mod.sys, "platform", "win32")
+    assert isinstance(
+        restart_mod._backend_for("task:Diploid-Iris"),
+        restart_mod._WindowsTasksBackend,
+    )
+    assert isinstance(restart_mod._backend_for("iris"), restart_mod._WindowsBackend)
+    monkeypatch.setattr(restart_mod.sys, "platform", "linux")
+    assert isinstance(restart_mod._backend_for("task:x"), restart_mod._SystemdBackend)
+
+
+def test_windows_tasks_parse_target() -> None:
+    backend = restart_mod._WindowsTasksBackend()
+    assert backend._parse("task:Diploid-Iris") == ("Diploid-Iris", None)
+    assert backend._parse("task:Diploid-Iris|match=foo\\.bar") == (
+        "Diploid-Iris",
+        "foo\\.bar",
+    )
+    assert backend._parse("Diploid-Iris") == ("Diploid-Iris", None)
+
+
+def test_windows_tasks_exists(monkeypatch) -> None:
+    backend = restart_mod._WindowsTasksBackend()
+    seen: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        seen.append(argv)
+        return _FakeProc(0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert backend.exists("task:Diploid-Iris") is True
+    assert seen[0][:3] == ["schtasks", "/query", "/tn"]
+    assert "Diploid-Iris" in seen[0]
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **k: _FakeProc(1, stderr="ERROR: no such task")
+    )
+    assert backend.exists("task:Nope") is False
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError("schtasks")),
+    )
+    assert backend.exists("task:anything") is True  # cannot check -> allow
+
+
+def test_windows_tasks_active_reads_task_status(monkeypatch) -> None:
+    backend = restart_mod._WindowsTasksBackend()
+    csv_running = '"TaskName","Next Run Time","Status"\r\n"\\Diploid-Iris","N/A","Running"\r\n'
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _FakeProc(0, stdout=csv_running))
+    active, evidence = backend.active("task:Diploid-Iris")
+    assert active is True
+    assert evidence["task"] == "Diploid-Iris"
+    assert evidence["status"] == "Running"
+
+    csv_ready = csv_running.replace('"Running"', '"Ready"')
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _FakeProc(0, stdout=csv_ready))
+    active, _ = backend.active("task:Diploid-Iris")
+    assert active is False
+
+
+def test_windows_tasks_active_requires_match_process(monkeypatch) -> None:
+    """A waiting wrapper keeps the task 'Running' — match= probes the real process."""
+    backend = restart_mod._WindowsTasksBackend()
+    csv_running = '"Status"\r\n"Running"\r\n'
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _FakeProc(0, stdout=csv_running))
+    monkeypatch.setattr(
+        restart_mod,
+        "_matching_process_pids",
+        lambda pattern: [4321] if "http" in pattern else [],
+    )
+    active, evidence = backend.active("task:Diploid-Iris|match=transport\\.http")
+    assert active is True
+    assert evidence["match_pids"] == [4321]
+    active, _ = backend.active("task:Diploid-Iris|match=nothing\\.here")
+    assert active is False
+
+
+def test_windows_tasks_schedule_kills_tree_then_runs(monkeypatch) -> None:
+    captured: dict[str, list[str]] = {}
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        return _FakeProc(0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    restart_mod._WindowsTasksBackend().schedule("task:Diploid-Iris", 5.0)
+    argv = captured["argv"]
+    assert argv[:3] == ["cmd", "/c", "start"]
+    inner = argv[-1]
+    assert "Start-Sleep -Seconds 5" in inner
+    assert "EnginePID" in inner
+    assert "/T /F" in inner
+    assert "schtasks.exe /run /tn 'Diploid-Iris'" in inner
+
+
+def test_service_unit_exists_routes_task_target(tmp_path: Path, monkeypatch) -> None:
+    """task: map values must reach the schtasks backend, not sc.exe."""
+    cfg = _make_config(tmp_path)
+    cfg.harness.restart_unit_map = {"test-pilot.service": "task:Diploid-Iris"}
+    restart = _make_restart(cfg, _Incidents(), [])
+    seen: list[list[str]] = []
+    monkeypatch.setattr(restart_mod.sys, "platform", "win32")
+
+    def fake_run(argv, **kwargs):
+        seen.append(argv)
+        return _FakeProc(0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert restart._service_unit_exists("test-pilot.service") is True
+    assert seen and seen[0][0] == "schtasks"
+
+
 def test_launchd_scheduler_failure_clears_drain_and_notifies(tmp_path: Path, monkeypatch) -> None:
     """The launchd backend must drive the same failure path as systemd."""
     incidents = _Incidents()

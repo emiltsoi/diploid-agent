@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import csv
+import io
+import json
 import logging
 import os
 import re
@@ -318,6 +321,177 @@ class _WindowsBackend:
         )
 
 
+def _matching_process_pids(pattern: str) -> list[int]:
+    """PIDs whose CommandLine matches ``pattern`` — Windows process probe.
+
+    The regex is compiled and applied in Python, never embedded into the
+    PowerShell command line, so operator-supplied patterns have no quoting
+    or injection surface.
+    """
+    try:
+        proc = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                (
+                    "Get-CimInstance Win32_Process -Property ProcessId,CommandLine "
+                    "| ConvertTo-Json -Compress"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+            check=False,
+            **subprocess_hidden_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return []
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        return []
+    if isinstance(data, dict):
+        data = [data]
+    try:
+        rx = re.compile(pattern)
+    except re.error:
+        return []
+    return [
+        int(p["ProcessId"])
+        for p in data
+        if isinstance(p, dict)
+        and p.get("ProcessId")
+        and p.get("CommandLine")
+        and rx.search(str(p["CommandLine"]))
+    ]
+
+
+class _WindowsTasksBackend:
+    """Windows: Scheduled Tasks via schtasks + a detached deferred /run.
+
+    Engaged for resolved targets of the form ``task:<TaskName>`` — map a
+    logical unit to one through ``harness.restart_unit_map`` (e.g.
+    ``iris.service: task:Diploid-Iris``). For deployments that run under
+    Task Scheduler rather than the SCM.
+
+    Task status alone is not proof of service health: a launcher wrapper
+    keeps the task "Running" while it waits on the real service process,
+    and ``schtasks /end`` kills only the wrapper, orphaning the child.
+    ``schedule`` therefore kills by each running instance's EnginePID with
+    ``taskkill /T`` — the whole tree — before re-running the task. A
+    ``task:Name|match=<regex>`` target makes ``active`` additionally require
+    a live process whose CommandLine matches, so a wrapper corpse cannot
+    fake liveness. Only root-folder tasks whose names pass
+    ``_is_safe_unit_name`` are supported.
+    """
+
+    name = "windows-schtasks"
+
+    def resolve(self, service: str, unit_map: dict[str, str]) -> str:
+        return unit_map.get(service, service)
+
+    def _parse(self, target: str) -> tuple[str, str | None]:
+        """Split ``task:<Name>`` / ``task:<Name>|match=<regex>`` targets."""
+        body = target.removeprefix("task:")
+        task, sep, opt = body.partition("|")
+        match = opt[len("match=") :] if sep and opt.startswith("match=") else None
+        return task, match or None
+
+    def exists(self, target: str) -> bool:
+        task, _ = self._parse(target)
+        if not _is_safe_unit_name(task):
+            return False
+        try:
+            proc = subprocess.run(
+                ["schtasks", "/query", "/tn", task],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+                **subprocess_hidden_kwargs(),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return True
+        return proc.returncode == 0
+
+    def active(self, target: str) -> tuple[bool, dict[str, Any]]:
+        """Read-only active-state probe for continuation evidence."""
+        task, match = self._parse(target)
+        if not _is_safe_unit_name(task):
+            return False, {
+                "backend": self.name,
+                "target": target,
+                "error": "invalid task name",
+            }
+        evidence: dict[str, Any] = {"backend": self.name, "target": target, "task": task}
+        running: bool | None = None
+        try:
+            proc = subprocess.run(
+                ["schtasks", "/query", "/tn", task, "/v", "/fo", "csv"],
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+                check=False,
+                **subprocess_hidden_kwargs(),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, {**evidence, "error": str(exc)}
+        if proc.returncode == 0:
+            rows = list(csv.DictReader(io.StringIO(proc.stdout)))
+            status = (rows[0].get("Status") or "").strip() if rows else ""
+            running = status.lower() == "running"
+            evidence["status"] = status or None
+        else:
+            evidence["returncode"] = proc.returncode
+            evidence["error"] = (proc.stderr or proc.stdout or "").strip() or None
+        if match:
+            pids = _matching_process_pids(match)
+            evidence["match_pids"] = pids or None
+            process_alive = bool(pids)
+            running = process_alive if running is None else (running and process_alive)
+        return bool(running), evidence
+
+    def schedule(self, target: str, delay: float) -> subprocess.CompletedProcess:
+        task, _ = self._parse(target)
+        _validate_unit_name(task)
+        safe_delay = max(1, int(float(delay)))
+        inner = (
+            f"Start-Sleep -Seconds {safe_delay}; "
+            "try { $s = New-Object -ComObject Schedule.Service; $s.Connect(); "
+            f"$t = $s.GetFolder('\\').GetTask('{task}'); "
+            "@($t.GetInstances(0)) | ForEach-Object "
+            "{ & taskkill.exe /PID $_.EnginePID /T /F | Out-Null } } catch {}; "
+            "Start-Sleep -Seconds 3; "
+            f"schtasks.exe /run /tn '{task}'"
+        )
+        creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
+            subprocess, "DETACHED_PROCESS", 0
+        )
+        return subprocess.run(
+            [
+                "cmd",
+                "/c",
+                "start",
+                "",
+                "/min",
+                "powershell",
+                "-NoProfile",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                inner,
+            ],
+            creationflags=creationflags,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+
+
 def _service_backend() -> _SystemdBackend | _LaunchdBackend | _WindowsBackend:
     """Pick the service-manager backend for this platform."""
     if sys.platform == "darwin":
@@ -325,6 +499,20 @@ def _service_backend() -> _SystemdBackend | _LaunchdBackend | _WindowsBackend:
     if sys.platform == "win32":
         return _WindowsBackend()
     return _SystemdBackend()
+
+
+def _backend_for(
+    target: str,
+) -> _SystemdBackend | _LaunchdBackend | _WindowsBackend | _WindowsTasksBackend:
+    """Service backend for a resolved unit target.
+
+    ``task:<name>`` targets route to Scheduled Tasks on Windows — the
+    deployment shape there runs under Task Scheduler, not the SCM. Any
+    other target uses the platform service-manager backend.
+    """
+    if sys.platform == "win32" and target.startswith("task:"):
+        return _WindowsTasksBackend()
+    return _service_backend()
 
 
 class RuntimeRestart:
@@ -400,12 +588,13 @@ class RuntimeRestart:
         on this platform) so unmanaged environments are not blocked; only a
         definitive "no such unit" answer refuses the restart.
         """
-        return _service_backend().exists(self._resolve_unit_target(service))
+        target = self._resolve_unit_target(service)
+        return _backend_for(target).exists(target)
 
     def _service_unit_active(self, service: str) -> tuple[bool, dict[str, Any]]:
         """Read-only service-active probe for restart-continuation evidence."""
         target = self._resolve_unit_target(service)
-        active, evidence = _service_backend().active(target)
+        active, evidence = _backend_for(target).active(target)
         evidence = dict(evidence)
         evidence["service"] = service
         return active, evidence
@@ -1343,8 +1532,8 @@ class RuntimeRestart:
         """Schedule the deferred restart through the platform service backend."""
 
         def _do_restart() -> None:
-            backend = _service_backend()
             target = self._resolve_unit_target(service)
+            backend = _backend_for(target)
             try:
                 proc = backend.schedule(target, delay)
             except Exception as exc:
