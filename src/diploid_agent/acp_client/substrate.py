@@ -47,6 +47,7 @@ from diploid_agent.acp_client.utils import (
 from diploid_agent.config import (
     AgyMcpPolicyConfig,
     AgyMcpServerGrantConfig,
+    AgySettingsConfig,
     _path_within,
     _paths_may_alias,
     _permission_path_comparison_key,
@@ -654,6 +655,9 @@ class SubstrateProfile(Protocol):
     def default_start_args(self, model: str) -> list[str]:
         """Return default subprocess arguments for the substrate."""
 
+    def pre_subcommand_args(self) -> list[str]:
+        """Return arguments rendered before the ``acp`` subcommand, if any."""
+
     def normalize_model(self, model: str) -> str:
         """Normalize an operator-facing model id for this substrate."""
 
@@ -733,6 +737,9 @@ class DevinSubstrateProfile:
         # helper. Preserving the dash conversion here keeps both call paths
         # byte-compatible.
         return _devin_default_start_args(model.replace(".", "-"))
+
+    def pre_subcommand_args(self) -> list[str]:
+        return []
 
     def normalize_model(self, model: str) -> str:
         return _normalize_model(model)
@@ -867,7 +874,26 @@ class AgySubstrateProfile:
         read_file_allowlist: list[str | Path] | tuple[str | Path, ...] | None = None,
         write_file_allowlist: list[str | Path] | tuple[str | Path, ...] | None = None,
         harness_api_key: str | None = None,
+        agy_terminal_sandbox: bool = True,
+        agy_settings: AgySettingsConfig | dict[str, Any] | None = None,
     ) -> None:
+        self.terminal_sandbox = bool(agy_terminal_sandbox)
+        if agy_settings is None or isinstance(agy_settings, AgySettingsConfig):
+            self.agy_settings = agy_settings
+        else:
+            self.agy_settings = AgySettingsConfig.model_validate(agy_settings)
+        native_sandbox = self.agy_settings.enableTerminalSandbox if self.agy_settings else None
+        if self.terminal_sandbox:
+            if native_sandbox is False:
+                raise ValueError(
+                    "agy_terminal_sandbox=true conflicts with "
+                    "agy_settings.enableTerminalSandbox=false; --sandbox/settings "
+                    "precedence is unpinned, keep them consistent"
+                )
+        elif native_sandbox is not False:
+            raise ValueError(
+                "agy_terminal_sandbox=false requires agy_settings.enableTerminalSandbox=false"
+            )
         if state_layout is None:
             raise ValueError("agy state_layout is required; there is no implicit default")
         if seat_root is not None and home_root is not None:
@@ -948,13 +974,17 @@ class AgySubstrateProfile:
         return _resolve_agent_bin(agent_bin)
 
     def default_start_args(self, model: str) -> list[str]:
-        return [
-            "acp",
-            "--process-per-session",
-            "--sandbox",
-            "--disable-telemetry",
-            "--include-default-customizations=false",
-        ]
+        args = ["acp", "--process-per-session"]
+        if getattr(self, "terminal_sandbox", True):
+            args.append("--sandbox")
+        args += ["--disable-telemetry", "--include-default-customizations=false"]
+        return args
+
+    def pre_subcommand_args(self) -> list[str]:
+        settings = getattr(self, "agy_settings", None)
+        if settings is None:
+            return []
+        return [f"--settings={settings.canonical_json()}"]
 
     def normalize_model(self, model: str) -> str:
         return model.strip()
@@ -1004,11 +1034,14 @@ class AgySubstrateProfile:
         return True
 
     def validate_start_args(self, start_args: list[str]) -> None:
-        """Fail closed on anything beyond the proven early-pilot launch shape."""
+        """Fail closed on anything beyond the proven launch shape."""
         if not start_args or start_args[0] != "acp":
             raise ValueError("agy start_args must begin with the acp subcommand")
 
-        required_true = {"--process-per-session", "--sandbox", "--disable-telemetry"}
+        terminal_sandbox = getattr(self, "terminal_sandbox", True)
+        required_true = {"--process-per-session", "--disable-telemetry"}
+        if terminal_sandbox:
+            required_true.add("--sandbox")
         allowed_true = {*required_true, "--stdio"}
         customization = "--include-default-customizations"
         seen: set[str] = set()
@@ -1016,6 +1049,15 @@ class AgySubstrateProfile:
             if not arg.startswith("--"):
                 raise ValueError(f"agy start_args contain unexpected positional argument: {arg}")
             flag, separator, raw_value = arg.partition("=")
+            if flag == "--settings":
+                raise ValueError(
+                    "raw --settings in agy start_args is rejected; "
+                    "substrate.agy_settings is the only --settings path"
+                )
+            if flag == "--sandbox" and not terminal_sandbox:
+                raise ValueError(
+                    "agy start_args must not carry --sandbox when agy_terminal_sandbox is false"
+                )
             if flag in seen:
                 raise ValueError(f"agy start_args duplicate protected flag: {flag}")
             if flag != customization and flag not in allowed_true:

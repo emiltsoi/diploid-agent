@@ -93,6 +93,8 @@ class AcpEngine(AgentEngine):
                 read_file_allowlist=config.substrate.read_file_allowlist,
                 write_file_allowlist=config.substrate.write_file_allowlist,
                 harness_api_key=harness_api_key,
+                agy_terminal_sandbox=config.substrate.agy_terminal_sandbox,
+                agy_settings=config.substrate.agy_settings,
             )
             if config.substrate.kind == "agy"
             else default_substrate_profile()

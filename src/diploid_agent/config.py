@@ -667,6 +667,90 @@ class AgyMcpPolicyConfig(BaseModel):
         }
 
 
+_AGY_PERMISSION_RULE_RE = re.compile(r"^([a-z][a-z0-9_]*)\(([^\x00-\x1f\x7f]{1,240})\)$")
+_AGY_PERMISSION_RULE_MAX_LEN = 240
+_AGY_PERMISSION_LIST_MAX = 64
+_AGY_SETTINGS_SECRET_RE = re.compile(
+    r"(AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]{0,30}PRIVATE KEY-----"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.)"
+)
+
+
+def _validate_agy_permission_rule(rule: str, field: str) -> str:
+    prefix = f"substrate.agy_settings.permissions.{field}"
+    if len(rule) > _AGY_PERMISSION_RULE_MAX_LEN:
+        raise ValueError(f"{prefix} rule exceeds {_AGY_PERMISSION_RULE_MAX_LEN} characters")
+    match = _AGY_PERMISSION_RULE_RE.match(rule)
+    if match is None or not match.group(2).strip():
+        raise ValueError(f"{prefix} malformed rule: {rule!r}")
+    if _AGY_SETTINGS_SECRET_RE.search(rule):
+        raise ValueError(f"{prefix} rule carries a secret-looking value")
+    return rule
+
+
+class AgyPermissionRulesConfig(BaseModel):
+    """Native agy permission rule lists; unknown keys fail closed."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    allow: list[str] = Field(default_factory=list)
+    ask: list[str] = Field(default_factory=list)
+    deny: list[str] = Field(default_factory=list)
+
+    @field_validator("allow", "ask", "deny")
+    @classmethod
+    def validate_rule_list(cls, v: list[str], info: ValidationInfo) -> list[str]:
+        field = info.field_name
+        if len(v) > _AGY_PERMISSION_LIST_MAX:
+            raise ValueError(
+                f"substrate.agy_settings.permissions.{field} exceeds "
+                f"{_AGY_PERMISSION_LIST_MAX} rules"
+            )
+        if len(set(v)) != len(v):
+            raise ValueError(f"substrate.agy_settings.permissions.{field} contains duplicate rules")
+        return [_validate_agy_permission_rule(rule, field) for rule in v]
+
+    @model_validator(mode="after")
+    def rules_do_not_overlap(self) -> AgyPermissionRulesConfig:
+        overlap = (
+            set(self.allow) & set(self.ask)
+            | set(self.allow) & set(self.deny)
+            | set(self.ask) & set(self.deny)
+        )
+        if overlap:
+            raise ValueError(
+                f"substrate.agy_settings.permissions has a rule in multiple lists: {min(overlap)!r}"
+            )
+        return self
+
+
+class AgySettingsConfig(BaseModel):
+    """Structured non-secret per-seat agy ``--settings`` payload.
+
+    Only documented non-secret keys are admitted. Credential-capable and
+    helper-command keys (``sandboxProxy``, ``statusLine``, hooks-like surfaces,
+    model/provider/account settings) fail closed as unknown keys. ``auto`` and
+    ``plan`` agent modes stay evidence-blocked.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    agentMode: Literal["default", "accept-edits"] | None = None
+    toolPermission: Literal["request-review", "proceed-in-sandbox", "always-proceed"] | None = None
+    enableTerminalSandbox: bool | None = None
+    allowNonWorkspaceAccess: bool | None = None
+    permissions: AgyPermissionRulesConfig | None = None
+
+    def canonical_json(self) -> str:
+        """Deterministic compact JSON for the single inline ``--settings`` arg."""
+        return json.dumps(
+            self.model_dump(mode="json", exclude_none=True),
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+
+
 class SubstrateConfig(BaseModel):
     """ACP substrate selection and explicit agy state-layout plumbing."""
 
@@ -678,6 +762,8 @@ class SubstrateConfig(BaseModel):
     writable_roots: list[Literal["seat", "operator-gemini"]] | None = None
     auth_method: Literal["operator-existing", "unmanaged"] | None = None
     mcp_policy: AgyMcpPolicyConfig | None = None
+    agy_terminal_sandbox: bool = True
+    agy_settings: AgySettingsConfig | None = None
     read_file_allowlist: list[Path] = Field(default_factory=list)
     write_file_allowlist: list[Path] = Field(default_factory=list)
 
@@ -713,6 +799,8 @@ class SubstrateConfig(BaseModel):
             "writable_roots",
             "auth_method",
             "mcp_policy",
+            "agy_terminal_sandbox",
+            "agy_settings",
             "read_file_allowlist",
             "write_file_allowlist",
         }.intersection(self.model_fields_set)
@@ -751,6 +839,21 @@ class SubstrateConfig(BaseModel):
                 raise ValueError(
                     f"substrate.writable_roots for {self.state_layout} must be exactly: {required_text}"
                 )
+        native_sandbox = (
+            self.agy_settings.enableTerminalSandbox if self.agy_settings is not None else None
+        )
+        if self.agy_terminal_sandbox:
+            if native_sandbox is False:
+                raise ValueError(
+                    "substrate.agy_terminal_sandbox=true conflicts with "
+                    "agy_settings.enableTerminalSandbox=false; --sandbox/settings "
+                    "precedence is unpinned, keep them consistent"
+                )
+        elif native_sandbox is not False:
+            raise ValueError(
+                "substrate.agy_terminal_sandbox=false requires "
+                "agy_settings.enableTerminalSandbox=false"
+            )
         return self
 
 

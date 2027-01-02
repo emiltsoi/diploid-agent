@@ -100,7 +100,8 @@ class AcpClient:
         self.agent_bin = self.substrate.resolve_agent_bin(
             agent_bin or self.substrate.default_agent_bin
         )
-        self.start_args = start_args or self.substrate.default_start_args(self.model)
+        base_args = start_args or self.substrate.default_start_args(self.model)
+        self.start_args = [*self.substrate.pre_subcommand_args(), *base_args]
         self.metrics = metrics
         self.acp_resume_max_retries = max(0, acp_resume_max_retries)
         self.acp_resume_retry_base_seconds = acp_resume_retry_base_seconds
