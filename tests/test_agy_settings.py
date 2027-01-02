@@ -362,3 +362,153 @@ def test_continuation_child_sandboxed_strips_settings(tmp_path: Path) -> None:
     child = continuation_child_engine_config(config)
     assert "--sandbox" in child.start_args
     assert child.substrate.agy_settings is None
+
+
+def _execute_params(**overrides: Any) -> dict[str, Any]:
+    # Upstream-verified shape (agy 1.6.7): optionId "allow"/"deny" carrying
+    # kind "allow_once"/"reject_once".
+    params: dict[str, Any] = {
+        "toolCall": {
+            "kind": "execute",
+            "name": "run_command",
+            "rawInput": {"command": "ls -la"},
+        },
+        "options": [
+            {"optionId": "allow", "kind": "allow_once"},
+            {"optionId": "deny", "kind": "reject_once"},
+        ],
+    }
+    params.update(overrides)
+    return params
+
+
+def _denied(decision: dict[str, Any], params: dict[str, Any] | None = None) -> bool:
+    """True when no option carrying literal kind=="allow_once" was selected."""
+    outcome = decision.get("outcome", {})
+    if outcome.get("outcome") == "cancelled":
+        return True
+    selected = outcome.get("optionId")
+    if selected is None:
+        return True
+    for opt in (params or {}).get("options") or []:
+        if isinstance(opt, dict) and opt.get("optionId") == selected:
+            return opt.get("kind") != "allow_once"
+    return True
+
+
+def test_execute_run_command_allows_under_exact_command_grant(tmp_path: Path) -> None:
+    profile = _profile(
+        tmp_path,
+        agy_settings={"permissions": {"allow": ["command(*)", "read_file(*)"]}},
+    )
+    decision = profile.permission_decision(_execute_params())
+    assert decision == {"outcome": {"outcome": "selected", "optionId": "allow"}}
+
+
+def test_execute_denied_without_command_grant(tmp_path: Path) -> None:
+    for settings in (
+        None,
+        {},
+        {"agentMode": "accept-edits"},
+        {"permissions": {"allow": ["read_file(*)"]}},
+        {"permissions": {"allow": ["command(git *)"]}},
+        {"permissions": {"deny": ["command(*)"]}},
+    ):
+        profile = _profile(tmp_path, agy_settings=settings)
+        assert _denied(profile.permission_decision(_execute_params())), settings
+
+
+def test_execute_denied_on_malformed_or_ambiguous_shape(tmp_path: Path) -> None:
+    profile = _profile(
+        tmp_path,
+        agy_settings={"permissions": {"allow": ["command(*)"]}},
+    )
+    ambiguous = [
+        _execute_params(toolCall={"kind": "execute", "name": "execute"}),
+        _execute_params(toolCall={"kind": "execute", "name": "unknown_tool"}),
+        _execute_params(toolCall={"kind": "execute"}),
+        _execute_params(toolCall={"name": "run_command"}),
+        _execute_params(toolCall="broken"),
+        _execute_params(toolCall=None),
+        {},
+        _execute_params(options=None),
+        _execute_params(options=[{"optionId": "deny", "kind": "reject_once"}]),
+        _execute_params(options=[{"optionId": "allow_always", "kind": "allow_always"}]),
+    ]
+    for params in ambiguous:
+        assert _denied(profile.permission_decision(params), params), params
+
+
+def test_execute_blocked_by_command_ask_or_deny_carveout(tmp_path: Path) -> None:
+    for permissions in (
+        {"allow": ["command(*)"], "deny": ["command(rm *)"]},
+        {"allow": ["command(*)"], "ask": ["command(git push *)"]},
+    ):
+        profile = _profile(tmp_path, agy_settings={"permissions": permissions})
+        assert _denied(profile.permission_decision(_execute_params()), _execute_params()), (
+            permissions
+        )
+
+
+def test_execute_not_blocked_by_non_command_ask_or_deny(tmp_path: Path) -> None:
+    profile = _profile(
+        tmp_path,
+        agy_settings={
+            "permissions": {
+                "allow": ["command(*)"],
+                "ask": ["write_file(/tmp/x)"],
+                "deny": ["read_file(/operator-state/.ssh)", "write_file(/fleet/stable)"],
+            }
+        },
+    )
+    assert profile.permission_decision(_execute_params()) == {
+        "outcome": {"outcome": "selected", "optionId": "allow"}
+    }
+
+
+def test_execute_denied_on_unhashable_tool_name(tmp_path: Path) -> None:
+    profile = _profile(
+        tmp_path,
+        agy_settings={"permissions": {"allow": ["command(*)"]}},
+    )
+    for name in (["run_command"], {"tool": "run_command"}, 1, True):
+        params = _execute_params(toolCall={"kind": "execute", "name": name, "rawInput": {}})
+        assert _denied(profile.permission_decision(params), params), name
+
+
+def test_execute_denied_on_allow_once_looking_id_without_literal_kind(
+    tmp_path: Path,
+) -> None:
+    profile = _profile(
+        tmp_path,
+        agy_settings={"permissions": {"allow": ["command(*)"]}},
+    )
+    for options in (
+        [{"optionId": "allow_once"}],
+        [{"optionId": "allow_once", "kind": "allow_always"}],
+        [{"optionId": "allow_once", "kind": "reject_once"}],
+        [{"optionId": "allow", "kind": "deny"}],
+        [{"optionId": "allow", "kind": "Allow_Once"}],
+    ):
+        params = _execute_params(options=options)
+        assert _denied(profile.permission_decision(params), params), options
+
+
+def test_execute_grant_does_not_widen_other_kinds(tmp_path: Path) -> None:
+    profile = _profile(
+        tmp_path,
+        agy_settings={"permissions": {"allow": ["command(*)"]}},
+    )
+    # command(*) does not widen read: an unscoped read still fails closed.
+    read_outside = {
+        "toolCall": {
+            "kind": "read",
+            "name": "read_file",
+            "rawInput": {"path": "/etc/passwd"},
+        },
+        "options": [
+            {"optionId": "allow", "kind": "allow_once"},
+            {"optionId": "deny", "kind": "reject_once"},
+        ],
+    }
+    assert _denied(profile.permission_decision(read_outside))
